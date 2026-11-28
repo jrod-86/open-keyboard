@@ -156,6 +156,7 @@ class MusicActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         MusicSettings.load(this)
+        ShuffleBag.appCtx = applicationContext
         OpenWavesIconWidget.refreshAll(this)
         setContent {
             val themed = MusicSettings.theme != -1
@@ -247,9 +248,19 @@ class PlayerUi {
         val isShuffled = shuffled ?: c.shuffleModeEnabled
         c.shuffleModeEnabled = isShuffled
         val items = songs.map { it.toMediaItem() }
+        // test 389 (Jarrod): playlists/albums/mixes with <= 300 songs use a persistent no-repeat shuffle bag
+        // so every song plays once before any song repeats; > 300 songs use standard random shuffle.
+        val bagStart = if (isShuffled && songs.size in 2..ShuffleBag.MAX_BAG_SIZE) {
+            val pin = if (shuffled == true || index == 0) -1 else index
+            ShuffleBag.prepare(songs.map { it.id }, pinIndex = pin)
+        } else {
+            ShuffleBag.clearActive(); null
+        }
         // test 352 (Jarrod): when Shuffle is on and starting a mix/playlist (or tapping Shuffle), use resetPosition=true
         // so ExoPlayer starts at the FIRST song of its ShuffleOrder instead of a random mid/end spot that stops after 1-2 songs!
-        if (shuffled == true || (isShuffled && index == 0)) {
+        if (bagStart != null) {
+            c.setMediaItems(items, bagStart, 0)
+        } else if (shuffled == true || (isShuffled && index == 0)) {
             c.setMediaItems(items, true)
         } else {
             c.setMediaItems(items, index, 0)

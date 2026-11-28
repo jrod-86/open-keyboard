@@ -98,8 +98,16 @@ class MusicService : MediaLibraryService() {
             p.addListener(object : Player.Listener {
                 override fun onAudioSessionIdChanged(audioSessionId: Int) { if (p === activeDeck) MusicState.audioSession = audioSessionId }
                 override fun onTracksChanged(tracks: Tracks) { if (p === activeDeck) applyTracks(p, tracks) }
+                override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                    if (p === activeDeck && reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                        ShuffleBag.applyPending(p)
+                    }
+                }
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     if (p !== activeDeck) return
+                    if (p.shuffleModeEnabled) {
+                        mediaItem?.mediaId?.toLongOrNull()?.let { ShuffleBag.markPlayed(this@MusicService, it) }
+                    }
                     if (MusicState.sleepAt.value == -1L && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                         p.pause(); MusicState.sleepAt.value = 0
                     }
@@ -130,7 +138,12 @@ class MusicService : MediaLibraryService() {
                     if (p === activeDeck) android.util.Log.w("OpenWaves", "player error: ${error.errorCodeName} ${error.message}", error)
                 }
                 // shuffle or repeat changed in the app: update the buttons on the phone's player too
-                override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) { if (p === activeDeck) session?.setMediaButtonPreferences(SessionButtons.buttons(p)) }
+                override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                    if (p === activeDeck) {
+                        if (shuffleModeEnabled) ShuffleBag.applyForCurrentQueue(this@MusicService, p)
+                        session?.setMediaButtonPreferences(SessionButtons.buttons(p))
+                    }
+                }
                 override fun onRepeatModeChanged(repeatMode: Int) { if (p === activeDeck) session?.setMediaButtonPreferences(SessionButtons.buttons(p)) }
             })
         }
