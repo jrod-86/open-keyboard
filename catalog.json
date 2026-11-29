@@ -80,6 +80,21 @@
       "size": 100849890,
       "version": 1,
       "telegram": "https://t.me/addstickers/axolotl_by_Ohub_stickers_bot"
+    },
+    {
+      "id": "green-goblin",
+      "name": "Green Goblin",
+      "author": "jrod",
+      "license": "CC0",
+      "source": "https://github.com/jrod-86/open-keyboard",
+      "credit": "",
+      "count": 100,
+      "featured": true,
+      "icon": "green-goblin-icon.png",
+      "zip": "green-goblin.zip",
+      "alt": "green-goblin-alt/",
+      "size": 91804846,
+      "version": 1
     }
   ]
 }
