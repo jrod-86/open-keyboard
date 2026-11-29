@@ -14,7 +14,8 @@
       "zip": "yellow-moods.zip",
       "alt": "yellow-moods-alt/",
       "size": 81339074,
-      "version": 3
+      "version": 3,
+      "telegram": "https://t.me/addstickers/yellow_moods_by_Ohub_stickers_bot"
     },
     {
       "id": "tuxedo-cat-animated",
@@ -29,7 +30,8 @@
       "zip": "tuxedo-cat-animated.zip",
       "alt": "tuxedo-cat-animated-alt/",
       "size": 102314146,
-      "version": 5
+      "version": 5,
+      "telegram": "https://t.me/addstickers/tuxedo_cat_by_Ohub_stickers_bot"
     },
     {
       "id": "cheeky-dog",
@@ -44,7 +46,8 @@
       "zip": "cheeky-dog.zip",
       "alt": "cheeky-dog-alt/",
       "size": 94115328,
-      "version": 5
+      "version": 5,
+      "telegram": "https://t.me/addstickers/cheeky_dog_by_Ohub_stickers_bot"
     },
     {
       "id": "fennec-fox",
@@ -59,7 +62,8 @@
       "zip": "fennec-fox.zip",
       "alt": "fennec-fox-alt/",
       "size": 84119802,
-      "version": 2
+      "version": 2,
+      "telegram": "https://t.me/addstickers/fennec_fox_by_Ohub_stickers_bot"
     },
     {
       "id": "axolotl",
@@ -74,7 +78,8 @@
       "zip": "axolotl.zip",
       "alt": "axolotl-alt/",
       "size": 100849890,
-      "version": 1
+      "version": 1,
+      "telegram": "https://t.me/addstickers/axolotl_by_Ohub_stickers_bot"
     }
   ]
 }
