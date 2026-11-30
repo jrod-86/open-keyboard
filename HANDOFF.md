@@ -1,10 +1,10 @@
 # Session Handoff (Relay Baton)
 
-- **Last updated:** 2026-11-28 by Gemini (Antigravity)
+- **Last updated:** 2026-11-30 by Gemini (Antigravity)
 - **Brand suite:** **O-Board** (keyboard) + **Open Hub** (built-in mini app store / plugins) + **Open Waves** (music player)
 - **Active branch:** `claude/cover-borders` (branched from `claude/lyrics-editor-ime-fix`)
-- **Latest APK:** **test 390** (building via GitHub Actions → GitHub Pre-Release `test-390`, signed with shared `app/debug.keystore`)
-- **Next build number:** **test 391**
+- **Latest APK:** **test 391** (building via GitHub Actions → GitHub Pre-Release `test-391`, signed with shared `app/debug.keystore`)
+- **Next build number:** **test 392**
 
 ## Confirmed Working on S24 (23–28 Nov)
 - ✅ Custom volume level, Hide any tab, Measure All

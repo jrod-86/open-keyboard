@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.PorterDuff
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.DrawableWrapper
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.View
@@ -354,7 +355,9 @@ class DynamicColors(context: Context, override val themeStyle: String, override 
             MAIN_BACKGROUND -> {
                 if (keyboardBackground != null) {
                     if (!backgroundSetupDone) {
-                        keyboardBackground = keyboardBackground!!.toBitmap(view.width, view.height).toDrawable(view.context.resources)
+                        keyboardBackground = UnconstrainedBackgroundDrawable(
+                            keyboardBackground!!.toBitmap(view.width.coerceAtLeast(1), view.height.coerceAtLeast(1)).toDrawable(view.context.resources)
+                        )
                         backgroundSetupDone = true
                     }
                     view.background = keyboardBackground
@@ -539,7 +542,9 @@ class DefaultColors (
             MAIN_BACKGROUND -> {
                 if (keyboardBackground != null) {
                     if (!backgroundSetupDone) {
-                        keyboardBackground = keyboardBackground!!.toBitmap(view.width, view.height).toDrawable(view.context.resources)
+                        keyboardBackground = UnconstrainedBackgroundDrawable(
+                            keyboardBackground!!.toBitmap(view.width.coerceAtLeast(1), view.height.coerceAtLeast(1)).toDrawable(view.context.resources)
+                        )
                         backgroundSetupDone = true
                     }
                     view.background = keyboardBackground
@@ -591,7 +596,9 @@ class AllColors(private val colorMap: EnumMap<ColorType, Int>, override val them
             MAIN_BACKGROUND -> {
                 if (keyboardBackground != null) {
                     if (!backgroundSetupDone) {
-                        keyboardBackground = keyboardBackground!!.toBitmap(view.width, view.height).toDrawable(view.context.resources)
+                        keyboardBackground = UnconstrainedBackgroundDrawable(
+                            keyboardBackground!!.toBitmap(view.width.coerceAtLeast(1), view.height.coerceAtLeast(1)).toDrawable(view.context.resources)
+                        )
                         backgroundSetupDone = true
                     }
                     view.background = keyboardBackground
@@ -604,6 +611,17 @@ class AllColors(private val colorMap: EnumMap<ColorType, Int>, override val them
     }
 
     private fun getColorFilter(color: ColorType) = colorFilters.getOrPut(color) { colorFilter(get(color)) }
+}
+
+/**
+ * Wraps a keyboard background drawable so its bitmap's intrinsic/minimum dimensions never lock
+ * main_keyboard_frame to its initial height when the user shrinks the keyboard via Resize.
+ */
+private class UnconstrainedBackgroundDrawable(wrapped: Drawable) : DrawableWrapper(wrapped) {
+    override fun getMinimumWidth(): Int = 0
+    override fun getMinimumHeight(): Int = 0
+    override fun getIntrinsicWidth(): Int = -1
+    override fun getIntrinsicHeight(): Int = -1
 }
 
 private fun colorFilter(color: Int, mode: BlendModeCompat = BlendModeCompat.MODULATE): ColorFilter {
