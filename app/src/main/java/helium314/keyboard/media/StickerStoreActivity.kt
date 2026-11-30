@@ -175,7 +175,8 @@ private fun StoreScreen(onBack: () -> Unit) {
         onDispose { billing.end() }
     }
     val isProUnlocked by billing.isProUnlocked.collectAsState()
-    val proPrice by billing.formattedPrice.collectAsState()
+    val yearlyPrice by billing.yearlyPrice.collectAsState()
+    val monthlyPrice by billing.monthlyPrice.collectAsState()
 
     fun refreshLocal() { installed = StickerPacks.installedStoreIds(ctx); local = StickerPacks.packs(ctx) }
 
@@ -246,36 +247,48 @@ private fun StoreScreen(onBack: () -> Unit) {
 
     if (proPromptPack != null) {
         val target = proPromptPack!!
+        val yPrice = yearlyPrice ?: "$14.99"
+        val mPrice = monthlyPrice ?: "$2.99"
         AlertDialog(
             onDismissRequest = { proPromptPack = null },
-            title = { Text("Open Keyboard Pro") },
+            title = { Text("Open Hub Pro") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Unlock ${target.name} and every Pro animated sticker pack — Cheeky Couples, Overeating, Holidays & Top Meme Gags — plus all future Pro drops.")
-                    Text("Packs 1–5 (500 stickers) and 50 stickers from every new pack are always free.", style = MaterialTheme.typography.bodySmall)
+                    Text("First 500 stickers + 50% of every new pack are always free. Cancel anytime.", style = MaterialTheme.typography.bodySmall)
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            proPromptPack = null
+                            if (activity != null) billing.launchSubscription(activity, yearly = true)
+                        },
+                    ) {
+                        Text("Start 28-day free trial · $yPrice/yr (Save 58%)")
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            proPromptPack = null
+                            if (activity != null) billing.launchSubscription(activity, yearly = false)
+                        },
+                    ) {
+                        Text("Monthly · $mPrice/mo")
+                    }
                 }
             },
             confirmButton = {
-                Button(onClick = {
+                TextButton(onClick = {
                     proPromptPack = null
-                    if (activity != null) billing.launchPurchase(activity)
-                }) {
-                    Text(if (proPrice != null) "Unlock Pro ($proPrice)" else "Unlock Pro")
-                }
+                    billing.restorePurchases()
+                }) { Text("Restore") }
             },
             dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (BuildConfig.DEBUG) {
-                        TextButton(onClick = {
-                            billing.setDebugProUnlocked(true)
-                            proPromptPack = null
-                            statusMsg = "Debug Pro unlocked — tap Get to test downloading!"
-                        }) { Text("Test Unlock") }
-                    }
+                if (BuildConfig.DEBUG) {
                     TextButton(onClick = {
+                        billing.setDebugProUnlocked(true)
                         proPromptPack = null
-                        billing.restorePurchases()
-                    }) { Text("Restore") }
+                        statusMsg = "Debug Pro unlocked — tap Get or WA to test Pro packs!"
+                    }) { Text("Test Unlock") }
                 }
             },
         )
