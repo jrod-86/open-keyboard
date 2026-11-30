@@ -8,8 +8,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -158,6 +160,14 @@ private fun StoreScreen(onBack: () -> Unit) {
     var waBusy by remember { mutableStateOf(false) }
     val busy = remember { mutableStateMapOf<String, Boolean>() }
     val hasWhatsApp = remember { WhatsAppStickerBridge.isWhatsAppInstalled(ctx) }
+    val waLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val err = result.data?.getStringExtra("validation_error")
+        statusMsg = when {
+            !err.isNullOrBlank() -> "WhatsApp rejected pack: $err"
+            result.resultCode == Activity.RESULT_OK -> "Added sticker pack to WhatsApp!"
+            else -> statusMsg
+        }
+    }
 
     val billing = remember { StickerProBilling(ctx) { msg -> statusMsg = msg } }
     DisposableEffect(billing) {
@@ -210,9 +220,9 @@ private fun StoreScreen(onBack: () -> Unit) {
                                         }
                                         waBusy = false
                                         res.onSuccess { (waId, waName) ->
-                                            if (activity != null && WhatsAppStickerBridge.sendToWhatsApp(activity, waId, waName)) {
-                                                statusMsg = "Sent $waName to WhatsApp!"
-                                            } else {
+                                            runCatching {
+                                                waLauncher.launch(WhatsAppStickerBridge.buildEnablePackIntent(waId, waName))
+                                            }.onFailure {
                                                 statusMsg = "Couldn't open WhatsApp. Make sure WhatsApp is installed."
                                             }
                                         }.onFailure {

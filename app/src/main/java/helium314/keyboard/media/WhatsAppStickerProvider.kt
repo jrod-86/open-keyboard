@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.media
 
-import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -56,7 +54,6 @@ class WhatsAppStickerProvider : ContentProvider() {
             "image_data_version",
             "whatsapp_will_not_cache_stickers",
             "animated_sticker_pack",
-            "avoid_cache",
         )
         private val STICKER_COLUMNS = arrayOf("sticker_file_name", "sticker_emoji")
 
@@ -132,7 +129,6 @@ class WhatsAppStickerProvider : ContentProvider() {
                     "",
                     "",
                     j.optString("version", "1"),
-                    1,
                     1,
                     1,
                 )
@@ -247,17 +243,10 @@ object WhatsAppStickerBridge {
         return targetId to targetName
     }
 
-    fun sendToWhatsApp(activity: Activity, waPackId: String, waPackName: String): Boolean {
-        val intent = Intent(ACTION_ENABLE_PACK).apply {
+    fun buildEnablePackIntent(waPackId: String, waPackName: String): Intent =
+        Intent(ACTION_ENABLE_PACK).apply {
             putExtra("sticker_pack_id", waPackId)
             putExtra("sticker_pack_authority", WhatsAppStickerProvider.AUTHORITY)
             putExtra("sticker_pack_name", waPackName)
         }
-        return try {
-            activity.startActivity(intent)
-            true
-        } catch (_: ActivityNotFoundException) {
-            false
-        }
-    }
 }
