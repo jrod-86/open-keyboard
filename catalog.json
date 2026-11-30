@@ -15,7 +15,8 @@
       "alt": "yellow-moods-alt/",
       "size": 81339074,
       "version": 3,
-      "telegram": "https://t.me/addstickers/yellow_moods_by_Ohub_stickers_bot"
+      "telegram": "https://t.me/addstickers/yellow_moods_by_Ohub_stickers_bot",
+      "tier": "free"
     },
     {
       "id": "tuxedo-cat-animated",
@@ -31,7 +32,8 @@
       "alt": "tuxedo-cat-animated-alt/",
       "size": 101957794,
       "version": 6,
-      "telegram": "https://t.me/addstickers/tuxedo_cat_by_Ohub_stickers_bot"
+      "telegram": "https://t.me/addstickers/tuxedo_cat_by_Ohub_stickers_bot",
+      "tier": "free"
     },
     {
       "id": "cheeky-dog",
@@ -47,7 +49,8 @@
       "alt": "cheeky-dog-alt/",
       "size": 95026104,
       "version": 7,
-      "telegram": "https://t.me/addstickers/cheeky_dog_by_Ohub_stickers_bot"
+      "telegram": "https://t.me/addstickers/cheeky_dog_by_Ohub_stickers_bot",
+      "tier": "free"
     },
     {
       "id": "fennec-fox",
@@ -63,7 +66,8 @@
       "alt": "fennec-fox-alt/",
       "size": 84119802,
       "version": 2,
-      "telegram": "https://t.me/addstickers/fennec_fox_by_Ohub_stickers_bot"
+      "telegram": "https://t.me/addstickers/fennec_fox_by_Ohub_stickers_bot",
+      "tier": "free"
     },
     {
       "id": "axolotl",
@@ -79,7 +83,8 @@
       "alt": "axolotl-alt/",
       "size": 100849890,
       "version": 1,
-      "telegram": "https://t.me/addstickers/axolotl_by_Ohub_stickers_bot"
+      "telegram": "https://t.me/addstickers/axolotl_by_Ohub_stickers_bot",
+      "tier": "free"
     },
     {
       "id": "green-goblin",
@@ -88,14 +93,31 @@
       "license": "CC0",
       "source": "https://github.com/jrod-86/open-keyboard",
       "credit": "",
-      "count": 100,
+      "count": 50,
       "featured": true,
       "icon": "green-goblin-icon.png",
       "zip": "green-goblin.zip",
       "alt": "green-goblin-alt/",
-      "size": 92079478,
-      "version": 3,
-      "telegram": "https://t.me/addstickers/green_goblin_by_Ohub_stickers_bot"
+      "size": 47401284,
+      "version": 4,
+      "telegram": "https://t.me/addstickers/green_goblin_by_Ohub_stickers_bot",
+      "tier": "free"
+    },
+    {
+      "id": "green-goblin-pro",
+      "name": "Green Goblin Pro",
+      "author": "jrod",
+      "license": "CC0",
+      "source": "https://github.com/jrod-86/open-keyboard",
+      "credit": "Cheeky Couples, Overeating, Holidays & Top Meme Gags",
+      "count": 50,
+      "featured": true,
+      "tier": "pro",
+      "icon": "green-goblin-pro-icon.png",
+      "zip": "green-goblin-pro.zip",
+      "alt": "green-goblin-alt/",
+      "size": 44678216,
+      "version": 1
     }
   ]
 }
