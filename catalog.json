@@ -132,6 +132,42 @@
       "version": 1,
       "whatsapp": "green-goblin-pro-wa.zip",
       "preview": "green-goblin-pro-preview.webp"
+    },
+    {
+      "id": "little-wizard",
+      "name": "Little Wizard",
+      "author": "jrod",
+      "license": "CC0",
+      "source": "https://github.com/jrod-86/open-keyboard",
+      "credit": "",
+      "count": 50,
+      "featured": true,
+      "tier": "free",
+      "icon": "little-wizard-icon.png",
+      "zip": "little-wizard.zip",
+      "alt": "little-wizard-alt/",
+      "size": 58288306,
+      "version": 1,
+      "whatsapp": "little-wizard-wa.zip",
+      "preview": "little-wizard-preview.webp"
+    },
+    {
+      "id": "little-wizard-pro",
+      "name": "Little Wizard Pro",
+      "author": "jrod",
+      "license": "CC0",
+      "source": "https://github.com/jrod-86/open-keyboard",
+      "credit": "Top Meme Gags, Swagger, Action & Holiday Specials",
+      "count": 50,
+      "featured": true,
+      "tier": "pro",
+      "icon": "little-wizard-pro-icon.png",
+      "zip": "little-wizard-pro.zip",
+      "alt": "little-wizard-alt/",
+      "size": 59120788,
+      "version": 1,
+      "whatsapp": "little-wizard-pro-wa.zip",
+      "preview": "little-wizard-pro-preview.webp"
     }
   ]
 }
