@@ -17,7 +17,8 @@
       "version": 3,
       "telegram": "https://t.me/addstickers/yellow_moods_by_Ohub_stickers_bot",
       "tier": "free",
-      "whatsapp": "yellow-moods-wa.zip"
+      "whatsapp": "yellow-moods-wa.zip",
+      "preview": "yellow-moods-preview.webp"
     },
     {
       "id": "tuxedo-cat-animated",
@@ -35,7 +36,8 @@
       "version": 6,
       "telegram": "https://t.me/addstickers/tuxedo_cat_by_Ohub_stickers_bot",
       "tier": "free",
-      "whatsapp": "tuxedo-cat-animated-wa.zip"
+      "whatsapp": "tuxedo-cat-animated-wa.zip",
+      "preview": "tuxedo-cat-animated-preview.webp"
     },
     {
       "id": "cheeky-dog",
@@ -53,7 +55,8 @@
       "version": 7,
       "telegram": "https://t.me/addstickers/cheeky_dog_by_Ohub_stickers_bot",
       "tier": "free",
-      "whatsapp": "cheeky-dog-wa.zip"
+      "whatsapp": "cheeky-dog-wa.zip",
+      "preview": "cheeky-dog-preview.webp"
     },
     {
       "id": "fennec-fox",
@@ -71,7 +74,8 @@
       "version": 2,
       "telegram": "https://t.me/addstickers/fennec_fox_by_Ohub_stickers_bot",
       "tier": "free",
-      "whatsapp": "fennec-fox-wa.zip"
+      "whatsapp": "fennec-fox-wa.zip",
+      "preview": "fennec-fox-preview.webp"
     },
     {
       "id": "axolotl",
@@ -89,7 +93,8 @@
       "version": 1,
       "telegram": "https://t.me/addstickers/axolotl_by_Ohub_stickers_bot",
       "tier": "free",
-      "whatsapp": "axolotl-wa.zip"
+      "whatsapp": "axolotl-wa.zip",
+      "preview": "axolotl-preview.webp"
     },
     {
       "id": "green-goblin",
@@ -107,7 +112,8 @@
       "version": 4,
       "telegram": "https://t.me/addstickers/green_goblin_by_Ohub_stickers_bot",
       "tier": "free",
-      "whatsapp": "green-goblin-wa.zip"
+      "whatsapp": "green-goblin-wa.zip",
+      "preview": "green-goblin-preview.webp"
     },
     {
       "id": "green-goblin-pro",
@@ -124,7 +130,8 @@
       "alt": "green-goblin-alt/",
       "size": 44678216,
       "version": 1,
-      "whatsapp": "green-goblin-pro-wa.zip"
+      "whatsapp": "green-goblin-pro-wa.zip",
+      "preview": "green-goblin-pro-preview.webp"
     }
   ]
 }
