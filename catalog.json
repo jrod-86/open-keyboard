@@ -16,7 +16,8 @@
       "size": 81339074,
       "version": 3,
       "telegram": "https://t.me/addstickers/yellow_moods_by_Ohub_stickers_bot",
-      "tier": "free"
+      "tier": "free",
+      "whatsapp": "yellow-moods-wa.zip"
     },
     {
       "id": "tuxedo-cat-animated",
@@ -33,7 +34,8 @@
       "size": 101957794,
       "version": 6,
       "telegram": "https://t.me/addstickers/tuxedo_cat_by_Ohub_stickers_bot",
-      "tier": "free"
+      "tier": "free",
+      "whatsapp": "tuxedo-cat-animated-wa.zip"
     },
     {
       "id": "cheeky-dog",
@@ -50,7 +52,8 @@
       "size": 95026104,
       "version": 7,
       "telegram": "https://t.me/addstickers/cheeky_dog_by_Ohub_stickers_bot",
-      "tier": "free"
+      "tier": "free",
+      "whatsapp": "cheeky-dog-wa.zip"
     },
     {
       "id": "fennec-fox",
@@ -67,7 +70,8 @@
       "size": 84119802,
       "version": 2,
       "telegram": "https://t.me/addstickers/fennec_fox_by_Ohub_stickers_bot",
-      "tier": "free"
+      "tier": "free",
+      "whatsapp": "fennec-fox-wa.zip"
     },
     {
       "id": "axolotl",
@@ -84,7 +88,8 @@
       "size": 100849890,
       "version": 1,
       "telegram": "https://t.me/addstickers/axolotl_by_Ohub_stickers_bot",
-      "tier": "free"
+      "tier": "free",
+      "whatsapp": "axolotl-wa.zip"
     },
     {
       "id": "green-goblin",
@@ -101,7 +106,8 @@
       "size": 47401284,
       "version": 4,
       "telegram": "https://t.me/addstickers/green_goblin_by_Ohub_stickers_bot",
-      "tier": "free"
+      "tier": "free",
+      "whatsapp": "green-goblin-wa.zip"
     },
     {
       "id": "green-goblin-pro",
@@ -117,7 +123,8 @@
       "zip": "green-goblin-pro.zip",
       "alt": "green-goblin-alt/",
       "size": 44678216,
-      "version": 1
+      "version": 1,
+      "whatsapp": "green-goblin-pro-wa.zip"
     }
   ]
 }
