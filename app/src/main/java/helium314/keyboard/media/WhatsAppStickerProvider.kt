@@ -166,6 +166,7 @@ class WhatsAppStickerProvider : ContentProvider() {
 /** Downloads a WhatsApp-spec animated WebP ZIP, splits it into <=30-sticker chunks, and launches WhatsApp import. */
 object WhatsAppStickerBridge {
     private const val ACTION_ENABLE_PACK = "com.whatsapp.intent.action.ENABLE_STICKER_PACK"
+    private const val PACK_VERSION = "2"
 
     fun isWhatsAppInstalled(ctx: Context): Boolean {
         val pm = ctx.packageManager
@@ -189,9 +190,11 @@ object WhatsAppStickerBridge {
         val targetName = if (totalChunks == 1) pack.name else "${pack.name} (${chunkIndex + 1}/$totalChunks)"
         val targetDir = File(WhatsAppStickerProvider.packsRoot(ctx), targetId)
 
-        // Reuse already-staged chunk if valid
-        if (File(targetDir, "meta.json").exists() && File(targetDir, "tray.png").exists()) {
-            return targetId to targetName
+        // Reuse already-staged chunk ONLY if it matches the current PACK_VERSION (25-sticker split)
+        val existingMeta = File(targetDir, "meta.json")
+        if (existingMeta.exists() && File(targetDir, "tray.png").exists()) {
+            val ver = runCatching { JSONObject(existingMeta.readText()).optString("version") }.getOrNull()
+            if (ver == PACK_VERSION) return targetId to targetName
         }
 
         // Download WhatsApp-spec ZIP (512x512 WebP <= 500 KB each) and split into 30-sticker chunks
@@ -219,7 +222,10 @@ object WhatsAppStickerBridge {
             if (slice.size < 3) return@forEachIndexed
             val cid = if (chunks.size == 1) safeBase else "${safeBase}_p${idx + 1}"
             val cname = if (chunks.size == 1) pack.name else "${pack.name} (${idx + 1}/${chunks.size})"
-            val dir = File(WhatsAppStickerProvider.packsRoot(ctx), cid).apply { mkdirs() }
+            val dir = File(WhatsAppStickerProvider.packsRoot(ctx), cid).apply {
+                if (exists()) deleteRecursively()
+                mkdirs()
+            }
 
             // Use the first sticker of this part as its unique tray icon so parts look distinct in WhatsApp!
             val partRaw = runCatching { BitmapFactory.decodeByteArray(slice[0].second, 0, slice[0].second.size) }.getOrNull()
