@@ -396,9 +396,18 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/gesture_data_path"/>
         </provider>
+
+        <!-- Open Keyboard: native animated sticker pack export to WhatsApp -->
+        <provider android:name="helium314.keyboard.media.WhatsAppStickerProvider"
+            android:authorities="${applicationId}.whatsapp_stickers"
+            android:enabled="true"
+            android:exported="true"
+            android:readPermission="com.whatsapp.sticker.READ" />
     </application>
 
     <queries>
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
         <!-- Open Keyboard: apps that work on text become plugins -->
         <intent>
             <action android:name="io.github.jrod86.openkeyboard.COMMANDS" />

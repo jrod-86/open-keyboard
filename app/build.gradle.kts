@@ -159,6 +159,8 @@ dependencies {
 
     // kotlin
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    // Google Play Billing for Open Keyboard Pro sticker packs
+    implementation("com.android.billingclient:billing-ktx:7.1.1")
 
     // compose
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
