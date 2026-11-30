@@ -197,7 +197,7 @@ private fun StoreScreen(onBack: () -> Unit) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         if (chunks > 1)
-                            "WhatsApp allows up to 30 stickers per pack. Tap each part below to add all ${target.count} animated stickers to WhatsApp:"
+                            "Split evenly into $chunks parts of ${WhatsAppStickerProvider.MAX_PER_PACK} stickers for WhatsApp (max 30 per pack). Tap each part to add all ${target.count}:"
                         else
                             "Tap below to add ${target.name} directly into WhatsApp."
                     )

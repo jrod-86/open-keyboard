@@ -38,7 +38,7 @@ class WhatsAppStickerProvider : ContentProvider() {
         private const val STICKERS_ASSET_CODE = 4
 
         const val AUTHORITY = "${BuildConfig.APPLICATION_ID}.whatsapp_stickers"
-        const val MAX_PER_PACK = 30
+        const val MAX_PER_PACK = 25
 
         private val METADATA_COLUMNS = arrayOf(
             "sticker_pack_identifier",
@@ -209,11 +209,10 @@ object WhatsAppStickerBridge {
         entries.sortBy { it.first }
         require(entries.size >= 3) { "WhatsApp packs require at least 3 stickers" }
 
-        // Build 96x96 PNG tray icon once from the pack icon
+        // Fallback 96x96 PNG tray icon from the pack cover icon
         val iconBytes = Klipy.download(pack.iconUrl)
-        val rawBmp = BitmapFactory.decodeByteArray(iconBytes, 0, iconBytes.size)
+        val fallbackBmp = BitmapFactory.decodeByteArray(iconBytes, 0, iconBytes.size)
             ?: error("Couldn't decode tray icon")
-        val trayBmp = Bitmap.createScaledBitmap(rawBmp, 96, 96, true)
 
         val chunks = entries.chunked(WhatsAppStickerProvider.MAX_PER_PACK)
         chunks.forEachIndexed { idx, slice ->
@@ -221,7 +220,13 @@ object WhatsAppStickerBridge {
             val cid = if (chunks.size == 1) safeBase else "${safeBase}_p${idx + 1}"
             val cname = if (chunks.size == 1) pack.name else "${pack.name} (${idx + 1}/${chunks.size})"
             val dir = File(WhatsAppStickerProvider.packsRoot(ctx), cid).apply { mkdirs() }
+
+            // Use the first sticker of this part as its unique tray icon so parts look distinct in WhatsApp!
+            val partRaw = runCatching { BitmapFactory.decodeByteArray(slice[0].second, 0, slice[0].second.size) }.getOrNull()
+            val trayBmp = Bitmap.createScaledBitmap(partRaw ?: fallbackBmp, 96, 96, true)
             FileOutputStream(File(dir, "tray.png")).use { trayBmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            trayBmp.recycle()
+            if (partRaw != null && partRaw !== fallbackBmp) partRaw.recycle()
 
             val stickersArr = JSONArray()
             slice.forEach { (fname, bytes) ->
@@ -233,12 +238,11 @@ object WhatsAppStickerBridge {
                 .put("name", cname)
                 .put("publisher", "Open Hub")
                 .put("tray", "tray.png")
-                .put("version", "1")
+                .put("version", "2")
                 .put("stickers", stickersArr)
             File(dir, "meta.json").writeText(meta.toString())
         }
-        trayBmp.recycle()
-        rawBmp.recycle()
+        fallbackBmp.recycle()
 
         return targetId to targetName
     }
