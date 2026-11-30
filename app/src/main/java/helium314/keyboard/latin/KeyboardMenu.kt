@@ -777,7 +777,7 @@ object KeyboardMenu {
         resizeView = view
     }
 
-    /** Blue outline with drag handles: drag the top handle to change the height, the bottom one to raise the keyboard. */
+    /** Blue outline with a top drag handle: drag up/down to grow or shrink the whole keyboard area cleanly. */
     @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
     private class ResizeOverlay(context: Context) : FrameLayout(context) {
         // take the keyboard's size, never hold the keyboard at its old height (left an empty gap when shrinking)
@@ -792,9 +792,9 @@ object KeyboardMenu {
         private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = blue; strokeWidth = dp(context, 3f) }
         private val handle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = blue }
         private val shade = Paint().apply { color = ColorUtils.setAlphaComponent(Color.BLACK, 70) }
-        private val handleZone = dp(context, 40f)
+        private val handleZone = dp(context, 72f)
         private val defaultHeight: Float
-        private var dragging = 0 // 1 = top handle, 2 = bottom handle
+        private var dragging = false
         private var lastY = 0f
 
         init {
@@ -802,13 +802,23 @@ object KeyboardMenu {
             val res = context.resources
             defaultHeight = helium314.keyboard.latin.utils.ResourceUtils.getKeyboardHeight(res, Settings.getValues()) /
                 Settings.getValues().mKeyboardHeightScale
-            val buttons = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                addView(button("Reset") { reset() })
-                addView(button("Done") { hide() })
+            val col = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                addView(TextView(context).apply {
+                    text = "Drag top handle up or down"
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setPadding(0, 0, 0, dp(context, 10f).toInt())
+                })
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    addView(button("Reset") { reset() })
+                    addView(button("Done") { hide() })
+                })
             }
-            addView(buttons, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+            addView(col, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         }
 
         private fun button(text: String, onClick: () -> Unit) = TextView(context).apply {
@@ -825,14 +835,20 @@ object KeyboardMenu {
         }
 
         private fun reset() {
-            context.prefs().edit { remove(heightKey()); remove(bottomKey()) }
+            context.prefs().edit(commit = true) { remove(heightKey()); remove(bottomKey()) }
             KeyboardSwitcher.getInstance().reloadKeyboard()
             relayout()
         }
 
         private fun relayout() {
             requestLayout()
-            KeyboardSwitcher.getInstance().wrapperView?.rootView?.requestLayout()
+            val w = KeyboardSwitcher.getInstance().wrapperView
+            w?.requestLayout()
+            w?.rootView?.requestLayout()
+            w?.post {
+                w.requestLayout()
+                w.rootView.requestLayout()
+            }
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -841,47 +857,37 @@ object KeyboardMenu {
             canvas.drawRect(0f, 0f, w, h, shade)
             val inset = outline.strokeWidth / 2
             canvas.drawRoundRect(RectF(inset, inset, w - inset, h - inset), dp(context, 12f), dp(context, 12f), outline)
-            val hw = dp(context, 56f); val hh = dp(context, 6f); val r = hh / 2
+            val hw = dp(context, 64f); val hh = dp(context, 6f); val r = hh / 2
             val top = dp(context, 10f)
             canvas.drawRoundRect(RectF(w / 2 - hw / 2, top, w / 2 + hw / 2, top + hh), r, r, handle)
-            val bottom = h - dp(context, 10f)
-            canvas.drawRoundRect(RectF(w / 2 - hw / 2, bottom - hh, w / 2 + hw / 2, bottom), r, r, handle)
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    dragging = when {
-                        event.y < handleZone -> 1
-                        event.y > height - handleZone -> 2
-                        else -> 0
-                    }
+                    dragging = event.y < handleZone
                     lastY = event.rawY
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dy = event.rawY - lastY
-                    if (dragging == 0 || abs(dy) < dp(context, 4f)) return true
+                    if (!dragging || abs(dy) < dp(context, 4f)) return true
                     lastY = event.rawY
                     val prefs = context.prefs()
                     val sv = Settings.getValues()
-                    if (dragging == 1) {
-                        // dragging up makes the keys taller
-                        val newScale = ((sv.mKeyboardHeightScale - dy / defaultHeight) * 100).roundToInt() / 100f
-                        val clamped = newScale.coerceIn(0.5f, 1.6f)
-                        if (clamped == sv.mKeyboardHeightScale) return true
-                        prefs.edit { putFloat(heightKey(), clamped) }
-                    } else {
-                        // dragging up adds space below the keys, so the keyboard sits higher
-                        val unit = defaultHeight * 0.05f
-                        val newScale = ((sv.mBottomPaddingScale - dy / unit) * 10).roundToInt() / 10f
-                        val clamped = newScale.coerceIn(0f, 5f)
-                        if (clamped == sv.mBottomPaddingScale) return true
-                        prefs.edit { putFloat(bottomKey(), clamped) }
+                    // test 390 (Jarrod): dragging the top handle grows/shrinks total keyboard area cleanly
+                    // and clears any oversized bottom padding that would otherwise squish keys while leaving empty blue space below.
+                    val newScale = ((sv.mKeyboardHeightScale - dy / defaultHeight) * 100).roundToInt() / 100f
+                    val clamped = newScale.coerceIn(0.5f, 1.5f)
+                    val clearPad = sv.mBottomPaddingScale > 1.0f
+                    if (clamped == sv.mKeyboardHeightScale && !clearPad) return true
+                    prefs.edit(commit = true) {
+                        putFloat(heightKey(), clamped)
+                        if (clearPad) putFloat(bottomKey(), 1.0f)
                     }
                     KeyboardSwitcher.getInstance().reloadKeyboard()
                     relayout()
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> dragging = 0
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> dragging = false
             }
             return true
         }
