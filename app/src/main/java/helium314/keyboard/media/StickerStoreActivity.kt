@@ -161,6 +161,11 @@ object StickerStore {
     fun install(ctx: Context, pack: StorePack): Int {
         val urls = listOf(pack.zipUrl) + pack.extraZipUrls
         val streams = urls.map { Klipy.download(it).inputStream() }
+        // If upgrading a 50-sticker Free pack to the unified 100-sticker Pro pack, remove the old 50-pack first
+        if (pack.isMergedPro && pack.id.endsWith("-full")) {
+            val baseId = pack.id.removeSuffix("-full")
+            StickerPacks.packs(ctx).filter { StickerPacks.storeId(it) == baseId }.forEach { StickerPacks.delete(it) }
+        }
         return StickerPacks.importZips(ctx, pack.name, streams, pack.id, pack.altUrl)
     }
 }
@@ -358,13 +363,19 @@ private fun StoreScreen(onBack: () -> Unit) {
                 title = { Text("Sticker store") },
                 actions = {
                     if (isProUnlocked) {
-                        Text(
-                            "PRO ✓",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(end = 16.dp),
-                        )
+                        if (BuildConfig.DEBUG) {
+                            TextButton(onClick = { billing.setDebugProUnlocked(false) }) {
+                                Text("PRO ✓", fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            Text(
+                                "PRO ✓",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 16.dp),
+                            )
+                        }
                     } else {
                         TextButton(onClick = { billing.restorePurchases() }) { Text("Restore") }
                     }
@@ -468,10 +479,23 @@ private fun StoreScreen(onBack: () -> Unit) {
                                     if (!locked && pack.whatsappUrl != null && hasWhatsApp) {
                                         TextButton(onClick = { waPromptPack = pack }) { Text("WA") }
                                     }
+                                    val hasBaseFreeInstalled = pack.isMergedPro && pack.id.removeSuffix("-full") in installed
                                     when {
-                                        pack.id in installed -> Text("✓", style = MaterialTheme.typography.titleLarge)
                                         busy[pack.id] == true -> CircularProgressIndicator(Modifier.size(28.dp))
-                                        locked -> FilledTonalButton(onClick = { proPromptPack = pack }) { Text("Unlock") }
+                                        pack.id in installed && pack.hasProBonus && !isProUnlocked -> FilledTonalButton(
+                                            onClick = { proPromptPack = pack },
+                                        ) { Text("Pro") }
+                                        pack.id in installed -> Text("✓", style = MaterialTheme.typography.titleLarge)
+                                        locked -> FilledTonalButton(onClick = { proPromptPack = pack }) { Text("Pro") }
+                                        hasBaseFreeInstalled -> FilledTonalButton(onClick = {
+                                            busy[pack.id] = true
+                                            scope.launch {
+                                                val added = withContext(Dispatchers.IO) { runCatching { StickerStore.install(ctx, pack) }.getOrDefault(0) }
+                                                busy[pack.id] = false
+                                                if (added == 0) error = "Couldn't download ${pack.name}. Check your internet connection."
+                                                refreshLocal()
+                                            }
+                                        }) { Text("+50 Pro") }
                                         else -> OutlinedButton(onClick = {
                                             busy[pack.id] = true
                                             scope.launch {
