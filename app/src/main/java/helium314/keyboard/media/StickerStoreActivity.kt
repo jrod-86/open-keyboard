@@ -442,41 +442,18 @@ private fun StoreScreen(onBack: () -> Unit) {
                                 RemoteIcon(pack.iconUrl)
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(
-                                            pack.name,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false),
-                                        )
-                                        val pillText = when {
-                                            pack.isMergedPro -> "PRO ✓"
-                                            pack.hasProBonus -> "50 FREE + PRO"
-                                            pack.isPro -> "PRO"
-                                            else -> null
-                                        }
-                                        if (pillText != null) {
-                                            val isProStyle = pack.isPro || pack.isMergedPro
-                                            Text(
-                                                pillText,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                color = if (isProStyle) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .background(if (isProStyle) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer)
-                                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                            )
-                                        }
-                                    }
+                                    Text(
+                                        pack.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                     val subLine = when {
-                                        pack.isMergedPro -> "${pack.count} stickers (${pack.freeCount} Free + ${pack.proCount} Pro)"
-                                        pack.hasProBonus -> "${pack.freeCount} Free · +${pack.proCount} with Pro"
-                                        else -> "${pack.count} stickers · ${"%.1f".format(pack.sizeKb / 1024.0)} MB"
+                                        pack.isMergedPro -> "${pack.freeCount} Free + ${pack.proCount} Pro ✓"
+                                        pack.hasProBonus -> "${pack.freeCount} Free · ${pack.proCount} Pro"
+                                        pack.isPro -> "${pack.count} Pro"
+                                        else -> "${pack.count} Free"
                                     }
                                     Text(
                                         subLine,
