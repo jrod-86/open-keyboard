@@ -416,14 +416,18 @@ private fun StoreScreen(onBack: () -> Unit) {
                         }
                         items(shown, key = { it.id }) { pack ->
                             val locked = pack.isPro && !isProUnlocked
-                            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 RemoteIcon(pack.iconUrl)
-                                Spacer(Modifier.width(16.dp))
-                                Column(Modifier.weight(1f)) {
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
                                             pack.name,
                                             style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false),
@@ -443,14 +447,16 @@ private fun StoreScreen(onBack: () -> Unit) {
                                             )
                                         }
                                     }
-                                    Text(pack.author, style = MaterialTheme.typography.bodyMedium)
                                     Text(
-                                        "${pack.count} stickers · ${"%.1f".format(pack.sizeKb / 1024.0)} MB · ${pack.license}" +
-                                                if (pack.credit.isNotEmpty()) "\n${pack.credit}" else "",
+                                        "${pack.count} stickers · ${"%.1f".format(pack.sizeKb / 1024.0)} MB",
                                         style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Spacer(Modifier.width(8.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     if (!locked && pack.whatsappUrl != null && hasWhatsApp) {
                                         TextButton(onClick = { waPromptPack = pack }) { Text("WA") }
                                     }
