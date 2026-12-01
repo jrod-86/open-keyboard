@@ -81,8 +81,12 @@ data class StorePack(
     val whatsappUrl: String? = null, // WhatsApp-spec animated WebP ZIP (512x512, <=500 KB each)
     val extraZipUrls: List<String> = emptyList(),
     val extraWhatsappUrls: List<String> = emptyList(),
+    val freeCount: Int = count,
+    val proCount: Int = 0,
+    val isMergedPro: Boolean = false,
 ) {
     val isPro: Boolean get() = tier.equals("pro", ignoreCase = true)
+    val hasProBonus: Boolean get() = proCount > 0
 }
 
 /** The catalog lives on the repo's `stickers` branch, so packs can be added without a new app version. */
@@ -106,11 +110,11 @@ object StickerStore {
     }
 
     /**
-     * When Pro is unlocked, merges any `<id>` (50 Free) + `<id>-pro` (50 Pro) pair
-     * into ONE unified 100-sticker pack so Pro users never get two separate 50-packs.
+     * Always combines any `<id>` (50 Free) + `<id>-pro` (50 Pro) pair into ONE single character row:
+     * - On Free: shows `50 Free · +50 Pro` and lets the user get the 50 Free right away.
+     * - On Pro: seamlessly upgrades that same row into a unified 100-sticker pack (`50 Free + 50 Pro`).
      */
     fun displayPacks(packs: List<StorePack>, isProUnlocked: Boolean): List<StorePack> {
-        if (!isProUnlocked) return packs
         val proByBaseId = packs
             .filter { it.isPro && it.id.endsWith("-pro") }
             .associateBy { it.id.removeSuffix("-pro") }
@@ -121,17 +125,32 @@ object StickerStore {
             val proMate = if (!p.isPro) proByBaseId[p.id] else null
             if (proMate != null) {
                 consumedProIds.add(proMate.id)
-                result.add(
-                    p.copy(
-                        id = "${p.id}-full",
-                        count = p.count + proMate.count,
-                        tier = "pro",
-                        credit = proMate.credit.ifBlank { p.credit },
-                        sizeKb = p.sizeKb + proMate.sizeKb,
-                        extraZipUrls = listOf(proMate.zipUrl),
-                        extraWhatsappUrls = listOfNotNull(proMate.whatsappUrl),
+                if (isProUnlocked) {
+                    result.add(
+                        p.copy(
+                            id = "${p.id}-full",
+                            count = p.count + proMate.count,
+                            tier = "pro",
+                            credit = proMate.credit.ifBlank { p.credit },
+                            sizeKb = p.sizeKb + proMate.sizeKb,
+                            extraZipUrls = listOf(proMate.zipUrl),
+                            extraWhatsappUrls = listOfNotNull(proMate.whatsappUrl),
+                            freeCount = p.count,
+                            proCount = proMate.count,
+                            isMergedPro = true,
+                        )
                     )
-                )
+                } else {
+                    result.add(
+                        p.copy(
+                            tier = "free",
+                            credit = proMate.credit.ifBlank { p.credit },
+                            freeCount = p.count,
+                            proCount = proMate.count,
+                            isMergedPro = false,
+                        )
+                    )
+                }
             } else {
                 result.add(p)
             }
@@ -432,23 +451,35 @@ private fun StoreScreen(onBack: () -> Unit) {
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false),
                                         )
-                                        if (pack.isPro) {
+                                        val pillText = when {
+                                            pack.isMergedPro -> "PRO ✓"
+                                            pack.hasProBonus -> "50 FREE + PRO"
+                                            pack.isPro -> "PRO"
+                                            else -> null
+                                        }
+                                        if (pillText != null) {
+                                            val isProStyle = pack.isPro || pack.isMergedPro
                                             Text(
-                                                "PRO",
+                                                pillText,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
                                                 maxLines = 1,
                                                 softWrap = false,
-                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                color = if (isProStyle) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(6.dp))
-                                                    .background(MaterialTheme.colorScheme.primaryContainer)
+                                                    .background(if (isProStyle) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer)
                                                     .padding(horizontal = 6.dp, vertical = 2.dp),
                                             )
                                         }
                                     }
+                                    val subLine = when {
+                                        pack.isMergedPro -> "${pack.count} stickers (${pack.freeCount} Free + ${pack.proCount} Pro)"
+                                        pack.hasProBonus -> "${pack.freeCount} Free · +${pack.proCount} with Pro"
+                                        else -> "${pack.count} stickers · ${"%.1f".format(pack.sizeKb / 1024.0)} MB"
+                                    }
                                     Text(
-                                        "${pack.count} stickers · ${"%.1f".format(pack.sizeKb / 1024.0)} MB",
+                                        subLine,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
