@@ -325,31 +325,42 @@ object StickerPacks {
 
     fun installedStoreIds(ctx: Context) = packs(ctx).mapNotNull { storeId(it) }.toSet()
 
-    fun importZip(ctx: Context, name: String, stream: java.io.InputStream, storeId: String?, altUrl: String? = null): Int {
+    fun importZip(ctx: Context, name: String, stream: java.io.InputStream, storeId: String?, altUrl: String? = null): Int =
+        importZips(ctx, name, listOf(stream), storeId, altUrl)
+
+    fun importZips(ctx: Context, name: String, streams: List<java.io.InputStream>, storeId: String?, altUrl: String? = null): Int {
         val dir = newPackDir(ctx, name)
         if (storeId != null) File(dir, ".store_id").writeText(storeId)
-        var count = 0
-        val savedAs = HashMap<String, String>() // name in the zip -> name in the pack
-        stream.let { input ->
+        val stickers = linkedMapOf<String, Pair<String, ByteArray>>() // origBaseName -> (ext, bytes)
+        val inlineAlt = hashMapOf<String, ByteArray>()
+        for (input in streams) {
             val zip = java.util.zip.ZipInputStream(input)
             while (true) {
                 val entry = zip.nextEntry ?: break
                 val ext = entry.name.substringAfterLast('.', "").lowercase()
-                // alt/<name>.gif: the same animation as a GIF, for apps that turn animated WebP into a still photo
                 if (entry.name.startsWith("alt/") && ext == "gif") {
-                    savedAs[entry.name.substringAfterLast('/').substringBeforeLast('.')]?.let {
-                        File(dir, "alt").mkdirs()
-                        runCatching { File(dir, "alt/$it.gif").writeBytes(zip.readBytes()) }
-                    }
+                    inlineAlt[entry.name.substringAfterLast('/').substringBeforeLast('.')] = zip.readBytes()
                     continue
                 }
                 if (entry.isDirectory || entry.name.contains("__MACOSX") || ext !in listOf("png", "webp", "gif", "jpg", "jpeg")) continue
-                if (count >= 200) break
-                runCatching {
-                    saveSticker(dir, "%03d".format(count), zip.readBytes(), if (ext == "gif") "image/gif" else if (ext == "webp") "image/webp" else "image/$ext")
-                    savedAs[entry.name.substringAfterLast('/').substringBeforeLast('.')] = "%03d".format(count)
-                    count++
+                val origBase = entry.name.substringAfterLast('/').substringBeforeLast('.')
+                stickers[origBase] = ext to zip.readBytes()
+            }
+        }
+        var count = 0
+        val savedAs = LinkedHashMap<String, String>()
+        for ((origBase, pair) in stickers.entries.sortedBy { it.key }) {
+            if (count >= 200) break
+            val (ext, bytes) = pair
+            runCatching {
+                val saved = "%03d".format(count)
+                saveSticker(dir, saved, bytes, if (ext == "gif") "image/gif" else if (ext == "webp") "image/webp" else "image/$ext")
+                savedAs[origBase] = saved
+                inlineAlt[origBase]?.let { gifBytes ->
+                    File(dir, "alt").mkdirs()
+                    runCatching { File(dir, "alt/$saved.gif").writeBytes(gifBytes) }
                 }
+                count++
             }
         }
         if (count == 0) dir.deleteRecursively()

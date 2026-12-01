@@ -61,6 +61,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import helium314.keyboard.latin.BuildConfig
 import helium314.keyboard.latin.utils.Log
@@ -78,6 +79,8 @@ data class StorePack(
     val altUrl: String? = null, // folder of GIF copies, fetched one at a time when an app needs a GIF
     val tier: String = "free", // "free" or "pro"
     val whatsappUrl: String? = null, // WhatsApp-spec animated WebP ZIP (512x512, <=500 KB each)
+    val extraZipUrls: List<String> = emptyList(),
+    val extraWhatsappUrls: List<String> = emptyList(),
 ) {
     val isPro: Boolean get() = tier.equals("pro", ignoreCase = true)
 }
@@ -102,9 +105,44 @@ object StickerStore {
         }
     }
 
+    /**
+     * When Pro is unlocked, merges any `<id>` (50 Free) + `<id>-pro` (50 Pro) pair
+     * into ONE unified 100-sticker pack so Pro users never get two separate 50-packs.
+     */
+    fun displayPacks(packs: List<StorePack>, isProUnlocked: Boolean): List<StorePack> {
+        if (!isProUnlocked) return packs
+        val proByBaseId = packs
+            .filter { it.isPro && it.id.endsWith("-pro") }
+            .associateBy { it.id.removeSuffix("-pro") }
+        val consumedProIds = mutableSetOf<String>()
+        val result = mutableListOf<StorePack>()
+        for (p in packs) {
+            if (p.id in consumedProIds) continue
+            val proMate = if (!p.isPro) proByBaseId[p.id] else null
+            if (proMate != null) {
+                consumedProIds.add(proMate.id)
+                result.add(
+                    p.copy(
+                        id = "${p.id}-full",
+                        count = p.count + proMate.count,
+                        tier = "pro",
+                        credit = proMate.credit.ifBlank { p.credit },
+                        sizeKb = p.sizeKb + proMate.sizeKb,
+                        extraZipUrls = listOf(proMate.zipUrl),
+                        extraWhatsappUrls = listOfNotNull(proMate.whatsappUrl),
+                    )
+                )
+            } else {
+                result.add(p)
+            }
+        }
+        return result
+    }
+
     fun install(ctx: Context, pack: StorePack): Int {
-        val bytes = Klipy.download(pack.zipUrl)
-        return StickerPacks.importZip(ctx, pack.name, bytes.inputStream(), pack.id, pack.altUrl)
+        val urls = listOf(pack.zipUrl) + pack.extraZipUrls
+        val streams = urls.map { Klipy.download(it).inputStream() }
+        return StickerPacks.importZips(ctx, pack.name, streams, pack.id, pack.altUrl)
     }
 }
 
@@ -365,8 +403,9 @@ private fun StoreScreen(onBack: () -> Unit) {
                 error != null -> Text(error!!, Modifier.padding(16.dp))
                 list == null -> Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 else -> {
-                    val shown = if (tab == 0) list.filter { it.featured }
-                        else list.filter { search.isBlank() || it.name.contains(search, true) || it.author.contains(search, true) }
+                    val displayList = remember(list, isProUnlocked) { StickerStore.displayPacks(list, isProUnlocked) }
+                    val shown = if (tab == 0) displayList.filter { it.featured }
+                        else displayList.filter { search.isBlank() || it.name.contains(search, true) || it.author.contains(search, true) }
                     LazyColumn(Modifier.fillMaxSize()) {
                         if (tab == 1) item {
                             OutlinedTextField(
@@ -382,12 +421,20 @@ private fun StoreScreen(onBack: () -> Unit) {
                                 Spacer(Modifier.width(16.dp))
                                 Column(Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(pack.name, style = MaterialTheme.typography.titleMedium)
+                                        Text(
+                                            pack.name,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
                                         if (pack.isPro) {
                                             Text(
                                                 "PRO",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                softWrap = false,
                                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(6.dp))

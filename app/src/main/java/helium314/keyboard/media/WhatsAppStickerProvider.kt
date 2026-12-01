@@ -166,7 +166,7 @@ class WhatsAppStickerProvider : ContentProvider() {
 /** Downloads a WhatsApp-spec animated WebP ZIP, splits it into <=30-sticker chunks, and launches WhatsApp import. */
 object WhatsAppStickerBridge {
     private const val ACTION_ENABLE_PACK = "com.whatsapp.intent.action.ENABLE_STICKER_PACK"
-    private const val PACK_VERSION = "2"
+    private const val PACK_VERSION = "3"
 
     fun isWhatsAppInstalled(ctx: Context): Boolean {
         val pm = ctx.packageManager
@@ -197,19 +197,22 @@ object WhatsAppStickerBridge {
             if (ver == PACK_VERSION) return targetId to targetName
         }
 
-        // Download WhatsApp-spec ZIP (512x512 WebP <= 500 KB each) and split into 30-sticker chunks
-        val zipBytes = Klipy.download(waUrl)
-        val entries = mutableListOf<Pair<String, ByteArray>>()
-        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
-            var e = zis.nextEntry
-            while (e != null) {
-                if (!e.isDirectory && e.name.endsWith(".webp", ignoreCase = true)) {
-                    entries.add(e.name.substringAfterLast('/') to zis.readBytes())
+        // Download WhatsApp-spec ZIP(s) (512x512 WebP <= 500 KB each) and split into 25-sticker chunks
+        val waUrls = listOf(waUrl) + pack.extraWhatsappUrls
+        val entriesByName = linkedMapOf<String, ByteArray>()
+        for (url in waUrls) {
+            val zipBytes = Klipy.download(url)
+            ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+                var e = zis.nextEntry
+                while (e != null) {
+                    if (!e.isDirectory && e.name.endsWith(".webp", ignoreCase = true)) {
+                        entriesByName[e.name.substringAfterLast('/')] = zis.readBytes()
+                    }
+                    e = zis.nextEntry
                 }
-                e = zis.nextEntry
             }
         }
-        entries.sortBy { it.first }
+        val entries = entriesByName.entries.map { it.key to it.value }.sortedBy { it.first }
         require(entries.size >= 3) { "WhatsApp packs require at least 3 stickers" }
 
         // Fallback 96x96 PNG tray icon from the pack cover icon
