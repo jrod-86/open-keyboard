@@ -246,7 +246,7 @@ private class ReaderSpeaker {
         // Bounded 3-paragraph look-ahead buffer: stays up to 3 paragraphs ahead for seamless transitions
         val buffer = ArrayBlockingQueue<ReadyChunk>(3)
         val endMarker = ReadyChunk(-1, FloatArray(0), FloatArray(0))
-        @Volatile var producerError: String? = null
+        val producerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
         val pThread = Thread({
             try {
@@ -283,7 +283,7 @@ private class ReaderSpeaker {
                 // clean stop
             } catch (e: Exception) {
                 if (gen.get() == myGen) {
-                    producerError = e.message ?: "Could not generate speech"
+                    producerError.set(e.message ?: "Could not generate speech")
                     runCatching { buffer.offer(endMarker) }
                 }
             }
@@ -320,7 +320,7 @@ private class ReaderSpeaker {
                     val ready = buffer.take()
                     if (gen.get() != myGen) return@Thread
                     if (ready.index < 0) {
-                        val err = producerError
+                        val err = producerError.get()
                         onBusy(null)
                         if (err != null) onError(err) else onFinishedChapter()
                         return@Thread
