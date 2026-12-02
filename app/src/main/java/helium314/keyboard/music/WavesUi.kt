@@ -298,19 +298,25 @@ object Sorts {
     val artists = listOf("Name", "Most tracks")
     val playlists = listOf("My order", "Name")
     val trackSort = mutableIntStateOf(0); val albumSort = mutableIntStateOf(0); val artistSort = mutableIntStateOf(0); val playlistSort = mutableIntStateOf(0)
+    /** test 401 (Jarrod): shared across all tabs, toggled right from any Sort menu. */
+    val hideDuplicates = mutableStateOf(true)
     fun load(ctx: Context) {
         val p = ctx.getSharedPreferences("music", Context.MODE_PRIVATE)
         trackSort.intValue = p.getInt("sort_tracks", 0); albumSort.intValue = p.getInt("sort_albums", 0); artistSort.intValue = p.getInt("sort_artists", 0); playlistSort.intValue = p.getInt("sort_playlists", 0)
+        hideDuplicates.value = p.getBoolean("hide_duplicates", true)
     }
     fun save(ctx: Context) {
         ctx.getSharedPreferences("music", Context.MODE_PRIVATE).edit().putInt("sort_tracks", trackSort.intValue)
-            .putInt("sort_albums", albumSort.intValue).putInt("sort_artists", artistSort.intValue).putInt("sort_playlists", playlistSort.intValue).apply()
+            .putInt("sort_albums", albumSort.intValue).putInt("sort_artists", artistSort.intValue).putInt("sort_playlists", playlistSort.intValue)
+            .putBoolean("hide_duplicates", hideDuplicates.value).apply()
     }
 }
 
 @Composable
 private fun SortBar(options: List<String>, chosen: Int, onChoose: (Int) -> Unit, actions: (@Composable () -> Unit)? = null) {
+    val ctx = LocalContext.current
     var menu by remember { mutableStateOf(false) }
+    val hideDupes = Sorts.hideDuplicates.value
     Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Box {
             Row(Modifier.clip(RoundedCornerShape(8.dp)).clickable { menu = true }.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -320,6 +326,24 @@ private fun SortBar(options: List<String>, chosen: Int, onChoose: (Int) -> Unit,
             }
             DropdownMenu(menu, { menu = false }) {
                 options.forEachIndexed { i, o -> DropdownMenuItem({ Text(o, fontWeight = if (i == chosen) FontWeight.Bold else FontWeight.Normal) }, { menu = false; onChoose(i) }) }
+                androidx.compose.material3.HorizontalDivider()
+                DropdownMenuItem(
+                    text = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            androidx.compose.material3.Checkbox(
+                                checked = hideDupes,
+                                onCheckedChange = null,
+                                colors = androidx.compose.material3.CheckboxDefaults.colors(checkedColor = Accent)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Hide duplicates")
+                        }
+                    },
+                    onClick = {
+                        Sorts.hideDuplicates.value = !hideDupes
+                        Sorts.save(ctx)
+                    }
+                )
             }
         }
         Spacer(Modifier.weight(1f))
@@ -699,7 +723,7 @@ private fun PlaylistsTab(lib: Library, ui: PlayerUi, open: (Page) -> Unit) {
         dismissButton = { TextButton({ confirmDelete = false }) { Text("Cancel") } })
 }
 
-private fun sortedTracks(lib: Library, by: Int) = lib.uniqueSongs.let { songs -> when (by) {
+private fun sortedTracks(lib: Library, by: Int, hideDupes: Boolean) = (if (hideDupes) lib.uniqueSongs else lib.songs).let { songs -> when (by) {
     1 -> songs.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
     2 -> songs.sortedWith(compareBy({ it.album.lowercase() }, { it.disc }, { it.track }))
     3 -> songs.sortedByDescending { it.dateAdded }
@@ -710,7 +734,8 @@ private fun sortedTracks(lib: Library, by: Int) = lib.uniqueSongs.let { songs ->
 private fun TracksTab(lib: Library, ui: PlayerUi, open: (Page) -> Unit) {
     val ctx = LocalContext.current
     val by = Sorts.trackSort.intValue
-    val songs = remember(lib, by) { sortedTracks(lib, by) }
+    val hideDupes = Sorts.hideDuplicates.value
+    val songs = remember(lib, by, hideDupes) { sortedTracks(lib, by, hideDupes) }
     val state = TabScroll.tracks
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize()) {
@@ -727,19 +752,20 @@ private fun TracksTab(lib: Library, ui: PlayerUi, open: (Page) -> Unit) {
     }
 }
 
-private fun sortedAlbums(lib: Library, by: Int) = when (by) {
-    1 -> lib.albums.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
-    2 -> lib.albums.sortedByDescending { it.year }
-    3 -> lib.albums.sortedByDescending { it.dateAdded }
-    4 -> lib.albums.sortedWith(compareByDescending<Album> { it.songs.size }.thenBy { it.title.lowercase() })
-    else -> lib.albums
+private fun sortedAlbums(list: List<Album>, by: Int) = when (by) {
+    1 -> list.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
+    2 -> list.sortedByDescending { it.year }
+    3 -> list.sortedByDescending { it.dateAdded }
+    4 -> list.sortedWith(compareByDescending<Album> { it.songs.size }.thenBy { it.title.lowercase() })
+    else -> list.sortedBy { it.title.lowercase() }
 }
 
 @Composable
 private fun AlbumsTab(lib: Library, open: (Page) -> Unit) {
     val ctx = LocalContext.current
     val by = Sorts.albumSort.intValue.coerceIn(0, Sorts.albums.lastIndex)
-    // test 282/399/400 (Jarrod): real albums only — leave out playlists (by name or song overlap), playlist folders, and 1-track loose playlist songs
+    val hideDupes = Sorts.hideDuplicates.value
+    // test 282/399/400/401 (Jarrod): real albums only — leave out playlists (by name or song overlap), playlist folders, and 1-track loose playlist songs
     val playlists = Playlists.all.value
     val smarts = SmartLists.all.value
     val names = remember(playlists, smarts) {
@@ -749,8 +775,10 @@ private fun AlbumsTab(lib: Library, open: (Page) -> Unit) {
     }
     val playlistSets = remember(playlists) { playlists.map { it.songs.toHashSet() }.filter { it.isNotEmpty() } }
     val playlistSongIds = remember(playlistSets) { playlistSets.flatten().toHashSet() }
-    val albums = remember(lib, by, names, playlistSets, playlistSongIds) {
-        sortedAlbums(lib, by).filter { AlbumRules.looksLikeAlbum(it, names, playlistSongIds, playlistSets) }
+    val albums = remember(lib, by, hideDupes, names, playlistSets, playlistSongIds) {
+        val base = lib.albums.filter { AlbumRules.looksLikeAlbum(it, names, playlistSongIds, playlistSets) }
+        val deduped = if (hideDupes) AlbumRules.uniqueAlbums(base) else base
+        sortedAlbums(deduped, by)
     }
     val grid = TabScroll.albums
     val scope = rememberCoroutineScope()
@@ -776,7 +804,13 @@ private fun AlbumsTab(lib: Library, open: (Page) -> Unit) {
 private fun ArtistsTab(lib: Library, open: (Page) -> Unit) {
     val ctx = LocalContext.current
     val by = Sorts.artistSort.intValue
-    val artists = remember(lib, by) { if (by == 1) lib.artists.sortedByDescending { it.songs.size } else lib.artists }
+    val hideDupes = Sorts.hideDuplicates.value
+    val artists = remember(lib, by, hideDupes) {
+        val list = if (hideDupes) {
+            lib.artists.map { a -> a.copy(albums = AlbumRules.uniqueAlbums(a.albums), songs = AlbumRules.unique(a.songs)) }
+        } else lib.artists
+        if (by == 1) list.sortedByDescending { it.songs.size } else list
+    }
     val state = TabScroll.artists
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize()) {

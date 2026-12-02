@@ -214,7 +214,11 @@ internal fun PlaylistPage(id: Long, lib: Library, ui: PlayerUi, open: (Page) -> 
     val sortedView by androidx.compose.runtime.produceState(order.toList() to 0, mode, order.toList(), popVersion, popTick) {
         if (mode != "mine") value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { sortEntries(ctx, order.toList(), mode) }
     }
-    val shown: List<PlEntry> = if (mode == "mine") order.toList() else sortedView.first.takeIf { it.size == order.size } ?: order.toList()
+    val hideDupes = Sorts.hideDuplicates.value
+    val rawShown: List<PlEntry> = if (mode == "mine") order.toList() else sortedView.first.takeIf { it.size == order.size } ?: order.toList()
+    val shown: List<PlEntry> = if (hideDupes) {
+        rawShown.distinctBy { AlbumRules.titleKey(it.song.title).ifEmpty { "#${it.song.id}" } + "|" + AlbumRules.artistKey(it.song.artist) }
+    } else rawShown
     val notLookedUp = if (mode == "pop") sortedView.second else 0
     val shownSongs = shown.map { it.song }
     val state = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -370,6 +374,24 @@ internal fun PlaylistPage(id: Long, lib: Library, ui: PlayerUi, open: (Page) -> 
                                     { sortMenu = false; if (k != mode) { setMode(k); scope.launch { state.scrollToItem(0) } } })
                                 if (k == "mine") HorizontalDivider()
                             }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        androidx.compose.material3.Checkbox(
+                                            checked = hideDupes,
+                                            onCheckedChange = null,
+                                            colors = androidx.compose.material3.CheckboxDefaults.colors(checkedColor = Accent)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Hide duplicates")
+                                    }
+                                },
+                                onClick = {
+                                    Sorts.hideDuplicates.value = !hideDupes
+                                    Sorts.save(ctx)
+                                }
+                            )
                         }
                     }
                     Spacer(Modifier.weight(1f))

@@ -231,6 +231,21 @@ object AlbumRules {
         // by more than a few seconds, so the length no longer matters; live / remix / extended versions say so in the name
         songs.groupBy { titleKey(it.title).ifEmpty { "#" + it.id } + "|" + artistKey(it.artist) }.values.map { best(it) }
 
+    /**
+     * test 401 (Jarrod): collapses duplicate tracks inside each album and merges duplicate album entries
+     * (same album name + main artist saved in different folders with different MediaStore albumIds), keeping the fullest copy.
+     */
+    fun uniqueAlbums(albums: List<Album>): List<Album> =
+        albums.map { a ->
+            val u = unique(a.songs).sortedWith(compareBy({ it.disc }, { it.track }, { it.title.lowercase() }))
+            if (u.size == a.songs.size) a else a.copy(songs = u)
+        }.groupBy { titleKey(it.title).ifEmpty { "#" + it.id } + "|" + artistKey(it.artist) }
+            .values.map { copies ->
+                copies.sortedWith(compareByDescending<Album> { it.songs.size }
+                    .thenByDescending { it.year }
+                    .thenBy { it.dateAdded }).first()
+            }
+
     /** the copy with the best info: fixed in Fix song info, has its own artwork, a real album artist and year, then the oldest */
     private fun best(copies: List<Song>): Song = copies.sortedWith(compareByDescending<Song> { it.fixed }
         .thenByDescending { it.artFile.isNotEmpty() }
