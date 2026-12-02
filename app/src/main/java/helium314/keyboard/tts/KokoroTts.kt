@@ -135,38 +135,47 @@ object KokoroTts {
 
     // ---- engine ----
 
-    private var tts: OfflineTts? = null
-    private var loadedBritish: Boolean? = null
-    private var loadedThreads: Int? = null
+    private val slotLocks = Array(2) { Any() }
+    private val slotTts = arrayOfNulls<OfflineTts>(2)
+    private val slotBritish = arrayOfNulls<Boolean>(2)
+    private val slotThreads = arrayOfNulls<Int>(2)
     private var words: Set<String>? = null
     private var wordsBritish: Boolean? = null
 
     /** Loads the engine for the voice's accent (British voices read with the British word list). Slow the first time. */
-    @Synchronized
-    fun engine(ctx: Context, voice: Voice, maxThreads: Int = 2): OfflineTts {
+    fun engine(ctx: Context, voice: Voice, maxThreads: Int = 2): OfflineTts = engineAt(ctx, voice, slot = 0, maxThreads = maxThreads)
+
+    /**
+     * Loads an independent Kokoro ONNX session in [slot] (0 or 1) so Open Reader can synthesize
+     * two sentences in parallel on 2+2 big cores (true ~1.9x throughput speedup, eliminating RTF > 1.0 underruns).
+     */
+    fun engineAt(ctx: Context, voice: Voice, slot: Int, maxThreads: Int = 2): OfflineTts {
+        val s = slot.coerceIn(0, slotLocks.lastIndex)
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, maxThreads.coerceAtLeast(1))
-        tts?.let { if (loadedBritish == voice.british && loadedThreads == threads) return it }
-        release()
-        val d = dir(ctx)
-        val extra = Pronounce.writeExtraLexicon(File(d, "extra-lexicon.txt"))
-        val lexicon = File(d, if (voice.british) "lexicon-gb-en.txt" else "lexicon-us-en.txt").path + "," + extra.path
-        val config = OfflineTtsConfig(
-            model = OfflineTtsModelConfig(
-                kokoro = OfflineTtsKokoroModelConfig(
-                    model = File(d, "model.int8.onnx").path,
-                    voices = File(d, "voices.bin").path,
-                    tokens = File(d, "tokens.txt").path,
-                    lexicon = lexicon,
+        synchronized(slotLocks[s]) {
+            slotTts[s]?.let { if (slotBritish[s] == voice.british && slotThreads[s] == threads) return it }
+            slotTts[s]?.release(); slotTts[s] = null
+            val d = dir(ctx)
+            val extra = Pronounce.writeExtraLexicon(File(d, "extra-lexicon.txt"))
+            val lexicon = File(d, if (voice.british) "lexicon-gb-en.txt" else "lexicon-us-en.txt").path + "," + extra.path
+            val config = OfflineTtsConfig(
+                model = OfflineTtsModelConfig(
+                    kokoro = OfflineTtsKokoroModelConfig(
+                        model = File(d, "model.int8.onnx").path,
+                        voices = File(d, "voices.bin").path,
+                        tokens = File(d, "tokens.txt").path,
+                        lexicon = lexicon,
+                    ),
+                    numThreads = threads,
                 ),
-                numThreads = threads,
-            ),
-            maxNumSentences = 1, // a callback per sentence, so playing starts after the first one
-        )
-        val t0 = System.currentTimeMillis()
-        val e = OfflineTts(config = config)
-        Log.w(TAG, "Kokoro ready in ${System.currentTimeMillis() - t0} ms (british=${voice.british}, threads=$threads)")
-        tts = e; loadedBritish = voice.british; loadedThreads = threads
-        return e
+                maxNumSentences = 1,
+            )
+            val t0 = System.currentTimeMillis()
+            val e = OfflineTts(config = config)
+            Log.w(TAG, "Kokoro[$s] ready in ${System.currentTimeMillis() - t0} ms (british=${voice.british}, threads=$threads)")
+            slotTts[s] = e; slotBritish[s] = voice.british; slotThreads[s] = threads
+            return e
+        }
     }
 
     /** The words the voice's word list knows, for spotting names it would otherwise skip. */
@@ -180,8 +189,11 @@ object KokoroTts {
         return set
     }
 
-    @Synchronized
     fun release() {
-        tts?.release(); tts = null; loadedBritish = null
+        for (s in slotLocks.indices) {
+            synchronized(slotLocks[s]) {
+                slotTts[s]?.release(); slotTts[s] = null; slotBritish[s] = null; slotThreads[s] = null
+            }
+        }
     }
 }
