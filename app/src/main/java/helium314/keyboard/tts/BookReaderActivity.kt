@@ -725,6 +725,14 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             voice = selectedVoice,
             onBack = { pauseReading(); books = BookReaderStore.list(ctx); activeBook = null },
             onChapters = { if (chapters.size > 1) showChaptersDialog = true },
+            onNextChapter = {
+                if (chapterIdx + 1 < chapters.size) {
+                    val nextCh = chapterIdx + 1
+                    chapterIdx = nextCh; paraIdx = 0
+                    BookReaderStore.updateProgress(ctx, book.id, nextCh, 0)
+                    if (playing) startReadingFrom(nextCh, 0)
+                }
+            },
             onOpenHighlightOptions = { showHighlightDialog = true },
             onToggleCenterFollow = {
                 centerFollow = !centerFollow
@@ -1654,6 +1662,7 @@ private fun ReaderScreen(
     voice: ReaderVoice,
     onBack: () -> Unit,
     onChapters: () -> Unit,
+    onNextChapter: () -> Unit,
     onOpenHighlightOptions: () -> Unit,
     onToggleCenterFollow: () -> Unit,
     onToggleBackgroundPlay: () -> Unit,
@@ -1815,6 +1824,18 @@ private fun ReaderScreen(
                             color = dim,
                             modifier = Modifier.align(Alignment.CenterHorizontally),
                         )
+                    }
+                }
+            }
+            if (chapterIdx + 1 < chapterCount) {
+                item {
+                    Spacer(Modifier.height(20.dp))
+                    Button(
+                        onClick = onNextChapter,
+                        colors = ButtonDefaults.buttonColors(containerColor = accent),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    ) {
+                        Text("Next chapter (${chapterIdx + 2}/$chapterCount) →", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

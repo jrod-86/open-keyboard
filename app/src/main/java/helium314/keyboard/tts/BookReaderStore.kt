@@ -372,22 +372,25 @@ object BookReaderStore {
             val pageCount = doc.numberOfPages
             if (pageCount <= 0) throw IllegalStateException("This PDF has no pages.")
 
-            val stripper = PDFTextStripper().apply { sortByPosition = true }
-            val chapters = ArrayList<ReaderChapter>()
-            val pagesPerSection = if (pageCount <= 15) pageCount else 10
-            var p = 1
-            while (p <= pageCount) {
-                val end = minOf(pageCount, p + pagesPerSection - 1)
+            val stripper = PDFTextStripper().apply {
+                sortByPosition = true
+                addMoreFormatting = false
+            }
+            // Extract every page into ONE continuous scrollable book (test 412, Jarrod) — no artificial 10-page cutoff!
+            val allParas = ArrayList<String>()
+            var textPages = 0
+            for (p in 1..pageCount) {
                 stripper.startPage = p
-                stripper.endPage = end
-                val raw = stripper.getText(doc).orEmpty()
+                stripper.endPage = p
+                val raw = runCatching { stripper.getText(doc).orEmpty() }.getOrDefault("")
                 val paras = textToParagraphs(raw, dropPageNumbers = true)
                 if (paras.isNotEmpty()) {
-                    val label = if (pageCount <= pagesPerSection) title else "Pages $p–$end"
-                    chapters += ReaderChapter(label, paras)
+                    textPages++
+                    allParas.addAll(paras)
                 }
-                p = end + 1
             }
+            android.util.Log.w("OpenReader", "PDF '$title': $pageCount pages ($textPages with text), ${allParas.size} paragraphs")
+            val chapters = if (allParas.isNotEmpty()) listOf(ReaderChapter(title, allParas)) else emptyList()
             return Triple(title, author, chapters)
         }
     }
@@ -440,9 +443,18 @@ object BookReaderStore {
         var s = raw
             .replace("\uFEFF", "")
             .replace("\u00AD", "") // soft hyphen
+            .replace("\uFFFD", "") // replacement char from bad font encodings
+            .replace("\uFB00", "ff").replace("\uFB01", "fi").replace("\uFB02", "fl")
+            .replace("\uFB03", "ffi").replace("\uFB04", "ffl")
+            .replace(Regex("[\\uE000-\\uF8FF]"), "") // private-use PDF icon glyphs
             .replace("\r\n", "\n")
             .replace('\r', '\n')
             .replace(Regex("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]"), " ")
+            // Collapse PDF Table-of-Contents dot leaders ("Chapter 1 . . . . . . . 14" -> "Chapter 1 — 14")
+            .replace(Regex("(?:\\.\\s*){4,}"), " — ")
+            .replace(Regex("(?:…\\s*){2,}"), " — ")
+            .replace(Regex("(?:·\\s*){4,}"), " — ")
+            .replace(Regex("(?:_\\s*){4,}"), " ")
             // Dehyphenate words split across a line wrap
             .replace(Regex("([A-Za-z])-\\n([a-z])"), "$1$2")
             .trim()
