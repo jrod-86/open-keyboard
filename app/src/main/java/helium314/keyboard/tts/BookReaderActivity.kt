@@ -60,6 +60,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -414,6 +416,8 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     var speed by remember { mutableFloatStateOf(prefs.getFloat("speed", 1.0f)) }
     var fontSize by remember { mutableFloatStateOf(prefs.getFloat("font_size", 18f)) }
     var pageSwipeMode by remember { mutableStateOf(prefs.getBoolean("page_swipe_mode", false)) }
+    // test 409 (Jarrod): highlight block ("paragraph", "sentence", "none") + independent word-by-word switch
+    var highlightBlock by remember { mutableStateOf(prefs.getString("highlight_block", "paragraph") ?: "paragraph") }
     var wordHighlightMode by remember { mutableStateOf(prefs.getBoolean("word_highlight_mode", false)) }
     var currentWordIdx by remember { mutableIntStateOf(-1) }
     var bookmarks by remember { mutableStateOf<List<ReaderBookmark>>(emptyList()) }
@@ -435,6 +439,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
 
     var showVoicePicker by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
+    var showHighlightDialog by remember { mutableStateOf(false) }
     var showBookmarksDialog by remember { mutableStateOf(false) }
     var showAddSheet by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
@@ -584,6 +589,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             speed = speed,
             fontSize = fontSize,
             pageSwipeMode = pageSwipeMode,
+            highlightBlock = highlightBlock,
             wordHighlightMode = wordHighlightMode,
             bookmarks = bookmarks,
             accent = accent,
@@ -594,10 +600,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                 pageSwipeMode = !pageSwipeMode
                 prefs.edit().putBoolean("page_swipe_mode", pageSwipeMode).apply()
             },
-            onToggleWordHighlight = {
-                wordHighlightMode = !wordHighlightMode
-                prefs.edit().putBoolean("word_highlight_mode", wordHighlightMode).apply()
-            },
+            onOpenHighlightOptions = { showHighlightDialog = true },
             onToggleBookmark = {
                 val txt = paragraphs.getOrNull(paraIdx).orEmpty()
                 val added = BookReaderStore.toggleBookmark(ctx, book.id, chapterIdx, paraIdx, txt)
@@ -830,6 +833,62 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                 }
             },
             confirmButton = { TextButton({ showChaptersDialog = false }) { Text("Close") } },
+        )
+    }
+
+    // ---- HIGHLIGHT OPTIONS DIALOG (Paragraph / Sentence / None + Word-by-word) ----
+    if (showHighlightDialog) {
+        fun setBlock(b: String) {
+            highlightBlock = b
+            if (b == "none" && !wordHighlightMode) {
+                wordHighlightMode = true
+                prefs.edit().putBoolean("word_highlight_mode", true).apply()
+            }
+            prefs.edit().putString("highlight_block", b).apply()
+        }
+        fun setWord(on: Boolean) {
+            wordHighlightMode = on
+            if (!on && highlightBlock == "none") {
+                highlightBlock = "paragraph"
+                prefs.edit().putString("highlight_block", "paragraph").apply()
+            }
+            prefs.edit().putBoolean("word_highlight_mode", on).apply()
+        }
+        AlertDialog(
+            onDismissRequest = { showHighlightDialog = false },
+            title = { Text("Highlighting", fontWeight = FontWeight.Bold, fontSize = 18.sp) },
+            text = {
+                Column(Modifier.fillMaxWidth()) {
+                    Text("Section highlight", fontSize = 13.sp, color = Color(0xFF9EA3AA))
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        EnginePill("Paragraph", highlightBlock == "paragraph", accent, Modifier.weight(1f)) { setBlock("paragraph") }
+                        EnginePill("Sentence", highlightBlock == "sentence", accent, Modifier.weight(1f)) { setBlock("sentence") }
+                        EnginePill("None", highlightBlock == "none", accent, Modifier.weight(1f)) { setBlock("none") }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable { setWord(!wordHighlightMode) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Word-by-word highlight", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                            Text("Highlights each word as it's spoken (stackable with Sentence or Paragraph)", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = wordHighlightMode,
+                            onCheckedChange = { setWord(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = accent),
+                        )
+                    }
+                }
+            },
+            confirmButton = { TextButton({ showHighlightDialog = false }) { Text("Done", color = accent) } },
         )
     }
 
@@ -1258,12 +1317,28 @@ private fun LibraryScreen(
 
 private const val PARAS_PER_PAGE = 6
 
+private fun isSentenceEnd(word: String): Boolean {
+    val t = word.trimEnd('"', '\'', '”', '’', ')', ']')
+    return t.endsWith('.') || t.endsWith('!') || t.endsWith('?') || t.endsWith('…')
+}
+
+private fun sentenceRange(words: List<String>, activeIdx: Int): IntRange {
+    if (words.isEmpty()) return IntRange.EMPTY
+    val idx = activeIdx.coerceIn(0, words.lastIndex)
+    var start = idx
+    while (start > 0 && !isSentenceEnd(words[start - 1])) start--
+    var end = idx
+    while (end < words.lastIndex && !isSentenceEnd(words[end])) end++
+    return start..end
+}
+
 @Composable
 private fun ParagraphCard(
     idx: Int,
     text: String,
     active: Boolean,
     activeWordIdx: Int,
+    highlightBlock: String,
     wordHighlightMode: Boolean,
     bookmarked: Boolean,
     playing: Boolean,
@@ -1271,11 +1346,7 @@ private fun ParagraphCard(
     accent: Color,
     onClick: () -> Unit,
 ) {
-    val bg = when {
-        active && !wordHighlightMode -> accent.copy(alpha = 0.16f)
-        active && wordHighlightMode -> accent.copy(alpha = 0.06f)
-        else -> Color.Transparent
-    }
+    val bg = if (active && highlightBlock == "paragraph") accent.copy(alpha = 0.16f) else Color.Transparent
     val textColor = when {
         active -> MaterialTheme.colorScheme.onBackground
         playing -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f)
@@ -1288,7 +1359,7 @@ private fun ParagraphCard(
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
-        if (active) {
+        if (active && highlightBlock != "none") {
             Box(
                 Modifier.width(3.5.dp).height(24.dp)
                     .clip(RoundedCornerShape(2.dp))
@@ -1300,18 +1371,31 @@ private fun ParagraphCard(
             if (bookmarked) {
                 Text("🔖 Bookmarked", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent, modifier = Modifier.padding(bottom = 3.dp))
             }
-            if (active && wordHighlightMode && activeWordIdx >= 0) {
+            val needWordSpans = active && (highlightBlock == "sentence" || wordHighlightMode)
+            if (needWordSpans) {
                 val words = remember(text) { text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() } }
-                val annotated = remember(words, activeWordIdx, accent) {
+                val wiTarget = if (activeWordIdx >= 0) activeWordIdx else 0
+                val sentSpan = remember(words, wiTarget, highlightBlock) {
+                    if (highlightBlock == "sentence") sentenceRange(words, wiTarget) else IntRange.EMPTY
+                }
+                val annotated = remember(words, activeWordIdx, sentSpan, highlightBlock, wordHighlightMode, accent) {
                     buildAnnotatedString {
                         for (wi in words.indices) {
-                            if (wi > 0) append(' ')
-                            if (wi == activeWordIdx) {
-                                withStyle(SpanStyle(background = accent.copy(alpha = 0.45f), color = Color.White, fontWeight = FontWeight.Bold)) {
+                            val inSent = wi in sentSpan
+                            val isWord = wordHighlightMode && activeWordIdx >= 0 && wi == activeWordIdx
+                            if (wi > 0) {
+                                if (inSent && (wi - 1) in sentSpan) {
+                                    withStyle(SpanStyle(background = accent.copy(alpha = 0.22f))) { append(' ') }
+                                } else append(' ')
+                            }
+                            when {
+                                isWord -> withStyle(SpanStyle(background = accent.copy(alpha = 0.55f), color = Color.White, fontWeight = FontWeight.Bold)) {
                                     append(words[wi])
                                 }
-                            } else {
-                                append(words[wi])
+                                inSent -> withStyle(SpanStyle(background = accent.copy(alpha = 0.22f), color = Color.White)) {
+                                    append(words[wi])
+                                }
+                                else -> append(words[wi])
                             }
                         }
                     }
@@ -1327,7 +1411,7 @@ private fun ParagraphCard(
                     text = text,
                     fontSize = fontSize.sp,
                     lineHeight = (fontSize * 1.52f).sp,
-                    fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                    fontWeight = if (active && highlightBlock == "paragraph") FontWeight.Medium else FontWeight.Normal,
                     color = textColor,
                 )
             }
@@ -1349,6 +1433,7 @@ private fun ReaderScreen(
     speed: Float,
     fontSize: Float,
     pageSwipeMode: Boolean,
+    highlightBlock: String,
     wordHighlightMode: Boolean,
     bookmarks: List<ReaderBookmark>,
     accent: Color,
@@ -1356,7 +1441,7 @@ private fun ReaderScreen(
     onBack: () -> Unit,
     onChapters: () -> Unit,
     onTogglePageMode: () -> Unit,
-    onToggleWordHighlight: () -> Unit,
+    onOpenHighlightOptions: () -> Unit,
     onToggleBookmark: () -> Unit,
     onOpenBookmarks: () -> Unit,
     onFontDelta: (Float) -> Unit,
@@ -1454,6 +1539,7 @@ private fun ReaderScreen(
                             text = paragraphs[idx],
                             active = idx == currentPara,
                             activeWordIdx = if (idx == currentPara) currentWord else -1,
+                            highlightBlock = highlightBlock,
                             wordHighlightMode = wordHighlightMode,
                             bookmarked = idx in bookmarkedSet,
                             playing = playing,
@@ -1493,6 +1579,7 @@ private fun ReaderScreen(
                         text = text,
                         active = idx == currentPara,
                         activeWordIdx = if (idx == currentPara) currentWord else -1,
+                        highlightBlock = highlightBlock,
                         wordHighlightMode = wordHighlightMode,
                         bookmarked = idx in bookmarkedSet,
                         playing = playing,
@@ -1521,13 +1608,20 @@ private fun ReaderScreen(
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                val hlLabel = when {
+                    highlightBlock == "sentence" && wordHighlightMode -> "Sent + Word"
+                    highlightBlock == "paragraph" && wordHighlightMode -> "Para + Word"
+                    highlightBlock == "sentence" -> "Sentence"
+                    highlightBlock == "none" -> "Word"
+                    else -> "Paragraph"
+                }
                 Box(
                     Modifier.clip(RoundedCornerShape(6.dp))
                         .background(accent.copy(alpha = 0.14f))
-                        .clickable(onClick = onToggleWordHighlight)
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                        .clickable(onClick = onOpenHighlightOptions)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
                 ) {
-                    Text(if (wordHighlightMode) "🔤 Word" else "¶ Para", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent)
+                    Text("$hlLabel ▾", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent)
                 }
                 if (busyText != null) {
                     Spacer(Modifier.width(6.dp))
