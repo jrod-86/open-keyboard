@@ -35,3 +35,5 @@
 -dontwarn javax.imageio.**
 -dontwarn javax.swing.**
 -keep class org.jaudiotagger.** { *; }
+# pdfbox-android optional JPEG2000 image filter (unused for text extraction)
+-dontwarn com.gemalto.jp2.**
