@@ -161,10 +161,15 @@ object Popularity {
             val dis = r.optString("disambiguation").lowercase()
             if ("live" in dis || "remix" in dis || "demo" in dis) continue
             out += r.optString("id")
-            r.optJSONArray("tags")?.let { t -> for (x in 0 until t.length()) t.optJSONObject(x)?.let { o -> votes.merge(o.optString("name").lowercase(), maxOf(1, o.optInt("count")), Int::plus) } }
+            r.optJSONArray("tags")?.let { t ->
+                for (x in 0 until t.length()) t.optJSONObject(x)?.let { o ->
+                    val name = o.optString("name").lowercase().replace(":", " ").replace(",", " ").trim()
+                    if (name.isNotEmpty()) votes.merge(name, maxOf(1, o.optInt("count")), Int::plus)
+                }
+            }
             if (out.size >= 10) break
         }
-        if (votes.isNotEmpty()) tagsFound[key(s)] = votes.entries.sortedByDescending { it.value }.take(6).joinToString(",") { it.key }
+        if (votes.isNotEmpty()) tagsFound[key(s)] = votes.entries.sortedByDescending { it.value }.take(8).joinToString(",") { "${it.key}:${it.value}" }
         return out
     }
 

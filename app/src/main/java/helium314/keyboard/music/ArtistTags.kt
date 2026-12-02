@@ -45,11 +45,24 @@ object ArtistTags {
         val want = key(artist)
         val tags = runCatching {
             val a = JSONObject(body).getJSONArray("artists")
+            // test 396 (Jarrod): pick the highest-voted exact-name artist (avoids obscure same-name collisions)
+            // and keep MusicBrainz tag vote counts ("tag:count") so 1-vote noise tags can't beat consensus genres.
             val hit = (0 until a.length()).map { a.getJSONObject(it) }
-                .firstOrNull { it.optInt("score") >= 85 && key(it.optString("name")) == want }
+                .filter { it.optInt("score") >= 85 && key(it.optString("name")) == want }
+                .maxWithOrNull(compareBy<JSONObject>({ o ->
+                    val t = o.optJSONArray("tags") ?: return@compareBy 0
+                    var sum = 0
+                    for (i in 0 until t.length()) sum += maxOf(1, t.optJSONObject(i)?.optInt("count") ?: 0)
+                    sum
+                }, { it.optInt("score") }))
             val votes = HashMap<String, Int>()
-            hit?.optJSONArray("tags")?.let { t -> for (i in 0 until t.length()) t.optJSONObject(i)?.let { o -> votes.merge(o.optString("name").lowercase(), maxOf(1, o.optInt("count")), Int::plus) } }
-            votes.entries.sortedByDescending { it.value }.take(10).joinToString(",") { it.key }
+            hit?.optJSONArray("tags")?.let { t ->
+                for (i in 0 until t.length()) t.optJSONObject(i)?.let { o ->
+                    val name = o.optString("name").lowercase().replace(":", " ").replace(",", " ").trim()
+                    if (name.isNotEmpty()) votes.merge(name, maxOf(1, o.optInt("count")), Int::plus)
+                }
+            }
+            votes.entries.sortedByDescending { it.value }.take(12).joinToString(",") { "${it.key}:${it.value}" }
         }.getOrDefault("")
         (all(ctx) as ConcurrentHashMap)[want] = tags
         save(ctx)

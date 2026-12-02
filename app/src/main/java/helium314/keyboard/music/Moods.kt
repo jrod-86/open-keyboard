@@ -76,33 +76,178 @@ object Moods {
         else -> "🌙 Wind down" to byId("sleep")!!
     }
 
-    // ---- genres: messy tags tidied into a few groups ----
+    // ---- genres: messy tags tidied into clean, high-precision groups (test 396 overhaul) ----
     val groups = listOf("Rock", "Metal", "Punk", "Pop", "Hip-hop", "Dance", "Electronic", "R&B", "Funk & Soul", "Jazz", "Blues",
         "Country", "Folk", "Indie", "Classical", "Ambient", "Soundtrack", "Reggae", "Latin", "World")
+
+    /**
+     * Exact & multi-word genre rules. Ordered so compound genres (e.g. "rap rock", "garage rock", "rock opera",
+     * "acoustic rock", "jazz rap", "country pop") always win over loose single-word fallbacks.
+     */
     private val rules = listOf(
-        "Metal" to listOf("metal", "metalcore", "djent", "grindcore", "thrash", "doom metal", "heavy metal", "nu metal", "death metal", "black metal"),
-        "Punk" to listOf("punk", "hardcore punk", "pop punk", "post-punk", "emo", "grunge", "skate punk"),
-        "Hip-hop" to listOf("hip hop", "hip-hop", "hiphop", "rap", "gangsta rap", "boom bap", "g-funk", "drill", "grime", "east coast hip hop", "west coast hip hop", "southern hip hop", "conscious hip hop", "hardcore hip hop"),
-        "Dance" to listOf("dance", "house", "vocal house", "deep house", "electro house", "progressive house", "tropical house", "hip house", "edm", "future bass", "big room", "techno", "trance", "disco", "dubstep", "drum and bass", "dnb", "uk garage", "garage", "speed garage", "2-step", "2 step", "eurodance", "club", "club dance"),
-        "Electronic" to listOf("electronic", "electro", "synthwave", "idm", "downtempo", "trip hop", "chillout", "lo-fi", "lofi", "electronica"),
-        "R&B" to listOf("r&b", "rnb", "r and b", "rhythm and blues", "contemporary r&b", "neo soul", "new jack swing", "quiet storm"),
-        "Funk & Soul" to listOf("soul", "funk", "motown", "gospel", "northern soul", "disco funk"),
-        "Jazz" to listOf("jazz", "swing", "bebop", "bossa nova", "smooth jazz", "big band"),
-        "Blues" to listOf("blues", "delta blues", "chicago blues", "blues rock"),
-        "Country" to listOf("country", "country pop", "country rock", "bluegrass", "americana", "honky tonk", "outlaw country", "nashville", "alt-country"),
-        "Folk" to listOf("folk", "singer-songwriter", "acoustic", "folk rock", "indie folk"),
-        "Indie" to listOf("indie", "indie rock", "indie pop", "alternative rock", "alternative", "alt rock", "post-grunge", "shoegaze", "dream pop", "britpop"),
-        "Classical" to listOf("classical", "orchestra", "symphony", "baroque", "opera", "chamber music"),
-        "Ambient" to listOf("ambient", "new age", "meditation", "drone"),
-        "Soundtrack" to listOf("soundtrack", "film score", "movie soundtrack", "musical", "video game music"),
-        "Reggae" to listOf("reggae", "ska", "dancehall", "dub", "roots reggae", "lovers rock", "reggae fusion"),
-        "Latin" to listOf("latin", "reggaeton", "salsa", "bachata", "cumbia", "samba", "k-pop", "kpop", "latin pop"),
-        "Rock" to listOf("rock", "classic rock", "hard rock", "heartland rock", "arena rock", "southern rock", "new wave", "glam rock", "prog rock", "progressive rock", "psychedelic rock"),
-        "Pop" to listOf("pop", "dance pop", "electropop", "synthpop", "pop rock", "piano pop", "piano rock", "soft rock", "teen pop", "boy band", "girl group", "bubblegum pop", "adult contemporary", "europop"),
-        "World" to listOf("world", "afrobeat", "afropop", "celtic", "khmer", "bollywood", "arabic"),
+        "Metal" to listOf(
+            "metal", "heavy metal", "metalcore", "deathcore", "djent", "grindcore", "thrash", "thrash metal",
+            "doom metal", "nu metal", "nu-metal", "rap metal", "funk metal", "folk metal", "glam metal", "hair metal",
+            "power metal", "progressive metal", "prog metal", "symphonic metal", "melodic death metal",
+            "death metal", "black metal", "sludge metal", "groove metal", "speed metal", "industrial metal",
+            "gothic metal", "alternative metal", "alt metal", "stoner metal", "viking metal", "post-metal", "post metal",
+            "melodic metalcore", "christian metal", "crossover thrash"
+        ),
+        "Punk" to listOf(
+            "punk", "punk rock", "hardcore punk", "pop punk", "post-punk", "post punk", "emo", "skate punk",
+            "melodic hardcore", "crust punk", "anarcho-punk", "ska punk", "horror punk", "street punk",
+            "celtic punk", "folk punk", "dance-punk", "dance punk", "screamo", "midwest emo", "garage punk"
+        ),
+        "Hip-hop" to listOf(
+            "hip hop", "hip-hop", "hiphop", "rap", "gangsta rap", "boom bap", "g-funk", "g funk",
+            "trap", "trap music", "drill", "uk drill", "grime", "east coast hip hop", "west coast hip hop",
+            "southern hip hop", "conscious hip hop", "hardcore hip hop", "pop rap", "jazz rap", "cloud rap",
+            "emo rap", "mumble rap", "dirty south", "crunk", "hyphy", "chopped and screwed",
+            "old school hip hop", "golden age hip hop", "alternative hip hop", "underground hip hop",
+            "experimental hip hop", "political hip hop", "uk hip hop", "australian hip hop", "aussie hip hop",
+            "french hip hop", "latin hip hop", "lo-fi hip hop", "lofi hip hop", "southern rap",
+            "east coast rap", "west coast rap", "hardcore rap", "melodic rap"
+        ),
+        "Dance" to listOf(
+            "dance", "dance music", "electronic dance music", "electronic dance", "club music", "club dance",
+            "house", "vocal house", "deep house", "electro house", "progressive house", "tropical house",
+            "tech house", "melodic house", "acid house", "chicago house", "french house", "funky house",
+            "hip house", "slap house", "future house", "bass house", "edm", "future bass", "big room",
+            "techno", "minimal techno", "detroit techno", "acid techno", "dub techno",
+            "trance", "psytrance", "progressive trance", "uplifting trance", "vocal trance",
+            "disco", "nu-disco", "nu disco", "italo-disco", "italo disco",
+            "dubstep", "brostep", "melodic dubstep", "drum and bass", "drum & bass", "dnb",
+            "liquid dnb", "liquid funk", "jungle", "uk garage", "speed garage", "2-step", "2 step",
+            "eurodance", "hardstyle", "hardcore techno", "happy hardcore", "gabber",
+            "breakbeat", "big beat", "hands up", "melbourne bounce"
+        ),
+        "Electronic" to listOf(
+            "electronic", "electro", "synthwave", "retrowave", "vaporwave", "idm", "downtempo",
+            "trip hop", "trip-hop", "chillout", "chillwave", "lo-fi", "lofi", "electronica",
+            "indietronica", "indie electronic", "ambient techno", "future garage", "darkwave", "coldwave",
+            "ebm", "industrial", "electro-industrial", "glitch", "glitch hop", "electro swing",
+            "uk bass", "leftfield", "folktronica", "experimental electronic", "chiptune", "bitpop"
+        ),
+        "R&B" to listOf(
+            "r&b", "rnb", "r and b", "rhythm and blues", "contemporary r&b", "alternative r&b",
+            "alt r&b", "alt-r&b", "neo soul", "neo-soul", "new jack swing", "quiet storm",
+            "hip hop soul", "trap soul", "pbr&b", "urban contemporary", "slow jam", "slow jams"
+        ),
+        "Funk & Soul" to listOf(
+            "soul", "funk", "motown", "gospel", "northern soul", "disco funk", "classic soul",
+            "southern soul", "blue-eyed soul", "blue eyed soul", "psychedelic soul", "p-funk", "p funk",
+            "boogie", "funk soul", "soul funk", "deep funk", "latin soul", "philadelphia soul",
+            "philly soul", "memphis soul"
+        ),
+        "Jazz" to listOf(
+            "jazz", "swing", "bebop", "hard bop", "cool jazz", "modal jazz", "free jazz",
+            "bossa nova", "smooth jazz", "big band", "jazz fusion", "acid jazz", "nu jazz",
+            "vocal jazz", "gypsy jazz", "soul jazz", "contemporary jazz", "dixieland", "ragtime",
+            "jazz funk", "latin jazz"
+        ),
+        "Blues" to listOf(
+            "blues", "delta blues", "chicago blues", "electric blues", "acoustic blues",
+            "country blues", "texas blues", "piedmont blues", "jump blues", "soul blues",
+            "modern blues", "british blues"
+        ),
+        "Country" to listOf(
+            "country", "country pop", "country rock", "bluegrass", "americana", "honky tonk",
+            "outlaw country", "nashville", "nashville sound", "alt-country", "alt country",
+            "alternative country", "contemporary country", "bro-country", "bro country",
+            "country rap", "country folk", "neotraditional country", "red dirt", "western swing",
+            "classic country"
+        ),
+        "Folk" to listOf(
+            "folk", "singer-songwriter", "singer songwriter", "acoustic", "indie folk",
+            "contemporary folk", "traditional folk", "american folk", "british folk", "celtic folk",
+            "irish folk", "chamber folk", "freak folk", "psychedelic folk", "neofolk", "acoustic folk",
+            "anti-folk"
+        ),
+        "Indie" to listOf(
+            "indie", "indie rock", "indie pop", "alternative rock", "alternative", "alt rock",
+            "shoegaze", "dream pop", "britpop", "chamber pop", "jangle pop", "twee pop",
+            "lo-fi indie", "baroque pop", "art pop", "post-britpop", "slacker rock", "bedroom pop"
+        ),
+        "Classical" to listOf(
+            "classical", "orchestra", "orchestral", "symphony", "symphonic", "baroque", "opera",
+            "chamber music", "modern classical", "contemporary classical", "neoclassical", "neo-classical",
+            "romantic classical", "choral", "gregorian chant", "piano solo", "solo piano",
+            "string quartet", "concerto", "sonata"
+        ),
+        "Ambient" to listOf(
+            "ambient", "new age", "meditation", "drone", "dark ambient", "space ambient",
+            "soundscape", "sleep music", "nature sounds"
+        ),
+        "Soundtrack" to listOf(
+            "soundtrack", "film score", "movie soundtrack", "musical", "video game music",
+            "ost", "original soundtrack", "television music", "tv soundtrack", "anime soundtrack",
+            "broadway", "show tunes", "stage & screen"
+        ),
+        "Reggae" to listOf(
+            "reggae", "ska", "dancehall", "dub", "roots reggae", "lovers rock", "reggae fusion",
+            "rocksteady", "ragga", "reggae rock", "dub poetry", "mento", "calypso", "soca"
+        ),
+        "Latin" to listOf(
+            "latin", "reggaeton", "salsa", "bachata", "cumbia", "samba", "latin pop",
+            "merengue", "mariachi", "ranchera", "norteno", "corrido", "banda", "tejano",
+            "bolero", "tango", "flamenco", "latin rock", "latin trap", "urbano latino",
+            "mpb", "forro", "sertanejo", "pagode", "baile funk", "funk carioca"
+        ),
+        "Rock" to listOf(
+            "rock", "classic rock", "hard rock", "heartland rock", "arena rock", "southern rock",
+            "new wave", "glam rock", "prog rock", "progressive rock", "psychedelic rock",
+            "grunge", "post-grunge", "post grunge", "garage rock", "rap rock", "rock opera",
+            "acoustic rock", "blues rock", "folk rock", "pop rock", "soft rock", "piano rock",
+            "stoner rock", "surf rock", "rock and roll", "rock n roll", "rockabilly", "pub rock",
+            "art rock", "space rock", "math rock", "noise rock", "post-rock", "post rock",
+            "yacht rock", "album rock", "aor", "krautrock", "christian rock", "funk rock",
+            "dance rock", "electronic rock", "industrial rock", "gothic rock"
+        ),
+        "Pop" to listOf(
+            "pop", "dance pop", "dance-pop", "electropop", "electro-pop", "synthpop", "synth-pop",
+            "synth pop", "piano pop", "teen pop", "boy band", "girl group", "bubblegum pop",
+            "adult contemporary", "europop", "k-pop", "kpop", "j-pop", "jpop", "c-pop", "cpop",
+            "cantopop", "mandopop", "city pop", "hyperpop", "alt-pop", "alt pop", "power pop",
+            "sunshine pop", "acoustic pop", "pop soul", "mainstream pop", "uk pop", "australian pop",
+            "swedish pop", "nordic pop", "french pop", "schlager", "easy listening"
+        ),
+        "World" to listOf(
+            "world", "world music", "afrobeat", "afrobeats", "afropop", "amapiano", "highlife",
+            "celtic", "khmer", "bollywood", "filmi", "bhangra", "arabic", "middle eastern",
+            "indian classical", "qawwali", "fado", "chanson", "klezmer", "gamelan", "polka",
+            "zydeco", "cajun", "worldbeat"
+        ),
     )
-    // test 367 (Jarrod): O(1) HashMap whole-word/phrase matcher (zero Regexes -> ~100x faster, ~15 ms for 2,000+ songs!)
+
+    /** Standard ID3v1 numeric genre codes (e.g. "(7)" or "7" -> "hip hop") so old MP3 tags decode cleanly. */
+    private val id3v1Genres = mapOf(
+        0 to "blues", 1 to "classic rock", 2 to "country", 3 to "dance", 4 to "disco", 5 to "funk",
+        6 to "grunge", 7 to "hip hop", 8 to "jazz", 9 to "metal", 10 to "new age", 13 to "pop",
+        14 to "r&b", 15 to "rap", 16 to "reggae", 17 to "rock", 18 to "techno", 19 to "industrial",
+        20 to "alternative", 21 to "ska", 22 to "death metal", 24 to "soundtrack", 25 to "euro-techno",
+        26 to "ambient", 27 to "trip hop", 31 to "trance", 32 to "classical", 35 to "house",
+        38 to "gospel", 40 to "alternative rock", 42 to "soul", 43 to "punk", 47 to "hard rock",
+        52 to "electronic", 53 to "folk", 54 to "eurodance", 55 to "dream pop", 56 to "southern rock",
+        79 to "hard rock", 80 to "folk", 81 to "folk rock", 86 to "latin", 92 to "progressive rock",
+        93 to "psychedelic rock", 94 to "symphonic rock", 98 to "easy listening", 121 to "punk rock",
+        125 to "dancehall", 127 to "drum and bass", 128 to "club dance", 131 to "indie", 132 to "britpop",
+        137 to "heavy metal", 138 to "black metal", 144 to "thrash metal",
+    )
+
+    /** Words that are ambiguous inside multi-word tags ("garage rock", "rock opera", "acoustic rock", "full house", "dub techno") and must ONLY match as exact tags or explicit phrases. */
+    private val ambiguousWords = setOf(
+        "garage", "opera", "club", "house", "world", "acoustic", "dub", "swing", "drill",
+        "score", "musical", "drone", "nashville", "alternative", "electro", "electronic",
+        "dance", "banda", "boogie", "jungle", "industrial", "meditation", "orchestra",
+        "orchestral", "symphony", "symphonic", "choral", "tango", "bolero", "corrido"
+    )
+
+    // test 367/396 (Jarrod): O(1) HashMap phrase-first matcher (zero Regexes -> ~15 ms for 2,000+ songs!)
     private fun normTag(s: String): String {
+        val trimmed = s.trim()
+        // Decode ID3v1 numeric genre tags like "(17)" or "7"
+        val numStr = if (trimmed.startsWith("(") && trimmed.endsWith(")")) trimmed.substring(1, trimmed.length - 1) else trimmed
+        numStr.toIntOrNull()?.let { code -> return id3v1Genres[code].orEmpty() }
         val sb = StringBuilder(s.length)
         var prevSpace = true
         for (ch in s) {
@@ -115,71 +260,148 @@ object Moods {
         }
         return sb.toString().trimEnd()
     }
-    private val exactGenreMap: Map<String, String> = HashMap<String, String>(256).apply {
+    private val exactGenreMap: Map<String, String> = HashMap<String, String>(512).apply {
         for ((g, words) in rules) for (w in words) putIfAbsent(normTag(w), g)
     }
-    private val bigramGenreMap: Map<String, String> = HashMap<String, String>(128).apply {
+    private val trigramGenreMap: Map<String, String> = HashMap<String, String>(64).apply {
         for ((g, words) in rules) for (w in words) {
             val n = normTag(w)
-            if (' ' in n) putIfAbsent(n, g)
+            if (n.count { it == ' ' } == 2) putIfAbsent(n, g)
         }
     }
-    private val wordGenreMap: Map<String, String> = HashMap<String, String>(128).apply {
+    private val bigramGenreMap: Map<String, String> = HashMap<String, String>(256).apply {
         for ((g, words) in rules) for (w in words) {
             val n = normTag(w)
-            if (' ' !in n) putIfAbsent(n, g)
+            if (n.count { it == ' ' } == 1) putIfAbsent(n, g)
         }
     }
-    /** Generic catch-all genres that should yield to specific genres (e.g. "pop, country" -> Country, "pop, hip hop" -> Hip-hop). */
+    private val safeWordGenreMap: Map<String, String> = HashMap<String, String>(128).apply {
+        for ((g, words) in rules) for (w in words) {
+            val n = normTag(w)
+            if (' ' !in n && n !in ambiguousWords) putIfAbsent(n, g)
+        }
+    }
     private val broadGenres = setOf("Pop", "Rock")
+    /** Categories that must never be polluted by borderline/crossover songs (e.g. a Pop song with 1 Hip-hop tag). */
+    private val strictGenres = setOf("Hip-hop", "Metal", "Punk", "Classical", "Jazz", "Country", "Reggae", "Latin")
+    /** Broader genres a borderline strict-genre crossover can safely fall back to if it has a strong signal there. */
+    private val fallbackParentGenres = setOf("Pop", "Rock", "Indie", "Electronic", "Dance", "R&B")
+    private val ignoredArtists = setOf("", "various artists", "various", "unknown artist", "unknown", "soundtrack", "original soundtrack")
 
     private fun matchTag(raw: String): String? {
         val n = normTag(raw)
         if (n.isEmpty()) return null
         exactGenreMap[n]?.let { return it }
         val words = n.split(' ')
+        if (words.size >= 3) {
+            for (i in 0 until words.size - 2) {
+                trigramGenreMap["${words[i]} ${words[i + 1]} ${words[i + 2]}"]?.let { return it }
+            }
+        }
         if (words.size >= 2) {
             for (i in 0 until words.size - 1) {
                 bigramGenreMap["${words[i]} ${words[i + 1]}"]?.let { return it }
             }
         }
-        var broadHit: String? = null
-        for (w in words) {
-            val g = wordGenreMap[w] ?: continue
-            if (g !in broadGenres) return g
-            if (broadHit == null) broadHit = g
+        // English genre compounds put the head genre LAST ("melodic death metal" -> metal, "jazz rap" -> rap, "rap rock" -> rock)
+        for (i in words.size - 1 downTo 0) {
+            safeWordGenreMap[words[i]]?.let { return it }
         }
-        return broadHit
+        return null
     }
 
-    /** Adds weighted genre votes from a comma/semicolon/slash-separated tag string. */
+    /**
+     * Parses a comma/semicolon/slash-separated tag string (supporting both new "tag:count" and legacy "tag" formats)
+     * and adds calibrated per-source votes without synonym double-counting or 1-vote noise pollution.
+     */
     private fun voteTags(tags: String, weight: Float, scores: MutableMap<String, Float>) {
         if (tags.isBlank()) return
-        var idx = 0
+        val hits = ArrayList<Pair<String, Int>>() // (genre, voteCount or 0 if legacy/unweighted)
+        var hasCounts = false
+        var maxCount = 0
         var start = 0
         val len = tags.length
         while (start <= len) {
             var end = start
             while (end < len && tags[end] != ',' && tags[end] != ';' && tags[end] != '/') end++
             if (end > start) {
-                val g = matchTag(tags.substring(start, end))
+                val token = tags.substring(start, end).trim()
+                val colon = token.lastIndexOf(':')
+                val count = if (colon > 0) token.substring(colon + 1).trim().toIntOrNull() else null
+                val rawTag = if (count != null) token.substring(0, colon) else token
+                val g = matchTag(rawTag)
                 if (g != null) {
-                    val posBoost = if (idx == 0) 1.25f else if (idx == 1) 1.05f else 0.9f
-                    val specificity = if (g in broadGenres) 0.72f else 1.15f
-                    scores[g] = (scores[g] ?: 0f) + weight * posBoost * specificity
+                    val c = count ?: 0
+                    if (c > 0) { hasCounts = true; if (c > maxCount) maxCount = c }
+                    hits += g to c
                 }
-                idx++
             }
             start = end + 1
         }
+        if (hits.isEmpty()) return
+
+        // Accumulate per-genre within THIS source using max + small diminishing bonus so 4 synonyms don't 4x-stack
+        val localBest = HashMap<String, Float>()
+        val localExtra = HashMap<String, Float>()
+        val logDenom = if (hasCounts) kotlin.math.ln((1 + maxCount).toDouble()).toFloat().coerceAtLeast(1f) else 1f
+        for ((idx, pair) in hits.withIndex()) {
+            val (g, count) = pair
+            // Drop 1-vote noise outliers when strong consensus tags exist in the same source
+            if (hasCounts && count in 1..1 && maxCount >= 5) continue
+            val strength = if (hasCounts && count > 0) {
+                (kotlin.math.ln((1 + count).toDouble()).toFloat() / logDenom).coerceIn(0.15f, 1f)
+            } else {
+                // Legacy/file tags: sharper rank decay on matched genres only (non-genre tags already filtered out)
+                when (idx) { 0 -> 1.0f; 1 -> 0.72f; 2 -> 0.50f; 3 -> 0.36f; else -> 0.25f }
+            }
+            val specificity = if (g in broadGenres) 0.92f else 1.0f
+            val v = strength * specificity
+            val cur = localBest[g] ?: 0f
+            if (v > cur) {
+                if (cur > 0f) localExtra[g] = (localExtra[g] ?: 0f) + cur * 0.12f
+                localBest[g] = v
+            } else {
+                localExtra[g] = (localExtra[g] ?: 0f) + v * 0.12f
+            }
+        }
+        for ((g, top) in localBest) {
+            val bonus = (localExtra[g] ?: 0f).coerceAtMost(top * 0.22f)
+            scores[g] = (scores[g] ?: 0f) + weight * (top + bonus)
+        }
     }
 
-    /** "pop, country, country pop" -> "Country"; "pop, hip hop, rap" -> "Hip-hop". Whole-word weighted voting. */
+    /** "pop, country, country pop" -> "Country"; "rap rock" -> "Rock"; "garage rock" -> "Rock". */
     fun group(tags: String): String {
         if (tags.isBlank()) return ""
         val scores = HashMap<String, Float>()
         voteTags(tags, 1f, scores)
-        return scores.maxByOrNull { it.value }?.key.orEmpty()
+        return pickGenre(scores)
+    }
+
+    /** Picks the winning genre with a strict purity/margin gate so crossover tracks don't pollute Hip-hop/Metal/etc. */
+    private fun pickGenre(scores: Map<String, Float>): String {
+        if (scores.isEmpty()) return ""
+        var bestKey = ""; var bestVal = 0f
+        var secondKey = ""; var secondVal = 0f
+        var total = 0f
+        for ((k, v) in scores) {
+            total += v
+            if (v > bestVal) {
+                secondKey = bestKey; secondVal = bestVal
+                bestKey = k; bestVal = v
+            } else if (v > secondVal) {
+                secondKey = k; secondVal = v
+            }
+        }
+        if (bestVal < 0.75f) return ""
+        if (bestKey in strictGenres && secondVal > 0f) {
+            val share = bestVal / total.coerceAtLeast(0.001f)
+            val margin = bestVal / secondVal
+            if (share < 0.45f || margin < 1.25f) {
+                return if (secondKey in fallbackParentGenres && secondVal >= 0.85f) secondKey else ""
+            }
+        }
+        return bestKey
     }
 
     // ---- what each song sounds like, saved in files/music/feel.json ----
@@ -261,9 +483,10 @@ object Moods {
 
     // ---- genres for each song ----
     /**
-     * test 366 (Jarrod): Weighted multi-source genre classifier. Combines song MusicBrainz tags, artist MusicBrainz tags,
-     * and file tags with whole-word matching so specific genres (Country, Hip-hop, R&B, etc.) cleanly beat generic "Pop"
-     * crossover tags, and tightens the CLAP fallback margin so untagged tracks don't pollute Hip-hop/Pop.
+     * test 366/396 (Jarrod): High-precision multi-source genre classifier. Combines song MusicBrainz tags,
+     * artist MusicBrainz tags, and file tags (including ID3v1 numeric codes) with phrase-first matching,
+     * vote-count weighting, anti-synonym-stacking, and a purity/margin gate so crossover tracks never
+     * pollute strict categories like Hip-hop or Metal.
      */
     fun genres(ctx: Context, songs: List<Song>): Map<Long, String> {
         val out = HashMap<Long, String>()
@@ -272,18 +495,23 @@ object Moods {
             val popGenres = Popularity.known(ctx, s)?.genres.orEmpty()
             val artistTags = ArtistTags.of(ctx, s.artist)
             val hasMb = popGenres.isNotBlank() || artistTags.isNotBlank()
-            voteTags(popGenres, 1.6f, scores)   // song-specific MusicBrainz tags (most accurate)
-            voteTags(artistTags, 1.2f, scores)  // artist's primary genres
+            voteTags(popGenres, 1.5f, scores)   // song-specific MusicBrainz tags
+            voteTags(artistTags, 1.3f, scores)  // artist's primary genres
             // File ID3 tags are often broad compilation labels ("Pop"/"Rock"), so let MusicBrainz lead when available
-            voteTags(s.genre, if (hasMb) 0.6f else 1.0f, scores)
-            val best = scores.maxByOrNull { it.value }
-            if (best != null && best.value >= 0.7f) out[s.id] = best.key
+            voteTags(s.genre, if (hasMb) 0.55f else 1.0f, scores)
+            val picked = pickGenre(scores)
+            if (picked.isNotEmpty()) out[s.id] = picked
         }
-        // songs with no genre get their artist's most common one
+        // Untagged songs inherit their artist's genre only for real artists (never Various/Unknown) with >=70% agreement
         val byArtist = songs.groupBy { AlbumRules.artistKey(it.artist) }
-        for ((_, list) in byArtist) {
-            val common = list.mapNotNull { out[it.id] }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: continue
-            list.forEach { if (it.id !in out) out[it.id] = common }
+        for ((artistKey, list) in byArtist) {
+            if (artistKey in ignoredArtists) continue
+            val tagged = list.mapNotNull { out[it.id] }
+            if (tagged.isEmpty()) continue
+            val counts = tagged.groupingBy { it }.eachCount()
+            val top = counts.maxByOrNull { it.value } ?: continue
+            if (top.value.toFloat() / tagged.size < 0.70f) continue
+            list.forEach { if (it.id !in out) out[it.id] = top.key }
         }
         // test 368 (Jarrod): removed noisy CLAP AI genre guessing so untagged 90s house / UK garage / piano pop never gets misfiled into Rock or Hip-hop
         return out
