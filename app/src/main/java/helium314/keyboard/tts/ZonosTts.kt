@@ -138,7 +138,8 @@ object ZonosTts {
         val exe = File(ctx.applicationInfo.nativeLibraryDir, "libzonos3_server.so")
         val work = File(ctx.cacheDir, "zonos3").apply { mkdirs() }
         val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
-        val zacThreads = if (highPriority) threads else 2
+        // Keep --zac-threads 2 and normal priority (not MORE_FAVORABLE/4) so Zonos never overheats the phone (test 418, Jarrod)
+        val zacThreads = 2
         val cmd = listOf(exe.path, File(dir(ctx), "backbone-ptq.gguf").path,
             "--zac", File(dir(ctx), "zac-keep2.gguf").path,
             "--host", "127.0.0.1", "--port", "0", "--cpu", "--batch", "1", "--zac-threads", zacThreads.toString(),
@@ -146,12 +147,12 @@ object ZonosTts {
         Log.w(TAG, "starting engine (highPrio=$highPriority, threads=$threads, zac=$zacThreads)")
         val t0 = System.currentTimeMillis()
         // For DJ Announcer (highPriority=false), spawn at lowest priority so ExoPlayer music never stutters.
-        // For Open Reader (highPriority=true), spawn at favorable priority so Zonos runs on big cores (test 417, Jarrod).
+        // For Open Reader (highPriority=true), spawn at default priority (safe thermal balance).
         val prevPrio = runCatching { android.os.Process.getThreadPriority(android.os.Process.myTid()) }.getOrDefault(0)
         val p = try {
             runCatching {
                 android.os.Process.setThreadPriority(
-                    if (highPriority) android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE
+                    if (highPriority) android.os.Process.THREAD_PRIORITY_DEFAULT
                     else android.os.Process.THREAD_PRIORITY_LOWEST
                 )
             }

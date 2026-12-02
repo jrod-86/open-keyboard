@@ -245,16 +245,29 @@ private class ReaderSpeaker {
         pool?.shutdownNow(); pool = null
     }
 
-    /** Splits a paragraph's words into natural sentence-sized chunks (larger for Zonos to amortize prompt-prefill overhead). */
-    private fun splitSentenceChunks(words: List<String>, forZonos: Boolean = false): List<Pair<Int, List<String>>> {
+    /** Splits a paragraph's words into natural sentence-sized chunks (first Zonos chunk kept short for fast startup). */
+    private fun splitSentenceChunks(words: List<String>, forZonos: Boolean = false, firstChunkShort: Boolean = false): List<Pair<Int, List<String>>> {
         if (words.isEmpty()) return emptyList()
-        val minW = if (forZonos) 24 else 10
-        val softMax = if (forZonos) 48 else 24
-        val hardMax = if (forZonos) 56 else 28
         val out = ArrayList<Pair<Int, List<String>>>()
         var start = 0
         for (i in words.indices) {
             val len = i - start + 1
+            val isFirstShort = forZonos && firstChunkShort && out.isEmpty()
+            val minW = when {
+                isFirstShort -> 6
+                forZonos -> 14
+                else -> 10
+            }
+            val softMax = when {
+                isFirstShort -> 12
+                forZonos -> 24
+                else -> 24
+            }
+            val hardMax = when {
+                isFirstShort -> 15
+                forZonos -> 28
+                else -> 28
+            }
             val endOfSent = isSentenceEnd(words[i]) && len >= minW
             val tooLong = len >= softMax && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || len >= hardMax)
             if (endOfSent || tooLong || i == words.lastIndex) {
@@ -396,15 +409,22 @@ private class ReaderSpeaker {
                     KokoroTts.knownWords(app, kv)
                 } else emptySet()
 
+                val pm = app.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
                 var idx = start
                 var seq = 0
                 while (idx < paragraphs.size && gen.get() == myGen) {
                     val text = paragraphs[idx].trim()
                     if (text.isEmpty()) { idx++; continue }
                     val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                    val chunks = splitSentenceChunks(words, forZonos = !useDualKokoro)
+                    val chunks = splitSentenceChunks(words, forZonos = !useDualKokoro, firstChunkShort = seq == 0)
                     for (ci in chunks.indices) {
                         if (gen.get() != myGen) return@Thread
+                        // Thermal protection (test 418, Jarrod): if phone gets hot, pace pre-generation to <=2 chunks ahead so it cools down
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && pm != null) {
+                            while (gen.get() == myGen && pending.size >= 2 && pm.currentThermalStatus >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
+                                Thread.sleep(400)
+                            }
+                        }
                         val (wOff, cWords) = chunks[ci]
                         val speakText = sanitizeForTts(cWords.joinToString(" "))
                         if (speakText.isEmpty()) continue
@@ -1357,6 +1377,24 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             },
             text = {
                 Column(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                    // Battery & heat guidance banner (test 418, Jarrod)
+                    val isZonosTab = tab == TextToSpeechActivity.ZONOS
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isZonosTab) Color(0xFFFFB020).copy(alpha = 0.14f) else accent.copy(alpha = 0.10f))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (isZonosTab) "🔋 High battery & heat — Zonos is a huge model best for short texts & cloned voices. Use Kokoro for long books."
+                            else "⚡ Recommended for books — fast, cool & low battery",
+                            fontSize = 11.5.sp,
+                            lineHeight = 15.sp,
+                            color = if (isZonosTab) Color(0xFFFFCA5C) else accent,
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
                     if (!installed) {
                         val sizeMb = ((if (tab == TextToSpeechActivity.ZONOS) ZonosTts.TOTAL_BYTES else KokoroTts.TOTAL_BYTES) / 1_048_576L)
                         Column(
