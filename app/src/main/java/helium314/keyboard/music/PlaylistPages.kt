@@ -214,7 +214,7 @@ internal fun PlaylistPage(id: Long, lib: Library, ui: PlayerUi, open: (Page) -> 
     val sortedView by androidx.compose.runtime.produceState(order.toList() to 0, mode, order.toList(), popVersion, popTick) {
         if (mode != "mine") value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { sortEntries(ctx, order.toList(), mode) }
     }
-    val hideDupes = Sorts.hideDuplicates.value
+    val hideDupes = Sorts.hideDupesPlaylists.value
     val rawShown: List<PlEntry> = if (mode == "mine") order.toList() else sortedView.first.takeIf { it.size == order.size } ?: order.toList()
     val shown: List<PlEntry> = if (hideDupes) {
         rawShown.distinctBy { AlbumRules.titleKey(it.song.title).ifEmpty { "#${it.song.id}" } + "|" + AlbumRules.artistKey(it.song.artist) }
@@ -388,7 +388,7 @@ internal fun PlaylistPage(id: Long, lib: Library, ui: PlayerUi, open: (Page) -> 
                                     }
                                 },
                                 onClick = {
-                                    Sorts.hideDuplicates.value = !hideDupes
+                                    Sorts.hideDupesPlaylists.value = !hideDupes
                                     Sorts.save(ctx)
                                 }
                             )

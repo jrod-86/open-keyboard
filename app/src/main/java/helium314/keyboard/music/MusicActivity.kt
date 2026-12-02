@@ -794,7 +794,7 @@ private fun SongsPage(title: String, songs: List<Song>, ui: PlayerUi, lib: Libra
 
 @Composable
 private fun AlbumPage(a: Album, ui: PlayerUi, lib: Library, open: (Page) -> Unit, onBack: () -> Unit) {
-    val hideDupes = Sorts.hideDuplicates.value
+    val hideDupes = Sorts.hideDupesAlbums.value
     val songs = remember(a, hideDupes) {
         if (hideDupes) AlbumRules.unique(a.songs).sortedWith(compareBy({ it.disc }, { it.track }, { it.title.lowercase() })) else a.songs
     }
@@ -821,7 +821,7 @@ private fun AlbumPage(a: Album, ui: PlayerUi, lib: Library, open: (Page) -> Unit
 
 @Composable
 private fun ArtistPage(a: Artist, ui: PlayerUi, lib: Library, open: (Page) -> Unit, onBack: () -> Unit) {
-    val hideDupes = Sorts.hideDuplicates.value
+    val hideDupes = Sorts.hideDupesArtists.value
     val albums = remember(a, hideDupes) { if (hideDupes) AlbumRules.uniqueAlbums(a.albums) else a.albums }
     val songs = remember(a, hideDupes) { if (hideDupes) AlbumRules.unique(a.songs).sortedBy { it.title.lowercase() } else a.songs }
     LazyColumn(Modifier.fillMaxSize()) {
