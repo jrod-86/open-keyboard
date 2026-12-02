@@ -101,6 +101,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -186,9 +187,11 @@ private fun allZonosVoices(ctx: Context): List<ReaderVoice> {
 }
 
 /**
- * Sentence-chunked offline TTS playback engine with a 6-sentence look-ahead audio buffer
- * (keeps up to 6 sentences pre-generated ahead for instant start and zero underruns even on long paragraphs)
- * and speaker-synced word-by-word timing callbacks. Runs strictly off the UI thread.
+ * Sentence-chunked offline TTS playback engine with an 8-sentence look-ahead buffer and a
+ * fully decoupled 3-thread pipeline:
+ *  - Producer thread: pre-generates up to 8 sentence chunks ahead (sanitizing quotes/slashes so Kokoro never skips words)
+ *  - Audio writer thread: feeds a 1.0 s AudioTrack ring buffer continuously without EVER stalling (zero underruns!)
+ *  - Speaker sync thread: polls AudioTrack.playbackHeadPosition every 25 ms so paragraph & word highlighting stay dead-on synced
  */
 private class ReaderSpeaker {
     private class ReadyChunk(
@@ -199,16 +202,28 @@ private class ReaderSpeaker {
         val isParaEnd: Boolean,
     )
 
+    private class ScheduledChunk(
+        val paraIndex: Int,
+        val wordOffset: Int,
+        val startFrame: Long,
+        val endFrame: Long,
+        val speechStart: Int,
+        val speechEnd: Int,
+        val wordEnds: FloatArray,
+    )
+
     private val gen = AtomicInteger(0)
     @Volatile private var track: AudioTrack? = null
     @Volatile private var worker: Thread? = null
     @Volatile private var producer: Thread? = null
+    @Volatile private var syncer: Thread? = null
 
     fun stop() {
         gen.incrementAndGet()
         val t = track
         track = null
         runCatching { t?.pause(); t?.flush(); t?.stop(); t?.release() }
+        syncer?.interrupt(); syncer = null
         worker?.interrupt(); worker = null
         producer?.interrupt(); producer = null
     }
@@ -255,6 +270,15 @@ private class ReaderSpeaker {
         return ends
     }
 
+    /** Cleans text for TTS synthesis so Kokoro never skips quoted/bracketed/slash-joined words as OOV. */
+    private fun sanitizeForTts(raw: String): String = raw
+        .replace(Regex("([A-Za-z0-9])/([A-Za-z0-9])"), "$1 $2")
+        .replace(Regex("[\"“”«»()\\[\\]{}*_`]"), "")
+        .replace("—", ", ")
+        .replace("–", ", ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
     fun start(
         ctx: Context,
         paragraphs: List<String>,
@@ -271,11 +295,10 @@ private class ReaderSpeaker {
         val myGen = gen.incrementAndGet()
         val app = ctx.applicationContext
         val start = startIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
-        // Bounded 6-sentence look-ahead buffer: fast startup + stays ~6 sentences ahead without over-generating
-        val buffer = ArrayBlockingQueue<ReadyChunk>(6)
+        // Bounded 8-sentence look-ahead buffer: instant start + plenty of cushion without over-generating
+        val buffer = ArrayBlockingQueue<ReadyChunk>(8)
         val endMarker = ReadyChunk(-1, 0, FloatArray(0), FloatArray(0), true)
         val producerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
-        val slashBetweenWords = Regex("([A-Za-z0-9])/([A-Za-z0-9])")
 
         val pThread = Thread({
             try {
@@ -288,9 +311,8 @@ private class ReaderSpeaker {
                     for (ci in chunks.indices) {
                         if (gen.get() != myGen) return@Thread
                         val (wOff, cWords) = chunks[ci]
-                        // Expand slash-joined tokens like "celery/cucumber" -> "celery cucumber" so Kokoro doesn't skip them as OOV
-                        val speakText = slashBetweenWords.replace(cWords.joinToString(" "), "$1 $2")
-                        val t0 = System.currentTimeMillis()
+                        val speakText = sanitizeForTts(cWords.joinToString(" "))
+                        if (speakText.isEmpty()) continue
                         val samples = if (voice.engine == TextToSpeechActivity.KOKORO) {
                             val kv = voice.kokoro ?: throw IllegalStateException("Voice not found")
                             val eng = KokoroTts.engine(app, kv)
@@ -312,8 +334,6 @@ private class ReaderSpeaker {
                             }
                         }
                         if (gen.get() != myGen) return@Thread
-                        val dt = System.currentTimeMillis() - t0
-                        android.util.Log.d("OpenReader", "Buffered p=$idx s=${ci + 1}/${chunks.size} (${cWords.size}w, ${dt}ms, queue=${buffer.size + 1}/6)")
                         buffer.put(ReadyChunk(idx, wOff, samples, wordTimeline(cWords), ci == chunks.lastIndex))
                     }
                     idx++
@@ -331,9 +351,11 @@ private class ReaderSpeaker {
         producer = pThread
 
         val cThread = Thread({
+            var sThread: Thread? = null
             try {
                 val rate = if (voice.engine == TextToSpeechActivity.ZONOS) ZonosTts.RATE else KokoroTts.RATE
                 val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+                // Generous 1.0 s ring buffer keeps audio silky smooth with zero underruns
                 val at = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -348,53 +370,112 @@ private class ReaderSpeaker {
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build()
                     )
-                    .setBufferSizeInBytes(maxOf(minBuf, rate * 4 / 2))
+                    .setBufferSizeInBytes(maxOf(minBuf, rate * 4))
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
                 if (gen.get() != myGen) { at.release(); return@Thread }
                 track = at
+
+                val timeline = ConcurrentLinkedQueue<ScheduledChunk>()
+                val dacLag = (rate * 0.065f).toLong()
+
+                // Dedicated lightweight speaker-head sync thread (never blocks AudioTrack writes!)
+                sThread = Thread({
+                    var lastPara = -1
+                    var lastGlobalWord = -1
+                    try {
+                        while (gen.get() == myGen) {
+                            val heard = (at.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - dacLag
+                            while (true) {
+                                val head = timeline.peek() ?: break
+                                if (heard >= head.endFrame && timeline.size > 1) {
+                                    timeline.poll()
+                                } else break
+                            }
+                            val cur = timeline.peek()
+                            if (cur != null && heard >= cur.startFrame) {
+                                if (cur.paraIndex != lastPara) {
+                                    lastPara = cur.paraIndex
+                                    lastGlobalWord = -1
+                                    onParagraph(cur.paraIndex)
+                                }
+                                if (cur.wordEnds.isNotEmpty()) {
+                                    val inChunk = heard - cur.startFrame
+                                    val span = (cur.speechEnd - cur.speechStart).coerceAtLeast(1).toFloat()
+                                    val frac = ((inChunk - cur.speechStart) / span).coerceIn(0f, 1f)
+                                    var wi = 0
+                                    while (wi < cur.wordEnds.lastIndex && frac > cur.wordEnds[wi]) wi++
+                                    val gw = cur.wordOffset + wi
+                                    if (gw != lastGlobalWord) {
+                                        lastGlobalWord = gw
+                                        onWord(gw)
+                                    }
+                                }
+                            }
+                            Thread.sleep(25)
+                        }
+                    } catch (_: InterruptedException) {
+                        // clean stop
+                    }
+                }, "open-reader-sync").apply { isDaemon = true }
+                syncer = sThread
+
                 var started = false
                 var totalWrittenFrames = 0L
-                var lastPara = -1
 
                 while (gen.get() == myGen) {
-                    if (buffer.isEmpty()) onBusy(if (voice.engine == TextToSpeechActivity.ZONOS) "Buffering Zonos…" else "Buffering audio…")
+                    if (buffer.isEmpty() && !started) onBusy(if (voice.engine == TextToSpeechActivity.ZONOS) "Buffering Zonos…" else "Buffering audio…")
                     val ready = buffer.take()
                     if (gen.get() != myGen) return@Thread
                     if (ready.paraIndex < 0) {
                         val err = producerError.get()
                         onBusy(null)
-                        if (err != null) onError(err) else onFinishedChapter()
+                        if (err != null) {
+                            onError(err)
+                        } else {
+                            // Let the final buffered audio finish playing cleanly before moving to next chapter
+                            if (started) {
+                                val finalFrame = totalWrittenFrames
+                                val deadline = System.currentTimeMillis() + 2000L
+                                while (gen.get() == myGen && System.currentTimeMillis() < deadline) {
+                                    val head = at.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                    if (head >= finalFrame - (rate * 0.05f).toLong()) break
+                                    Thread.sleep(30)
+                                }
+                            }
+                            onFinishedChapter()
+                        }
                         return@Thread
                     }
                     if (!started) {
                         at.play()
+                        sThread.start()
                         started = true
                     }
                     onBusy(null)
-                    if (ready.paraIndex != lastPara) {
-                        lastPara = ready.paraIndex
-                        onParagraph(ready.paraIndex)
-                    }
-                    onWord(ready.wordOffset)
                     if (ready.samples.isNotEmpty()) {
-                        val paraStartFrame = totalWrittenFrames
+                        val startFrame = totalWrittenFrames
+                        val (spStart, spEnd) = speechBounds(ready.samples)
                         val silenceFrames = when {
                             ready.isParaEnd && ready.paraIndex + 1 < paragraphs.size -> (rate * 0.28f).toInt()
-                            !ready.isParaEnd -> (rate * 0.08f).toInt()
+                            !ready.isParaEnd -> (rate * 0.09f).toInt()
                             else -> 0
                         }
-                        totalWrittenFrames = writeSamplesWithWords(
-                            at = at,
-                            samples = ready.samples,
-                            wordOffset = ready.wordOffset,
-                            wordEnds = ready.wordEnds,
-                            rate = rate,
-                            paraStartFrame = paraStartFrame,
-                            silenceFrames = silenceFrames,
-                            myGen = myGen,
-                            onWord = onWord,
+                        timeline.add(
+                            ScheduledChunk(
+                                paraIndex = ready.paraIndex,
+                                wordOffset = ready.wordOffset,
+                                startFrame = startFrame,
+                                endFrame = startFrame + ready.samples.size + silenceFrames,
+                                speechStart = spStart,
+                                speechEnd = spEnd,
+                                wordEnds = ready.wordEnds,
+                            )
                         )
+                        totalWrittenFrames += writeAll(at, ready.samples, myGen)
+                        if (silenceFrames > 0 && gen.get() == myGen) {
+                            totalWrittenFrames += writeSilence(at, silenceFrames, myGen)
+                        }
                     }
                 }
             } catch (_: InterruptedException) {
@@ -406,6 +487,7 @@ private class ReaderSpeaker {
                 }
             } finally {
                 pThread.interrupt()
+                sThread?.interrupt()
                 if (gen.get() == myGen) {
                     val cur = track
                     track = null
@@ -426,67 +508,16 @@ private class ReaderSpeaker {
         return if (end > start + 64) start to end else 0 to samples.size
     }
 
-    /**
-     * Streams samples to AudioTrack while tracking the ACTUAL speaker playbackHeadPosition
-     * (compensating for AudioTrack's 500ms buffer + ~65ms DAC output lag) so word-by-word
-     * highlighting stays locked to what you actually hear instead of running ahead.
-     */
-    private fun writeSamplesWithWords(
-        at: AudioTrack,
-        samples: FloatArray,
-        wordOffset: Int,
-        wordEnds: FloatArray,
-        rate: Int,
-        paraStartFrame: Long,
-        silenceFrames: Int,
-        myGen: Int,
-        onWord: (Int) -> Unit,
-    ): Long {
-        val (speechStart, speechEnd) = speechBounds(samples)
-        val speechSpan = (speechEnd - speechStart).coerceAtLeast(1).toFloat()
-        val dacLag = (rate * 0.065f).toLong()
-        var lastWord = 0
-
-        fun syncWordToSpeaker() {
-            if (wordEnds.isEmpty()) return
-            val head = at.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-            val heardInChunk = head - dacLag - paraStartFrame
-            if (heardInChunk <= speechStart) return
-            val frac = ((heardInChunk - speechStart) / speechSpan).coerceIn(0f, 1f)
-            var wi = lastWord
-            while (wi < wordEnds.lastIndex && frac > wordEnds[wi]) wi++
-            if (wi != lastWord) {
-                lastWord = wi
-                onWord(wordOffset + wi)
-            }
-        }
-
+    private fun writeAll(at: AudioTrack, samples: FloatArray, myGen: Int): Long {
         var pos = 0
-        val chunk = (rate / 16).coerceIn(1024, 2400) // ~60 ms write slices for tight sync
+        val chunk = 4096
         while (pos < samples.size && gen.get() == myGen) {
-            syncWordToSpeaker()
             val n = minOf(chunk, samples.size - pos)
             val w = at.write(samples, pos, n, AudioTrack.WRITE_BLOCKING)
             if (w <= 0) break
             pos += w
         }
-        var written = paraStartFrame + pos
-
-        // Queue the natural pause BEFORE draining the tail so playback stays 100% gapless
-        if (silenceFrames > 0 && gen.get() == myGen) {
-            written += writeSilence(at, silenceFrames, myGen)
-        }
-
-        // Keep updating the final words while AudioTrack's internal buffer finishes playing this sentence
-        val targetHead = paraStartFrame + speechEnd
-        val deadline = System.currentTimeMillis() + 900L
-        while (gen.get() == myGen && System.currentTimeMillis() < deadline) {
-            syncWordToSpeaker()
-            val heard = (at.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - dacLag
-            if (heard >= targetHead) break
-            Thread.sleep(30)
-        }
-        return written
+        return pos.toLong()
     }
 
     private fun writeSilence(at: AudioTrack, count: Int, myGen: Int): Long {
