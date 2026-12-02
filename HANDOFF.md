@@ -3,8 +3,8 @@
 - **Last updated:** 2026-12-02 by Gemini (Antigravity)
 - **Brand suite:** **O-Board** (keyboard) + **Open Hub** (built-in mini app store / plugins) + **Open Waves** (music player)
 - **Active branch:** `claude/genre-overhaul` (branched from `main` at `83fcbba`, test 395)
-- **Latest APK:** **test 396** (building via GitHub Actions → GitHub Pre-Release `test-396`, signed with shared `app/debug.keystore`)
-- **Next build number:** **test 397**
+- **Latest APK:** **test 397** (building via GitHub Actions → GitHub Pre-Release `test-397`, signed with shared `app/debug.keystore`)
+- **Next build number:** **test 398**
 
 ## Confirmed Working on S24 (23–28 Nov)
 - ✅ Custom volume level, Hide any tab, Measure All

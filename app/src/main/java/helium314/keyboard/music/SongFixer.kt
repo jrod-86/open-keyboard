@@ -15,7 +15,7 @@ import java.net.URLEncoder
 import kotlin.math.abs
 
 /** Song info you chose to fix, kept by Music (the music file itself is not changed). */
-data class SongFix(val title: String, val artist: String, val album: String, val year: Int, val art: String)
+data class SongFix(val title: String, val artist: String, val album: String, val year: Int, val art: String, val genre: String = "")
 
 /** A possible match found online. */
 data class Match(
@@ -44,7 +44,7 @@ object SongFixer {
             val j = JSONObject(fixFile(ctx).readText())
             j.keys().forEach { k ->
                 val o = j.getJSONObject(k)
-                map[k.toLong()] = SongFix(o.optString("title"), o.optString("artist"), o.optString("album"), o.optInt("year"), o.optString("art"))
+                map[k.toLong()] = SongFix(o.optString("title"), o.optString("artist"), o.optString("album"), o.optInt("year"), o.optString("art"), o.optString("genre"))
             }
         }
         return map.also { fixes = it }
@@ -52,7 +52,7 @@ object SongFixer {
 
     private fun write(ctx: Context, map: Map<Long, SongFix>) {
         val j = JSONObject()
-        map.forEach { (id, f) -> j.put(id.toString(), JSONObject().put("title", f.title).put("artist", f.artist).put("album", f.album).put("year", f.year).put("art", f.art)) }
+        map.forEach { (id, f) -> j.put(id.toString(), JSONObject().put("title", f.title).put("artist", f.artist).put("album", f.album).put("year", f.year).put("art", f.art).put("genre", f.genre)) }
         runCatching { fixFile(ctx).apply { parentFile?.mkdirs() }.writeText(j.toString()) }
         fixes = map
     }
@@ -71,6 +71,7 @@ object SongFixer {
             albumId = if (f.album.isNotBlank() && f.album != song.album) -(abs((newAlbum + "|" + f.artist).hashCode().toLong()) + 1) else song.albumId,
             artFile = f.art,
             fixed = true,
+            genre = f.genre.ifBlank { song.genre },
         )
     }
 

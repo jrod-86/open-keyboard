@@ -116,7 +116,7 @@ object Moods {
             "techno", "minimal techno", "detroit techno", "acid techno", "dub techno",
             "trance", "psytrance", "progressive trance", "uplifting trance", "vocal trance",
             "disco", "nu-disco", "nu disco", "italo-disco", "italo disco",
-            "dubstep", "brostep", "melodic dubstep", "drum and bass", "drum & bass", "dnb",
+            "drum and bass", "drum & bass", "dnb",
             "liquid dnb", "liquid funk", "jungle", "uk garage", "speed garage", "2-step", "2 step",
             "eurodance", "hardstyle", "hardcore techno", "happy hardcore", "gabber",
             "breakbeat", "big beat", "hands up", "melbourne bounce"
@@ -126,7 +126,8 @@ object Moods {
             "trip hop", "trip-hop", "chillout", "chillwave", "lo-fi", "lofi", "electronica",
             "indietronica", "indie electronic", "ambient techno", "future garage", "darkwave", "coldwave",
             "ebm", "industrial", "electro-industrial", "glitch", "glitch hop", "electro swing",
-            "uk bass", "leftfield", "folktronica", "experimental electronic", "chiptune", "bitpop"
+            "uk bass", "leftfield", "folktronica", "experimental electronic", "chiptune", "bitpop",
+            "dubstep", "brostep", "melodic dubstep", "electronic rock"
         ),
         "R&B" to listOf(
             "r&b", "rnb", "r and b", "rhythm and blues", "contemporary r&b", "alternative r&b",
@@ -136,7 +137,7 @@ object Moods {
         "Funk & Soul" to listOf(
             "soul", "funk", "motown", "gospel", "northern soul", "disco funk", "classic soul",
             "southern soul", "blue-eyed soul", "blue eyed soul", "psychedelic soul", "p-funk", "p funk",
-            "boogie", "funk soul", "soul funk", "deep funk", "latin soul", "philadelphia soul",
+            "boogie", "funk soul", "soul funk", "funk rock", "deep funk", "latin soul", "philadelphia soul",
             "philly soul", "memphis soul"
         ),
         "Jazz" to listOf(
@@ -169,7 +170,7 @@ object Moods {
             "lo-fi indie", "baroque pop", "art pop", "post-britpop", "slacker rock", "bedroom pop"
         ),
         "Classical" to listOf(
-            "classical", "orchestra", "orchestral", "symphony", "symphonic", "baroque", "opera",
+            "classical", "classical crossover", "orchestra", "orchestral", "symphony", "symphonic", "baroque", "opera",
             "chamber music", "modern classical", "contemporary classical", "neoclassical", "neo-classical",
             "romantic classical", "choral", "gregorian chant", "piano solo", "solo piano",
             "string quartet", "concerto", "sonata"
@@ -197,15 +198,15 @@ object Moods {
             "rock", "classic rock", "hard rock", "heartland rock", "arena rock", "southern rock",
             "new wave", "glam rock", "prog rock", "progressive rock", "psychedelic rock",
             "grunge", "post-grunge", "post grunge", "garage rock", "rap rock", "rock opera",
-            "acoustic rock", "blues rock", "folk rock", "pop rock", "soft rock", "piano rock",
+            "acoustic rock", "blues rock", "folk rock",
             "stoner rock", "surf rock", "rock and roll", "rock n roll", "rockabilly", "pub rock",
             "art rock", "space rock", "math rock", "noise rock", "post-rock", "post rock",
-            "yacht rock", "album rock", "aor", "krautrock", "christian rock", "funk rock",
-            "dance rock", "electronic rock", "industrial rock", "gothic rock"
+            "yacht rock", "album rock", "aor", "krautrock", "christian rock",
+            "dance rock", "industrial rock", "gothic rock"
         ),
         "Pop" to listOf(
             "pop", "dance pop", "dance-pop", "electropop", "electro-pop", "synthpop", "synth-pop",
-            "synth pop", "piano pop", "teen pop", "boy band", "girl group", "bubblegum pop",
+            "synth pop", "pop rock", "soft rock", "piano rock", "piano pop", "teen pop", "boy band", "girl group", "bubblegum pop",
             "adult contemporary", "europop", "k-pop", "kpop", "j-pop", "jpop", "c-pop", "cpop",
             "cantopop", "mandopop", "city pop", "hyperpop", "alt-pop", "alt pop", "power pop",
             "sunshine pop", "acoustic pop", "pop soul", "mainstream pop", "uk pop", "australian pop",
@@ -285,7 +286,7 @@ object Moods {
     /** Categories that must never be polluted by borderline/crossover songs (e.g. a Pop song with 1 Hip-hop tag). */
     private val strictGenres = setOf("Hip-hop", "Metal", "Punk", "Classical", "Jazz", "Country", "Reggae", "Latin")
     /** Broader genres a borderline strict-genre crossover can safely fall back to if it has a strong signal there. */
-    private val fallbackParentGenres = setOf("Pop", "Rock", "Indie", "Electronic", "Dance", "R&B")
+    private val fallbackParentGenres = setOf("Pop", "Rock", "Indie", "Electronic", "R&B")
     private val ignoredArtists = setOf("", "various artists", "various", "unknown artist", "unknown", "soundtrack", "original soundtrack")
 
     private fun matchTag(raw: String): String? {
@@ -490,7 +491,15 @@ object Moods {
      */
     fun genres(ctx: Context, songs: List<Song>): Map<Long, String> {
         val out = HashMap<Long, String>()
+        val fixes = SongFixer.all(ctx)
+        val feelMap = feels(ctx)
         for (s in songs) {
+            // test 397 (Jarrod): manual genre set in Edit tags always wins over MusicBrainz
+            val manual = fixes[s.id]?.genre?.takeIf { it.isNotBlank() }
+            if (manual != null) {
+                val exact = groups.firstOrNull { it.equals(manual.trim(), ignoreCase = true) } ?: matchTag(manual) ?: group(manual)
+                if (exact.isNotEmpty()) { out[s.id] = exact; continue }
+            }
             val scores = HashMap<String, Float>()
             val popGenres = Popularity.known(ctx, s)?.genres.orEmpty()
             val artistTags = ArtistTags.of(ctx, s.artist)
@@ -499,7 +508,15 @@ object Moods {
             voteTags(artistTags, 1.3f, scores)  // artist's primary genres
             // File ID3 tags are often broad compilation labels ("Pop"/"Rock"), so let MusicBrainz lead when available
             voteTags(s.genre, if (hasMb) 0.55f else 1.0f, scores)
-            val picked = pickGenre(scores)
+            var picked = pickGenre(scores)
+            // test 397 (Jarrod): chill ballads / mellow grooves by metal-tagged bands (e.g. Incubus "Are You In?", Armored Saint "Take a Turn") shouldn't land in Metal
+            if (picked == "Metal") {
+                val f = feelMap[s.id]
+                if (f != null && !f.bpm.isNaN() && ((f.lufs < -14.5f && f.density < 1.8f) || f.lufs < -16.5f)) {
+                    scores.remove("Metal")
+                    picked = pickGenre(scores).ifEmpty { "Rock" }
+                }
+            }
             if (picked.isNotEmpty()) out[s.id] = picked
         }
         // Untagged songs inherit their artist's genre only for real artists (never Various/Unknown) with >=70% agreement
