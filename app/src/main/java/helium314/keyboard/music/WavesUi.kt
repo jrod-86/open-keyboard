@@ -723,7 +723,7 @@ private fun PlaylistsTab(lib: Library, ui: PlayerUi, open: (Page) -> Unit) {
         dismissButton = { TextButton({ confirmDelete = false }) { Text("Cancel") } })
 }
 
-private fun sortedTracks(lib: Library, by: Int, hideDupes: Boolean) = (if (hideDupes) lib.uniqueSongs else lib.songs).let { songs -> when (by) {
+private fun sortedTracks(lib: Library, by: Int, hideDupes: Boolean = Sorts.hideDuplicates.value) = (if (hideDupes) lib.uniqueSongs else lib.songs).let { songs -> when (by) {
     1 -> songs.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
     2 -> songs.sortedWith(compareBy({ it.album.lowercase() }, { it.disc }, { it.track }))
     3 -> songs.sortedByDescending { it.dateAdded }
