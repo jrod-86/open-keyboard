@@ -369,6 +369,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     var showVoicePicker by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
     var showChaptersDialog by remember { mutableStateOf(false) }
+    var importing by remember { mutableStateOf(false) }
     var downloadingEngine by remember { mutableStateOf<String?>(null) }
     var downloadProgress by remember { mutableFloatStateOf(0f) }
 
@@ -449,8 +450,10 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
+            importing = true
             scope.launch {
                 val res = withContext(Dispatchers.IO) { runCatching { BookReaderStore.importUri(ctx, uri) } }
+                importing = false
                 res.onSuccess { b ->
                     books = BookReaderStore.list(ctx)
                     openBook(b)
@@ -478,10 +481,13 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             onPasteClick = { showPasteDialog = true },
             onImportClick = {
                 importPicker.launch(arrayOf(
+                    "application/pdf",
                     "application/epub+zip",
                     "text/plain",
                     "text/markdown",
                     "text/html",
+                    "application/rtf",
+                    "text/rtf",
                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     "*/*",
                 ))
@@ -543,6 +549,21 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                 prefs.edit().putFloat("speed", next).apply()
                 if (playing) startReadingFrom(chapterIdx, paraIdx, selectedVoice, next)
             },
+        )
+    }
+
+    if (importing) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Importing book…", fontWeight = FontWeight.Bold) },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.5.dp, color = accent)
+                    Spacer(Modifier.width(14.dp))
+                    Text("Extracting clean chapters & paragraphs…", fontSize = 14.sp)
+                }
+            },
+            confirmButton = {},
         )
     }
 
@@ -815,7 +836,7 @@ private fun LibraryScreen(
                 Text("📂", fontSize = 24.sp)
                 Spacer(Modifier.height(6.dp))
                 Text("Import book", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                Text("EPUB, DOCX, TXT, HTML", fontSize = 12.sp, color = dim)
+                Text("PDF, EPUB, DOCX, RTF, TXT", fontSize = 12.sp, color = dim)
             }
         }
 

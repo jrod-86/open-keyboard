@@ -4,16 +4,21 @@ package helium314.keyboard.tts
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
+import org.jsoup.Jsoup
 import java.io.File
-import java.util.zip.ZipInputStream
+import java.nio.charset.Charset
+import java.util.zip.ZipFile
 
 /**
- * Open Reader (test 404, Jarrod): NaturalReader-style offline book & text library.
- * Parses EPUB, DOCX, TXT, MD, HTML, and pasted text into chapters and bite-sized paragraphs,
- * and remembers your exact reading position per book in files/reader/.
+ * Open Reader (test 404/405, Jarrod): NaturalReader-style offline book & text library.
+ * Streams PDF (PDFBox-Android, Apache-2.0), EPUB, DOCX, RTF, HTML, MD, TXT, and pasted text
+ * without loading huge files into RAM, unwraps broken line breaks, and remembers exact resume position.
  */
 data class ReaderChapter(val title: String, val paragraphs: List<String>)
 
@@ -29,6 +34,7 @@ data class ReaderBook(
 )
 
 object BookReaderStore {
+    @Volatile private var pdfBoxInited = false
     private fun dir(ctx: Context) = File(ctx.filesDir, "reader").apply { mkdirs() }
     private fun indexFile(ctx: Context) = File(dir(ctx), "library.json")
     private fun contentFile(ctx: Context, id: String) = File(dir(ctx), "book_$id.json")
@@ -76,7 +82,7 @@ object BookReaderStore {
             val o = arr.getJSONObject(i)
             val ps = o.getJSONArray("p")
             ReaderChapter(
-                title = o.optString("t", "Chapter ${i + 1}"),
+                title = o.optString("t", "Section ${i + 1}"),
                 paragraphs = (0 until ps.length()).map { ps.getString(it) },
             )
         }
@@ -85,7 +91,7 @@ object BookReaderStore {
     fun addBook(ctx: Context, title: String, author: String, chapters: List<ReaderChapter>): ReaderBook {
         val clean = chapters.map { it.copy(paragraphs = it.paragraphs.filter { p -> p.isNotBlank() }) }
             .filter { it.paragraphs.isNotEmpty() }
-            .ifEmpty { listOf(ReaderChapter("Text", listOf("(Empty document)"))) }
+            .ifEmpty { throw IllegalStateException("No readable text found in this file (scanned image PDFs need OCR first).") }
         val id = System.currentTimeMillis().toString(36) + "_" + (100..999).random()
         val arr = JSONArray()
         for (ch in clean) {
@@ -118,7 +124,7 @@ object BookReaderStore {
         saveIndex(ctx, list(ctx).filter { it.id != id })
     }
 
-    // ---- parsers: EPUB, DOCX, HTML, TXT/MD, pasted text ----
+    // ---- parsers: PDF, EPUB, DOCX, RTF, HTML, TXT/MD, pasted text ----
 
     fun importUri(ctx: Context, uri: Uri): ReaderBook {
         val displayName = runCatching {
@@ -126,27 +132,59 @@ object BookReaderStore {
                 if (c.moveToFirst()) c.getString(0) else null
             }
         }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Imported book"
+        val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase()
         val ext = displayName.substringAfterLast('.', "").lowercase()
         val baseTitle = displayName.substringBeforeLast('.').ifBlank { displayName }
-        val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw IllegalStateException("Couldn't read that file")
-        return when (ext) {
-            "epub" -> {
-                val (t, a, chs) = parseEpub(bytes, baseTitle)
-                addBook(ctx, t, a, chs)
+
+        // Copy to a temp file so PDFs/EPUBs/DOCXs stream from disk instead of blowing up RAM (fixes test 404 OOM!)
+        val tmp = File(ctx.cacheDir, "reader_import_${System.currentTimeMillis()}.tmp")
+        try {
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { out -> input.copyTo(out, 65536) }
+            } ?: throw IllegalStateException("Couldn't read that file")
+
+            val head = ByteArray(16)
+            val headLen = tmp.inputStream().use { it.read(head) }.coerceAtLeast(0)
+            val headStr = String(head, 0, headLen, Charsets.ISO_8859_1)
+
+            val isPdf = ext == "pdf" || "pdf" in mime || headStr.startsWith("%PDF-")
+            val isEpub = ext == "epub" || "epub" in mime
+            val isDocx = ext == "docx" || "wordprocessingml" in mime
+            val isRtf = ext == "rtf" || "rtf" in mime || headStr.startsWith("{\\rtf")
+            val isHtml = ext == "html" || ext == "htm" || "html" in mime
+            val isText = ext in setOf("txt", "md", "markdown", "csv", "log", "text", "") || mime.startsWith("text/")
+
+            return when {
+                isPdf -> {
+                    val (t, a, chs) = parsePdf(ctx, tmp, baseTitle)
+                    addBook(ctx, t, a, chs)
+                }
+                isEpub -> {
+                    val (t, a, chs) = parseEpub(tmp, baseTitle)
+                    addBook(ctx, t, a, chs)
+                }
+                isDocx -> {
+                    val paras = parseDocx(tmp)
+                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, splitLongParagraphs(paras))))
+                }
+                isRtf -> {
+                    val text = stripRtf(decodeTextFile(tmp))
+                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, textToParagraphs(text))))
+                }
+                isHtml -> {
+                    val paras = htmlToParagraphs(decodeTextFile(tmp))
+                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, splitLongParagraphs(paras))))
+                }
+                isText -> {
+                    if (tmp.length() > 15L * 1024 * 1024) throw IllegalStateException("Text file is too large (>15 MB)")
+                    val text = decodeTextFile(tmp)
+                    if (looksBinary(text)) throw IllegalStateException("Unsupported binary file. Try PDF, EPUB, DOCX, RTF, HTML, or TXT.")
+                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, textToParagraphs(text))))
+                }
+                else -> throw IllegalStateException("Unsupported file type (.$ext). Supported: PDF, EPUB, DOCX, RTF, HTML, TXT.")
             }
-            "docx" -> {
-                val paras = parseDocx(bytes)
-                addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, splitLongParagraphs(paras))))
-            }
-            "html", "htm" -> {
-                val paras = htmlToParagraphs(bytes.toString(Charsets.UTF_8))
-                addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, splitLongParagraphs(paras))))
-            }
-            else -> {
-                val text = bytes.toString(Charsets.UTF_8)
-                addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, textToParagraphs(text))))
-            }
+        } finally {
+            tmp.delete()
         }
     }
 
@@ -158,18 +196,139 @@ object BookReaderStore {
         return addBook(ctx, autoTitle, "", listOf(ReaderChapter(autoTitle, paras)))
     }
 
-    /** Splits plain text into clean, readable paragraphs (splitting giant walls of text at sentence boundaries). */
-    fun textToParagraphs(raw: String): List<String> {
-        val normalized = raw.replace("\r\n", "\n").replace('\r', '\n').trim()
-        if (normalized.isEmpty()) return emptyList()
-        val rawBlocks = if ("\n\n" in normalized) normalized.split(Regex("\n\\s*\n+")) else normalized.split('\n')
-        val cleaned = rawBlocks.map { block ->
-            block.replace(Regex("(?m)^#{1,6}\\s+"), "")
+    /** Streams PDF text page-by-page using disk-backed PDFBox-Android (low RAM, handles big books cleanly). */
+    private fun parsePdf(ctx: Context, file: File, fallbackTitle: String): Triple<String, String, List<ReaderChapter>> {
+        if (!pdfBoxInited) {
+            PDFBoxResourceLoader.init(ctx.applicationContext)
+            pdfBoxInited = true
+        }
+        PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            val info = doc.documentInformation
+            val title = info?.title?.trim()?.takeIf { it.isNotBlank() } ?: fallbackTitle
+            val author = info?.author?.trim().orEmpty()
+            val pageCount = doc.numberOfPages
+            if (pageCount <= 0) throw IllegalStateException("This PDF has no pages.")
+
+            val stripper = PDFTextStripper().apply { sortByPosition = true }
+            val chapters = ArrayList<ReaderChapter>()
+            val pagesPerSection = if (pageCount <= 15) pageCount else 10
+            var p = 1
+            while (p <= pageCount) {
+                val end = minOf(pageCount, p + pagesPerSection - 1)
+                stripper.startPage = p
+                stripper.endPage = end
+                val raw = stripper.getText(doc).orEmpty()
+                val paras = textToParagraphs(raw, dropPageNumbers = true)
+                if (paras.isNotEmpty()) {
+                    val label = if (pageCount <= pagesPerSection) title else "Pages $p–$end"
+                    chapters += ReaderChapter(label, paras)
+                }
+                p = end + 1
+            }
+            return Triple(title, author, chapters)
+        }
+    }
+
+    /** Detects UTF-8 / UTF-16LE / UTF-16BE BOMs so Windows/macOS text files never turn into garbled characters. */
+    private fun decodeTextFile(file: File): String {
+        val bytes = file.readBytes()
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        val offset = if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) 3 else 0
+        val utf8 = String(bytes, offset, bytes.size - offset, Charsets.UTF_8)
+        // Fall back to Windows-1252 if UTF-8 produced replacement chars
+        return if ('\uFFFD' in utf8) String(bytes, offset, bytes.size - offset, Charset.forName("windows-1252")) else utf8
+    }
+
+    private fun looksBinary(s: String): Boolean {
+        val sample = s.take(1024)
+        if (sample.isEmpty()) return false
+        val bad = sample.count { ch -> ch.code < 32 && ch != '\n' && ch != '\r' && ch != '\t' }
+        return bad.toFloat() / sample.length > 0.08f
+    }
+
+    /** Cleans RTF control words/groups into plain readable text. */
+    private fun stripRtf(rtf: String): String {
+        val s = rtf
+            .replace(Regex("""\{\\\*[^{}]*\}"""), "")
+            .replace(Regex("""\\par\b|\\line\b"""), "\n\n")
+            .replace(Regex("""\\tab\b"""), " ")
+            .replace(Regex("""\\'([0-9a-fA-F]{2})""")) { m -> m.groupValues[1].toInt(16).toChar().toString() }
+            .replace(Regex("""\\u(-?\d+)\??""")) { m ->
+                val code = m.groupValues[1].toIntOrNull() ?: 32
+                (if (code < 0) code + 65536 else code).toChar().toString()
+            }
+            .replace(Regex("""\\[a-zA-Z]+-?\d*\s?"""), "")
+            .replace("{", "").replace("}", "")
+        return s
+    }
+
+    /**
+     * Turns raw text (from PDF, TXT, MD, RTF, or clipboard) into clean, naturally flowing paragraphs:
+     * - Dehyphenates broken words across line wraps ("some-\nthing" -> "something")
+     * - Merges hard-wrapped mid-sentence lines into proper paragraphs
+     * - Strips stray control chars, markdown symbols, and isolated page numbers
+     */
+    fun textToParagraphs(raw: String, dropPageNumbers: Boolean = false): List<String> {
+        var s = raw
+            .replace("\uFEFF", "")
+            .replace("\u00AD", "") // soft hyphen
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .replace(Regex("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]"), " ")
+            // Dehyphenate words split across a line wrap
+            .replace(Regex("([A-Za-z])-\\n([a-z])"), "$1$2")
+            .trim()
+        if (s.isEmpty()) return emptyList()
+
+        val rawLines = s.split('\n')
+        val paragraphs = ArrayList<String>()
+        val buf = StringBuilder()
+
+        fun flush() {
+            val clean = buf.toString()
+                .replace(Regex("(?m)^#{1,6}\\s+"), "")
                 .replace(Regex("\\*\\*([^*]+)\\*\\*"), "$1")
+                .replace(Regex("__([^_]+)__"), "$1")
                 .replace(Regex("\\s+"), " ")
                 .trim()
-        }.filter { it.isNotEmpty() }
-        return splitLongParagraphs(cleaned)
+            if (clean.isNotEmpty()) paragraphs += clean
+            buf.clear()
+        }
+
+        for (lineRaw in rawLines) {
+            val line = lineRaw.trim()
+            if (line.isEmpty()) {
+                flush()
+                continue
+            }
+            // Skip lone page numbers like "14" or "- 14 -" in PDFs
+            if (dropPageNumbers && Regex("^[-–—\\s]*\\d{1,4}[-–—\\s]*$").matches(line)) continue
+
+            if (buf.isEmpty()) {
+                buf.append(line)
+            } else {
+                val prev = buf.toString().trimEnd()
+                val endsSentence = prev.endsWith('.') || prev.endsWith('!') || prev.endsWith('?') ||
+                    prev.endsWith(':') || prev.endsWith('”') || prev.endsWith('"')
+                val startsNewBlock = line.startsWith("•") || line.startsWith("- ") || line.startsWith("* ") ||
+                    Regex("^(Chapter|CHAPTER|Part|PART|Section)\\b").containsMatchIn(line)
+                // If the previous line was short and ended a sentence, or this starts a bullet/heading, break paragraph;
+                // otherwise unwrap the hard line break smoothly into the same paragraph!
+                if (startsNewBlock || (endsSentence && prev.length < 72)) {
+                    flush()
+                    buf.append(line)
+                } else {
+                    buf.append(' ').append(line)
+                }
+            }
+        }
+        flush()
+        return splitLongParagraphs(paragraphs)
     }
 
     /** Keeps highlighted sections bite-sized (~380 chars max) so TTS stays snappy and highlighting follows smoothly. */
@@ -195,114 +354,87 @@ object BookReaderStore {
         return out
     }
 
-    private fun parseDocx(bytes: ByteArray): List<String> {
-        val xml = unzipEntry(bytes, "word/document.xml")?.toString(Charsets.UTF_8)
-            ?: throw IllegalStateException("Not a valid DOCX file")
+    private fun parseDocx(file: File): List<String> {
+        val xml = ZipFile(file).use { z ->
+            val e = z.getEntry("word/document.xml") ?: throw IllegalStateException("Not a valid DOCX file")
+            z.getInputStream(e).bufferedReader(Charsets.UTF_8).readText()
+        }
+        val doc = Jsoup.parse(xml, "", org.jsoup.parser.Parser.xmlParser())
         val out = ArrayList<String>()
-        val pRegex = Regex("<w:p[\\s>].*?</w:p>", RegexOption.DOT_MATCHES_ALL)
-        val tRegex = Regex("<w:t[^>]*>(.*?)</w:t>", RegexOption.DOT_MATCHES_ALL)
-        for (m in pRegex.findAll(xml)) {
-            val sb = StringBuilder()
-            for (t in tRegex.findAll(m.value)) sb.append(decodeEntities(t.groupValues[1]))
-            val line = sb.toString().replace(Regex("\\s+"), " ").trim()
+        for (p in doc.select("w|p, p")) {
+            val line = p.text().replace(Regex("\\s+"), " ").trim()
             if (line.isNotEmpty()) out += line
         }
         return out
     }
 
-    private fun parseEpub(bytes: ByteArray, fallbackTitle: String): Triple<String, String, List<ReaderChapter>> {
-        val entries = HashMap<String, ByteArray>()
-        ZipInputStream(ByteArrayInputStream(bytes)).use { z ->
-            while (true) {
-                val e = z.nextEntry ?: break
-                if (!e.isDirectory) entries[e.name.replace('\\', '/')] = z.readBytes()
-                z.closeEntry()
+    private fun parseEpub(file: File, fallbackTitle: String): Triple<String, String, List<ReaderChapter>> {
+        ZipFile(file).use { z ->
+            fun readStr(path: String): String? {
+                val e = z.getEntry(path) ?: z.getEntry(path.trimStart('/')) ?: return null
+                return z.getInputStream(e).bufferedReader(Charsets.UTF_8).readText()
             }
+            val container = readStr("META-INF/container.xml") ?: ""
+            val opfPath = Regex("""full-path\s*=\s*["']([^"']+)["']""").find(container)?.groupValues?.get(1)
+                ?: z.entries().asSequence().map { it.name }.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
+                ?: throw IllegalStateException("Not a valid EPUB book")
+            val opfDir = opfPath.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+            val opf = readStr(opfPath) ?: throw IllegalStateException("Missing EPUB spine")
+
+            val opfDoc = Jsoup.parse(opf, "", org.jsoup.parser.Parser.xmlParser())
+            val title = opfDoc.selectFirst("dc|title, title")?.text()?.trim()?.ifBlank { fallbackTitle } ?: fallbackTitle
+            val author = opfDoc.selectFirst("dc|creator, creator")?.text()?.trim().orEmpty()
+
+            val manifest = HashMap<String, String>()
+            for (item in opfDoc.select("manifest > item, item")) {
+                val id = item.attr("id")
+                val href = item.attr("href")
+                if (id.isNotBlank() && href.isNotBlank()) {
+                    manifest[id] = runCatching { java.net.URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                }
+            }
+            val spineIds = opfDoc.select("spine > itemref, itemref").map { it.attr("idref") }.filter { it.isNotBlank() }
+            val htmlPaths = spineIds.mapNotNull { manifest[it] }
+                .map { if (it.startsWith("/")) it.drop(1) else opfDir + it }
+                .ifEmpty {
+                    z.entries().asSequence().map { it.name }
+                        .filter { it.endsWith(".xhtml", true) || it.endsWith(".html", true) || it.endsWith(".htm", true) }
+                        .sorted().toList()
+                }
+
+            val chapters = ArrayList<ReaderChapter>()
+            for (path in htmlPaths) {
+                val raw = readStr(path) ?: continue
+                val doc = Jsoup.parse(raw)
+                val paras = splitLongParagraphs(extractJsoupParagraphs(doc))
+                if (paras.isEmpty()) continue
+                val heading = doc.selectFirst("h1, h2, h3")?.text()?.trim()?.take(60)?.takeIf { it.isNotBlank() }
+                    ?: doc.title().trim().take(60).takeIf { it.isNotBlank() && !it.equals(title, true) }
+                    ?: "Chapter ${chapters.size + 1}"
+                chapters += ReaderChapter(heading, paras)
+            }
+            return Triple(title, author, chapters)
         }
-        val container = entries["META-INF/container.xml"]?.toString(Charsets.UTF_8) ?: ""
-        val opfPath = Regex("""full-path\s*=\s*["']([^"']+)["']""").find(container)?.groupValues?.get(1)
-            ?: entries.keys.firstOrNull { it.endsWith(".opf", ignoreCase = true) }
-            ?: throw IllegalStateException("Not a valid EPUB book")
-        val opfDir = opfPath.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
-        val opf = entries[opfPath]?.toString(Charsets.UTF_8) ?: throw IllegalStateException("Missing EPUB spine")
-
-        val title = Regex("<dc:title[^>]*>(.*?)</dc:title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(opf)?.groupValues?.get(1)?.let(::stripTags)?.trim()?.ifBlank { fallbackTitle } ?: fallbackTitle
-        val author = Regex("<dc:creator[^>]*>(.*?)</dc:creator>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(opf)?.groupValues?.get(1)?.let(::stripTags)?.trim().orEmpty()
-
-        // Map manifest id -> href
-        val manifest = HashMap<String, String>()
-        val itemRegex = Regex("<item\\b[^>]+>", RegexOption.IGNORE_CASE)
-        val idAttr = Regex("""\bid\s*=\s*["']([^"']+)["']""")
-        val hrefAttr = Regex("""\bhref\s*=\s*["']([^"']+)["']""")
-        for (m in itemRegex.findAll(opf)) {
-            val id = idAttr.find(m.value)?.groupValues?.get(1) ?: continue
-            val href = hrefAttr.find(m.value)?.groupValues?.get(1) ?: continue
-            manifest[id] = java.net.URLDecoder.decode(href, "UTF-8")
-        }
-
-        // Read spine order
-        val spineIds = Regex("""<itemref\b[^>]*\bidref\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .findAll(opf).map { it.groupValues[1] }.toList()
-        val htmlPaths = spineIds.mapNotNull { manifest[it] }
-            .map { if (it.startsWith("/")) it.drop(1) else opfDir + it }
-            .ifEmpty { entries.keys.filter { it.endsWith(".xhtml", true) || it.endsWith(".html", true) || it.endsWith(".htm", true) }.sorted() }
-
-        val chapters = ArrayList<ReaderChapter>()
-        for ((idx, path) in htmlPaths.withIndex()) {
-            val raw = entries[path]?.toString(Charsets.UTF_8) ?: continue
-            val paras = splitLongParagraphs(htmlToParagraphs(raw))
-            if (paras.isEmpty()) continue
-            val heading = Regex("<h[1-3][^>]*>(.*?)</h[1-3]>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                .find(raw)?.groupValues?.get(1)?.let(::stripTags)?.trim()?.take(60)
-                ?.takeIf { it.isNotBlank() }
-                ?: Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                    .find(raw)?.groupValues?.get(1)?.let(::stripTags)?.trim()?.take(60)
-                    ?.takeIf { it.isNotBlank() && !it.equals(title, true) }
-                ?: "Chapter ${chapters.size + 1}"
-            chapters += ReaderChapter(heading, paras)
-        }
-        return Triple(title, author, chapters)
     }
 
-    private fun htmlToParagraphs(html: String): List<String> {
-        var s = html
-            .replace(Regex("<script\\b[^>]*>.*?</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-            .replace(Regex("<style\\b[^>]*>.*?</style>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-            .replace(Regex("<head\\b[^>]*>.*?</head>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+    private fun htmlToParagraphs(html: String): List<String> = extractJsoupParagraphs(Jsoup.parse(html))
+
+    private fun extractJsoupParagraphs(doc: org.jsoup.nodes.Document): List<String> {
+        doc.select("script, style, nav, head, noscript, svg").remove()
         val out = ArrayList<String>()
-        val blockRegex = Regex("<(p|h[1-6]|li|blockquote)\\b[^>]*>(.*?)</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        for (m in blockRegex.findAll(s)) {
-            val text = stripTags(m.groupValues[2]).replace(Regex("\\s+"), " ").trim()
-            if (text.isNotEmpty()) out += text
+        val blocks = doc.body()?.select("p, h1, h2, h3, h4, h5, h6, li, blockquote")
+        if (!blocks.isNullOrEmpty()) {
+            for (el in blocks) {
+                // Skip container elements that wrap other selected block elements
+                if (el.select("p, h1, h2, h3, h4, h5, h6, li, blockquote").size > 1) continue
+                val text = el.text().replace(Regex("\\s+"), " ").trim()
+                if (text.isNotEmpty()) out += text
+            }
         }
         if (out.isEmpty()) {
-            val fallback = stripTags(s.replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n"))
-            return textToParagraphs(fallback)
+            val bodyText = doc.body()?.wholeText().orEmpty()
+            return textToParagraphs(bodyText)
         }
         return out
-    }
-
-    private fun stripTags(s: String): String = decodeEntities(s.replace(Regex("<[^>]+>"), " "))
-
-    private fun decodeEntities(s: String): String = s
-        .replace("&nbsp;", " ").replace("&#160;", " ")
-        .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'")
-        .replace("&mdash;", "—").replace("&ndash;", "–").replace("&hellip;", "…")
-        .replace("&ldquo;", "“").replace("&rdquo;", "”").replace("&lsquo;", "‘").replace("&rsquo;", "’")
-        .replace(Regex("&#(\\d+);")) { m -> m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: "" }
-        .replace(Regex("&#x([0-9a-fA-F]+);")) { m -> m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: "" }
-
-    private fun unzipEntry(bytes: ByteArray, target: String): ByteArray? {
-        ZipInputStream(ByteArrayInputStream(bytes)).use { z ->
-            while (true) {
-                val e = z.nextEntry ?: break
-                if (e.name.equals(target, ignoreCase = true)) return z.readBytes()
-                z.closeEntry()
-            }
-        }
-        return null
     }
 }
