@@ -294,7 +294,7 @@ internal fun WavesHome(lib: Library, ui: PlayerUi, pager: PagerState, open: (Pag
 
 object Sorts {
     val tracks = listOf("Name", "Artist", "Album", "Date added")
-    val albums = listOf("Name", "Artist", "Release", "Date added")
+    val albums = listOf("Name", "Artist", "Release", "Date added", "Most tracks")
     val artists = listOf("Name", "Most tracks")
     val playlists = listOf("My order", "Name")
     val trackSort = mutableIntStateOf(0); val albumSort = mutableIntStateOf(0); val artistSort = mutableIntStateOf(0); val playlistSort = mutableIntStateOf(0)
@@ -731,20 +731,27 @@ private fun sortedAlbums(lib: Library, by: Int) = when (by) {
     1 -> lib.albums.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
     2 -> lib.albums.sortedByDescending { it.year }
     3 -> lib.albums.sortedByDescending { it.dateAdded }
+    4 -> lib.albums.sortedWith(compareByDescending<Album> { it.songs.size }.thenBy { it.title.lowercase() })
     else -> lib.albums
 }
 
 @Composable
 private fun AlbumsTab(lib: Library, open: (Page) -> Unit) {
     val ctx = LocalContext.current
-    val by = Sorts.albumSort.intValue
-    // test 282/399 (Jarrod): real albums only — leave out playlists, playlist folders, and 1-track loose playlist songs
+    val by = Sorts.albumSort.intValue.coerceIn(0, Sorts.albums.lastIndex)
+    // test 282/399/400 (Jarrod): real albums only — leave out playlists (by name or song overlap), playlist folders, and 1-track loose playlist songs
     val playlists = Playlists.all.value
-    val names = remember(playlists) {
-        playlists.flatMap { listOf(it.name.trim().lowercase(), AlbumRules.titleKey(it.name)) }.filter { it.isNotEmpty() }.toSet()
+    val smarts = SmartLists.all.value
+    val names = remember(playlists, smarts) {
+        (playlists.map { it.name } + smarts.map { it.name })
+            .flatMap { listOf(it.trim().lowercase(), AlbumRules.titleKey(it)) }
+            .filter { it.isNotEmpty() }.toSet()
     }
-    val playlistSongIds = remember(playlists) { playlists.flatMap { it.songs }.toHashSet() }
-    val albums = remember(lib, by, names, playlistSongIds) { sortedAlbums(lib, by).filter { AlbumRules.looksLikeAlbum(it, names, playlistSongIds) } }
+    val playlistSets = remember(playlists) { playlists.map { it.songs.toHashSet() }.filter { it.isNotEmpty() } }
+    val playlistSongIds = remember(playlistSets) { playlistSets.flatten().toHashSet() }
+    val albums = remember(lib, by, names, playlistSets, playlistSongIds) {
+        sortedAlbums(lib, by).filter { AlbumRules.looksLikeAlbum(it, names, playlistSongIds, playlistSets) }
+    }
     val grid = TabScroll.albums
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize()) {

@@ -244,7 +244,12 @@ object AlbumRules {
     private fun parentFolder(path: String): String =
         path.substringBeforeLast('/', "").substringAfterLast('/').trim()
 
-    fun looksLikeAlbum(a: Album, playlistNames: Set<String> = emptySet(), playlistSongIds: Set<Long> = emptySet()): Boolean {
+    fun looksLikeAlbum(
+        a: Album,
+        playlistNames: Set<String> = emptySet(),
+        playlistSongIds: Set<Long> = emptySet(),
+        playlistSets: List<Set<Long>> = emptyList(),
+    ): Boolean {
         val songs = a.songs
         if (songs.isEmpty() || a.title.isBlank()) return false
         val normTitle = titleKey(a.title)
@@ -252,7 +257,7 @@ object AlbumRules {
         val inPlaylistFolder = songs.all { playlistPath.containsMatchIn(it.path) }
         val sameAsFolder = songs.all { val f = parentFolder(it.path); f.isNotEmpty() && f.equals(a.title.trim(), ignoreCase = true) }
 
-        // test 399 (Jarrod): playlists must never show up as albums
+        // test 399/400 (Jarrod): playlists must never show up as albums
         // 1. Named like one of your playlists (exact or normalized)
         if (rawTitle in playlistNames || (normTitle.isNotEmpty() && normTitle in playlistNames)) return false
         // 2. Single-track loose song pulled from a playlist or playlist folder (not a real multi-track album)
@@ -266,19 +271,25 @@ object AlbumRules {
         if (inPlaylistFolder && !sameArtist) return false
         if (sameArtist) return true
 
+        // 5. Multi-artist group whose songs are >=80% contained in a single playlist (catches renamed playlists too)
+        if (byArtist.size >= 3 && playlistSets.any { set -> songs.count { it.id in set } >= songs.size * 0.8f }) return false
+
         // names like "#Chill~Ax" or "My Hits 2024" with lots of artists are playlists, even if a downloader gave them
         // all one album artist
         val fancy = a.title.trimStart().startsWith("#") || a.title.contains('~') || a.title.any { Character.isSurrogate(it) }
         if (fancy || playlistLike.containsMatchIn(a.title)) return false
 
-        // 5. Multi-artist folder where album == folder name and tracks have no real album track numbering (playlist dump)
-        val trackedRatio = songs.count { it.track > 0 }.toFloat() / songs.size
-        if (sameAsFolder && byArtist.size >= 3 && trackedRatio < 0.5f) return false
+        // 6. Multi-artist folder where album == folder name and tracks have missing or colliding track numbers (playlist dump)
+        val tracked = songs.filter { it.track > 0 }
+        val trackedRatio = tracked.size.toFloat() / songs.size
+        val uniqueTrackSlots = tracked.map { it.disc to it.track }.toSet().size
+        val hasCollidingTracks = tracked.size >= 4 && uniqueTrackSlots < tracked.size * 0.75f
+        if (sameAsFolder && byArtist.size >= 3 && (trackedRatio < 0.5f || hasCollidingTracks)) return false
 
         val albumArtists = songs.map { it.albumArtist.trim().lowercase() }.toSet()
         if (albumArtists.size == 1 && albumArtists.first().isNotEmpty()) {
-            // A downloader often stamps "Various Artists" onto playlist folders; require real track numbers for generic VA compilations
-            if (albumArtists.first() in genericAlbumArtists && (trackedRatio < 0.5f || sameAsFolder)) return false
+            // A downloader often stamps "Various Artists" onto playlist folders; require real non-colliding track numbers
+            if (albumArtists.first() in genericAlbumArtists && (trackedRatio < 0.5f || sameAsFolder || hasCollidingTracks)) return false
             return true
         }
         // mixed artists, no album artist: only a real album if it has just two artists (a duet album)
