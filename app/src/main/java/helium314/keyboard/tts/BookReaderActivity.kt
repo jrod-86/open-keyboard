@@ -15,11 +15,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,10 +84,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -181,12 +186,18 @@ private fun allZonosVoices(ctx: Context): List<ReaderVoice> {
 }
 
 /**
- * Paragraph-by-paragraph offline TTS playback engine with a 3-paragraph look-ahead audio buffer
- * (keeps ~3 paragraphs pre-generated ahead for seamless playback without over-generating) and
- * live word-by-word timing callbacks. Runs strictly off the UI thread.
+ * Sentence-chunked offline TTS playback engine with a 6-sentence look-ahead audio buffer
+ * (keeps up to 6 sentences pre-generated ahead for instant start and zero underruns even on long paragraphs)
+ * and speaker-synced word-by-word timing callbacks. Runs strictly off the UI thread.
  */
 private class ReaderSpeaker {
-    private class ReadyChunk(val index: Int, val samples: FloatArray, val wordEnds: FloatArray)
+    private class ReadyChunk(
+        val paraIndex: Int,
+        val wordOffset: Int,
+        val samples: FloatArray,
+        val wordEnds: FloatArray,
+        val isParaEnd: Boolean,
+    )
 
     private val gen = AtomicInteger(0)
     @Volatile private var track: AudioTrack? = null
@@ -202,9 +213,24 @@ private class ReaderSpeaker {
         producer?.interrupt(); producer = null
     }
 
-    /** Computes normalized cumulative end-fractions [0..1] for each whitespace-delimited word using length + punctuation pauses. */
-    private fun wordTimeline(text: String): FloatArray {
-        val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    /** Splits a paragraph's words into natural sentence-sized chunks (max ~24 words) so TTS buffers fast and word timing stays razor-sharp. */
+    private fun splitSentenceChunks(words: List<String>): List<Pair<Int, List<String>>> {
+        if (words.isEmpty()) return emptyList()
+        val out = ArrayList<Pair<Int, List<String>>>()
+        var start = 0
+        for (i in words.indices) {
+            val endOfSent = isSentenceEnd(words[i])
+            val tooLong = (i - start + 1) >= 24 && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || (i - start + 1) >= 28)
+            if (endOfSent || tooLong || i == words.lastIndex) {
+                out += start to words.subList(start, i + 1)
+                start = i + 1
+            }
+        }
+        return out
+    }
+
+    /** Computes normalized cumulative end-fractions [0..1] for each word in a chunk using length + punctuation pauses. */
+    private fun wordTimeline(words: List<String>): FloatArray {
         if (words.isEmpty()) return FloatArray(0)
         val weights = FloatArray(words.size)
         var total = 0f
@@ -212,11 +238,11 @@ private class ReaderSpeaker {
             val w = words[i]
             val letters = w.count { it.isLetterOrDigit() }.coerceAtLeast(1)
             val pause = when {
-                w.endsWith('.') || w.endsWith('!') || w.endsWith('?') || w.endsWith('…') -> 4.0f
-                w.endsWith(',') || w.endsWith(';') || w.endsWith(':') || w.endsWith('—') -> 2.0f
+                w.endsWith('.') || w.endsWith('!') || w.endsWith('?') || w.endsWith('…') -> 3.5f
+                w.endsWith(',') || w.endsWith(';') || w.endsWith(':') || w.endsWith('—') -> 1.8f
                 else -> 0f
             }
-            val wt = (letters.toFloat().coerceAtLeast(2.2f) + pause)
+            val wt = (letters.toFloat().coerceAtLeast(2.0f) + pause)
             weights[i] = wt
             total += wt
         }
@@ -245,10 +271,11 @@ private class ReaderSpeaker {
         val myGen = gen.incrementAndGet()
         val app = ctx.applicationContext
         val start = startIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
-        // Bounded 3-paragraph look-ahead buffer: stays up to 3 paragraphs ahead for seamless transitions
-        val buffer = ArrayBlockingQueue<ReadyChunk>(3)
-        val endMarker = ReadyChunk(-1, FloatArray(0), FloatArray(0))
+        // Bounded 6-sentence look-ahead buffer: fast startup + stays ~6 sentences ahead without over-generating
+        val buffer = ArrayBlockingQueue<ReadyChunk>(6)
+        val endMarker = ReadyChunk(-1, 0, FloatArray(0), FloatArray(0), true)
         val producerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val slashBetweenWords = Regex("([A-Za-z0-9])/([A-Za-z0-9])")
 
         val pThread = Thread({
             try {
@@ -256,28 +283,39 @@ private class ReaderSpeaker {
                 while (idx < paragraphs.size && gen.get() == myGen) {
                     val text = paragraphs[idx].trim()
                     if (text.isEmpty()) { idx++; continue }
-                    val samples = if (voice.engine == TextToSpeechActivity.KOKORO) {
-                        val kv = voice.kokoro ?: throw IllegalStateException("Voice not found")
-                        val eng = KokoroTts.engine(app, kv)
-                        val prepared = Pronounce.prepare(text, KokoroTts.knownWords(app, kv))
+                    val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                    val chunks = splitSentenceChunks(words)
+                    for (ci in chunks.indices) {
                         if (gen.get() != myGen) return@Thread
-                        eng.generate(prepared, sid = kv.sid, speed = speed).samples
-                    } else {
-                        val zv = voice.zonos ?: throw IllegalStateException("Voice not found")
-                        val zRate = if (kotlin.math.abs(speed - 1.0f) < 0.01f) null else (15.0 * speed).coerceIn(7.5, 30.0)
-                        val parts = ArrayList<FloatArray>()
-                        var totalLen = 0
-                        ZonosTts.speak(app, text, zv, zRate, { gen.get() != myGen }) { chunk ->
-                            parts += chunk; totalLen += chunk.size
+                        val (wOff, cWords) = chunks[ci]
+                        // Expand slash-joined tokens like "celery/cucumber" -> "celery cucumber" so Kokoro doesn't skip them as OOV
+                        val speakText = slashBetweenWords.replace(cWords.joinToString(" "), "$1 $2")
+                        val t0 = System.currentTimeMillis()
+                        val samples = if (voice.engine == TextToSpeechActivity.KOKORO) {
+                            val kv = voice.kokoro ?: throw IllegalStateException("Voice not found")
+                            val eng = KokoroTts.engine(app, kv)
+                            val prepared = Pronounce.prepare(speakText, KokoroTts.knownWords(app, kv))
+                            if (gen.get() != myGen) return@Thread
+                            eng.generate(prepared, sid = kv.sid, speed = speed).samples
+                        } else {
+                            val zv = voice.zonos ?: throw IllegalStateException("Voice not found")
+                            val zRate = if (kotlin.math.abs(speed - 1.0f) < 0.01f) null else (15.0 * speed).coerceIn(7.5, 30.0)
+                            val parts = ArrayList<FloatArray>()
+                            var totalLen = 0
+                            ZonosTts.speak(app, speakText, zv, zRate, { gen.get() != myGen }) { chunk ->
+                                parts += chunk; totalLen += chunk.size
+                            }
+                            if (gen.get() != myGen) return@Thread
+                            FloatArray(totalLen).also { out ->
+                                var p = 0
+                                for (arr in parts) { System.arraycopy(arr, 0, out, p, arr.size); p += arr.size }
+                            }
                         }
                         if (gen.get() != myGen) return@Thread
-                        FloatArray(totalLen).also { out ->
-                            var p = 0
-                            for (arr in parts) { System.arraycopy(arr, 0, out, p, arr.size); p += arr.size }
-                        }
+                        val dt = System.currentTimeMillis() - t0
+                        android.util.Log.d("OpenReader", "Buffered p=$idx s=${ci + 1}/${chunks.size} (${cWords.size}w, ${dt}ms, queue=${buffer.size + 1}/6)")
+                        buffer.put(ReadyChunk(idx, wOff, samples, wordTimeline(cWords), ci == chunks.lastIndex))
                     }
-                    if (gen.get() != myGen) return@Thread
-                    buffer.put(ReadyChunk(idx, samples, wordTimeline(text)))
                     idx++
                 }
                 if (gen.get() == myGen) buffer.put(endMarker)
@@ -315,27 +353,48 @@ private class ReaderSpeaker {
                     .build()
                 if (gen.get() != myGen) { at.release(); return@Thread }
                 track = at
-                at.play()
+                var started = false
+                var totalWrittenFrames = 0L
+                var lastPara = -1
 
                 while (gen.get() == myGen) {
                     if (buffer.isEmpty()) onBusy(if (voice.engine == TextToSpeechActivity.ZONOS) "Buffering Zonos…" else "Buffering audio…")
                     val ready = buffer.take()
                     if (gen.get() != myGen) return@Thread
-                    if (ready.index < 0) {
+                    if (ready.paraIndex < 0) {
                         val err = producerError.get()
                         onBusy(null)
                         if (err != null) onError(err) else onFinishedChapter()
                         return@Thread
                     }
+                    if (!started) {
+                        at.play()
+                        started = true
+                    }
                     onBusy(null)
-                    onParagraph(ready.index)
-                    onWord(0)
+                    if (ready.paraIndex != lastPara) {
+                        lastPara = ready.paraIndex
+                        onParagraph(ready.paraIndex)
+                    }
+                    onWord(ready.wordOffset)
                     if (ready.samples.isNotEmpty()) {
-                        writeSamplesWithWords(at, ready.samples, ready.wordEnds, rate, myGen, onWord)
-                        // Short natural pause between paragraphs (~280 ms)
-                        if (gen.get() == myGen && ready.index + 1 < paragraphs.size) {
-                            writeSilence(at, (rate * 0.28f).toInt(), myGen)
+                        val paraStartFrame = totalWrittenFrames
+                        val silenceFrames = when {
+                            ready.isParaEnd && ready.paraIndex + 1 < paragraphs.size -> (rate * 0.28f).toInt()
+                            !ready.isParaEnd -> (rate * 0.08f).toInt()
+                            else -> 0
                         }
+                        totalWrittenFrames = writeSamplesWithWords(
+                            at = at,
+                            samples = ready.samples,
+                            wordOffset = ready.wordOffset,
+                            wordEnds = ready.wordEnds,
+                            rate = rate,
+                            paraStartFrame = paraStartFrame,
+                            silenceFrames = silenceFrames,
+                            myGen = myGen,
+                            onWord = onWord,
+                        )
                     }
                 }
             } catch (_: InterruptedException) {
@@ -357,44 +416,91 @@ private class ReaderSpeaker {
         worker = cThread
     }
 
+    /** Finds the actual non-silent speech window [start, end] so leading/trailing TTS padding doesn't skew word timing. */
+    private fun speechBounds(samples: FloatArray): Pair<Int, Int> {
+        val threshold = 0.012f
+        var start = 0
+        while (start < samples.size && kotlin.math.abs(samples[start]) < threshold) start += 8
+        var end = samples.lastIndex
+        while (end > start && kotlin.math.abs(samples[end]) < threshold) end -= 8
+        return if (end > start + 64) start to end else 0 to samples.size
+    }
+
+    /**
+     * Streams samples to AudioTrack while tracking the ACTUAL speaker playbackHeadPosition
+     * (compensating for AudioTrack's 500ms buffer + ~65ms DAC output lag) so word-by-word
+     * highlighting stays locked to what you actually hear instead of running ahead.
+     */
     private fun writeSamplesWithWords(
         at: AudioTrack,
         samples: FloatArray,
+        wordOffset: Int,
         wordEnds: FloatArray,
         rate: Int,
+        paraStartFrame: Long,
+        silenceFrames: Int,
         myGen: Int,
         onWord: (Int) -> Unit,
-    ) {
-        var pos = 0
-        val chunk = (rate / 12).coerceIn(1600, 4096) // ~80 ms updates for crisp word highlighting
-        val total = samples.size.toFloat().coerceAtLeast(1f)
-        var lastWord = -1
-        while (pos < samples.size && gen.get() == myGen) {
-            if (wordEnds.isNotEmpty()) {
-                val frac = (pos / total).coerceIn(0f, 1f)
-                var wi = lastWord.coerceAtLeast(0)
-                while (wi < wordEnds.lastIndex && frac > wordEnds[wi]) wi++
-                if (wi != lastWord) {
-                    lastWord = wi
-                    onWord(wi)
-                }
+    ): Long {
+        val (speechStart, speechEnd) = speechBounds(samples)
+        val speechSpan = (speechEnd - speechStart).coerceAtLeast(1).toFloat()
+        val dacLag = (rate * 0.065f).toLong()
+        var lastWord = 0
+
+        fun syncWordToSpeaker() {
+            if (wordEnds.isEmpty()) return
+            val head = at.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            val heardInChunk = head - dacLag - paraStartFrame
+            if (heardInChunk <= speechStart) return
+            val frac = ((heardInChunk - speechStart) / speechSpan).coerceIn(0f, 1f)
+            var wi = lastWord
+            while (wi < wordEnds.lastIndex && frac > wordEnds[wi]) wi++
+            if (wi != lastWord) {
+                lastWord = wi
+                onWord(wordOffset + wi)
             }
+        }
+
+        var pos = 0
+        val chunk = (rate / 16).coerceIn(1024, 2400) // ~60 ms write slices for tight sync
+        while (pos < samples.size && gen.get() == myGen) {
+            syncWordToSpeaker()
             val n = minOf(chunk, samples.size - pos)
             val w = at.write(samples, pos, n, AudioTrack.WRITE_BLOCKING)
             if (w <= 0) break
             pos += w
         }
+        var written = paraStartFrame + pos
+
+        // Queue the natural pause BEFORE draining the tail so playback stays 100% gapless
+        if (silenceFrames > 0 && gen.get() == myGen) {
+            written += writeSilence(at, silenceFrames, myGen)
+        }
+
+        // Keep updating the final words while AudioTrack's internal buffer finishes playing this sentence
+        val targetHead = paraStartFrame + speechEnd
+        val deadline = System.currentTimeMillis() + 900L
+        while (gen.get() == myGen && System.currentTimeMillis() < deadline) {
+            syncWordToSpeaker()
+            val heard = (at.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - dacLag
+            if (heard >= targetHead) break
+            Thread.sleep(30)
+        }
+        return written
     }
 
-    private fun writeSilence(at: AudioTrack, count: Int, myGen: Int) {
+    private fun writeSilence(at: AudioTrack, count: Int, myGen: Int): Long {
         val zeros = FloatArray(minOf(count, 4096))
         var rem = count
+        var done = 0L
         while (rem > 0 && gen.get() == myGen) {
             val n = minOf(rem, zeros.size)
             val w = at.write(zeros, 0, n, AudioTrack.WRITE_BLOCKING)
             if (w <= 0) break
             rem -= w
+            done += w
         }
+        return done
     }
 }
 
@@ -420,6 +526,8 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     var wordHighlightMode by remember { mutableStateOf(prefs.getBoolean("word_highlight_mode", false)) }
     // test 410 (Jarrod): background playback toggle — keeps reading aloud when screen turns off
     var backgroundPlay by remember { mutableStateOf(prefs.getBoolean("background_play", true)) }
+    // test 411 (Jarrod): continuous center-follow scroll (ON = spoken line glides in middle of screen; OFF = jump per paragraph)
+    var centerFollow by remember { mutableStateOf(prefs.getBoolean("center_follow", true)) }
     var currentWordIdx by remember { mutableIntStateOf(-1) }
     var bookmarks by remember { mutableStateOf<List<ReaderBookmark>>(emptyList()) }
 
@@ -611,12 +719,22 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             highlightBlock = highlightBlock,
             wordHighlightMode = wordHighlightMode,
             backgroundPlay = backgroundPlay,
+            centerFollow = centerFollow,
             bookmarks = bookmarks,
             accent = accent,
             voice = selectedVoice,
             onBack = { pauseReading(); books = BookReaderStore.list(ctx); activeBook = null },
             onChapters = { if (chapters.size > 1) showChaptersDialog = true },
             onOpenHighlightOptions = { showHighlightDialog = true },
+            onToggleCenterFollow = {
+                centerFollow = !centerFollow
+                prefs.edit().putBoolean("center_follow", centerFollow).apply()
+                Toast.makeText(
+                    ctx,
+                    if (centerFollow) "Center-follow ON — spoken words stay in the middle" else "Center-follow OFF — jumps one paragraph at a time",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            },
             onToggleBackgroundPlay = {
                 backgroundPlay = !backgroundPlay
                 prefs.edit().putBoolean("background_play", backgroundPlay).apply()
@@ -910,6 +1028,32 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                         Switch(
                             checked = wordHighlightMode,
                             onCheckedChange = { setWord(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = accent),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable {
+                                centerFollow = !centerFollow
+                                prefs.edit().putBoolean("center_follow", centerFollow).apply()
+                            }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Keep spoken text centered", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                            Text("Smoothly scrolls line-by-line in the middle of the screen (OFF = jump per paragraph)", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = centerFollow,
+                            onCheckedChange = {
+                                centerFollow = it
+                                prefs.edit().putBoolean("center_follow", it).apply()
+                            },
                             colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = accent),
                         )
                     }
@@ -1394,6 +1538,7 @@ private fun ParagraphCard(
     playing: Boolean,
     fontSize: Float,
     accent: Color,
+    onActiveLineCenterY: ((Float) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val bg = if (active && highlightBlock == "paragraph") accent.copy(alpha = 0.16f) else Color.Transparent
@@ -1402,6 +1547,23 @@ private fun ParagraphCard(
         playing -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f)
         else -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.88f)
     }
+    var textLayout by remember(text, fontSize, active) { mutableStateOf<TextLayoutResult?>(null) }
+    val words = remember(text) { text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() } }
+
+    // Report exact vertical center (px) of the currently spoken word's line for smooth teleprompter center-follow
+    LaunchedEffect(active, activeWordIdx, textLayout, onActiveLineCenterY) {
+        val layout = textLayout
+        if (active && onActiveLineCenterY != null && layout != null && layout.layoutInput.text.isNotEmpty()) {
+            val wi = activeWordIdx.coerceIn(0, (words.size - 1).coerceAtLeast(0))
+            var charOff = 0
+            for (k in 0 until wi) charOff += words[k].length + 1
+            val safeOff = charOff.coerceIn(0, (layout.layoutInput.text.length - 1).coerceAtLeast(0))
+            val line = layout.getLineForOffset(safeOff)
+            val midY = (layout.getLineTop(line) + layout.getLineBottom(line)) * 0.5f
+            onActiveLineCenterY(midY)
+        }
+    }
+
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
@@ -1423,7 +1585,6 @@ private fun ParagraphCard(
             }
             val needWordSpans = active && (highlightBlock == "sentence" || wordHighlightMode)
             if (needWordSpans) {
-                val words = remember(text) { text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() } }
                 val wiTarget = if (activeWordIdx >= 0) activeWordIdx else 0
                 val sentSpan = remember(words, wiTarget, highlightBlock) {
                     if (highlightBlock == "sentence") sentenceRange(words, wiTarget) else IntRange.EMPTY
@@ -1455,6 +1616,7 @@ private fun ParagraphCard(
                     fontSize = fontSize.sp,
                     lineHeight = (fontSize * 1.52f).sp,
                     color = textColor,
+                    onTextLayout = { textLayout = it },
                 )
             } else {
                 Text(
@@ -1463,6 +1625,7 @@ private fun ParagraphCard(
                     lineHeight = (fontSize * 1.52f).sp,
                     fontWeight = if (active && highlightBlock == "paragraph") FontWeight.Medium else FontWeight.Normal,
                     color = textColor,
+                    onTextLayout = { textLayout = it },
                 )
             }
         }
@@ -1485,12 +1648,14 @@ private fun ReaderScreen(
     highlightBlock: String,
     wordHighlightMode: Boolean,
     backgroundPlay: Boolean,
+    centerFollow: Boolean,
     bookmarks: List<ReaderBookmark>,
     accent: Color,
     voice: ReaderVoice,
     onBack: () -> Unit,
     onChapters: () -> Unit,
     onOpenHighlightOptions: () -> Unit,
+    onToggleCenterFollow: () -> Unit,
     onToggleBackgroundPlay: () -> Unit,
     onToggleBookmark: () -> Unit,
     onOpenBookmarks: () -> Unit,
@@ -1503,6 +1668,7 @@ private fun ReaderScreen(
     onCycleSpeed: () -> Unit,
 ) {
     val dim = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+    val density = LocalDensity.current
     val listState = rememberLazyListState()
     val pages = remember(paragraphs, fontSize) { paginateParagraphs(paragraphs, fontSize) }
     val totalPages = pages.size.coerceAtLeast(1)
@@ -1521,13 +1687,36 @@ private fun ReaderScreen(
         bookmarks.filter { it.chapterIndex == chapterIdx }.map { it.paragraphIndex }.toHashSet()
     }
     val isCurrentBookmarked = currentPara in bookmarkedSet
+    var activeLineY by remember { mutableFloatStateOf(-1f) }
 
-    // test 410 (Jarrod): auto-follow smoothly keeps the active paragraph centered in the middle of the screen, clear of the bottom dock
-    LaunchedEffect(currentPara, chapterIdx) {
+    // Paragraph jump (always used when centerFollow == false, or when jumping to an off-screen paragraph)
+    LaunchedEffect(currentPara, chapterIdx, centerFollow) {
         if (paragraphs.isNotEmpty() && currentPara in paragraphs.indices) {
-            val vpH = listState.layoutInfo.viewportSize.height
-            val centerOffset = if (vpH > 0) -(vpH * 0.34f).toInt() else -240
-            listState.animateScrollToItem(currentPara, centerOffset)
+            val visible = listState.layoutInfo.visibleItemsInfo.any { it.index == currentPara }
+            if (!centerFollow || !visible) {
+                val vpH = listState.layoutInfo.viewportSize.height
+                val centerOffset = if (vpH > 0) -(vpH * 0.36f).toInt() else -240
+                listState.animateScrollToItem(currentPara, centerOffset)
+            }
+        }
+    }
+
+    // test 411 (Jarrod): continuous teleprompter center-follow — smoothly glides spoken line to middle of screen
+    LaunchedEffect(currentPara, activeLineY, centerFollow) {
+        if (!centerFollow || activeLineY < 0f) return@LaunchedEffect
+        val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == currentPara } ?: return@LaunchedEffect
+        val vpH = listState.layoutInfo.viewportSize.height
+        if (vpH <= 0) return@LaunchedEffect
+        val extraTopDp = (if (currentPara in pageStarts && currentPara > 0) 18f else 0f) +
+            (if (currentPara in pageStarts) 14f else 4f) +
+            10f +
+            (if (currentPara in bookmarkedSet) 18f else 0f)
+        val extraTopPx = with(density) { extraTopDp.dp.toPx() }
+        val spokenScreenY = item.offset + extraTopPx + activeLineY
+        val targetScreenY = vpH * 0.45f
+        val delta = spokenScreenY - targetScreenY
+        if (kotlin.math.abs(delta) > 8f) {
+            listState.animateScrollBy(delta, tween(durationMillis = 320, easing = LinearOutSlowInEasing))
         }
     }
 
@@ -1548,13 +1737,20 @@ private fun ReaderScreen(
                     Text("Ch ${chapterIdx + 1}/$chapterCount · ${chapter.title} ▾", fontSize = 11.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            // Toggle continuous center-follow scroll (spoken words stay in middle of screen)
+            Box(
+                Modifier.clip(CircleShape)
+                    .background(if (centerFollow) accent.copy(alpha = 0.22f) else Color.Transparent)
+                    .clickable(onClick = onToggleCenterFollow)
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+            ) { Text("🎯", fontSize = 15.sp) }
             // Toggle bookmark on current paragraph
             Box(
                 Modifier.clip(CircleShape)
                     .background(if (isCurrentBookmarked) accent.copy(alpha = 0.22f) else Color.Transparent)
                     .clickable(onClick = onToggleBookmark)
-                    .padding(horizontal = 7.dp, vertical = 5.dp),
-            ) { Text("🔖", fontSize = 16.sp) }
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+            ) { Text("🔖", fontSize = 15.sp) }
             // Open bookmarks list
             Box(
                 Modifier.clip(CircleShape)
@@ -1570,8 +1766,8 @@ private fun ReaderScreen(
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF1F2023)),
-            // Generous bottom padding lets even the last paragraph scroll cleanly into the middle of the screen
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 240.dp),
+            // Generous bottom padding lets even the last line glide cleanly into the middle of the screen
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 300.dp),
         ) {
             itemsIndexed(paragraphs) { idx, text ->
                 val pNum = (paraToPage[idx] ?: 0) + 1
@@ -1605,6 +1801,7 @@ private fun ReaderScreen(
                         playing = playing,
                         fontSize = fontSize,
                         accent = accent,
+                        onActiveLineCenterY = if (idx == currentPara && centerFollow) { y -> activeLineY = y } else null,
                         onClick = { onTapParagraph(idx) },
                     )
                     if (isLast) {
