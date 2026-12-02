@@ -24,6 +24,7 @@ object HomeShortcuts {
     val targets = mapOf(
         "chat" to ("helium314.keyboard.latin.ChatActivity" to "app_chat"),
         "text to speech" to ("helium314.keyboard.tts.TextToSpeechActivity" to "app_tts"),
+        "open reader" to ("helium314.keyboard.tts.BookReaderActivity" to "app_reader"),
         "image maker" to ("helium314.keyboard.media.ImageMakerActivity" to "app_image"),
         "sticker maker" to ("helium314.keyboard.media.StickerMakerActivity" to "app_sticker_maker"),
         "Scan text" to ("helium314.keyboard.latin.ScanTextActivity" to "scan"),

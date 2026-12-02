@@ -31,17 +31,18 @@ object ZonosTts {
     class Voice(val id: String, val name: String, val female: Boolean, val flag: String, val about: String, val fun_: Boolean = false,
                 val file: File? = null)
 
+    /** Ranked best to worst for natural book & text reading (narrators first, character/ASMR styles after). */
     val VOICES = listOf(
-        Voice("savannah", "Savannah", true, "🇺🇸", "Clear and friendly"),
-        Voice("imogen", "Imogen", true, "🇬🇧", "British, warm"),
+        Voice("savannah", "Savannah", true, "🇺🇸", "Clear & friendly · top narrator"),
+        Voice("wyatt", "Wyatt", false, "🇺🇸", "Relaxed & natural · top male narrator"),
+        Voice("imogen", "Imogen", true, "🇬🇧", "British, warm · audiobook style"),
+        Voice("rupert", "Rupert", false, "🇬🇧", "British, polished · classic narrator"),
+        Voice("cillian", "Cillian", false, "🇮🇪", "Irish · warm storytelling"),
+        Voice("thaddeus", "Thaddeus", false, "🎙️", "Deep announcer", true),
+        Voice("jett", "Jett", false, "⚡", "Energetic & upbeat", true),
         Voice("willow", "Willow", true, "🌙", "Soft whisper (ASMR)", true),
         Voice("sakura", "Sakura", true, "🌸", "Anime style", true),
-        Voice("morgana", "Morgana", true, "🧙", "Witch", true),
-        Voice("wyatt", "Wyatt", false, "🇺🇸", "Relaxed and natural"),
-        Voice("rupert", "Rupert", false, "🇬🇧", "British, polished"),
-        Voice("cillian", "Cillian", false, "🇮🇪", "Irish"),
-        Voice("jett", "Jett", false, "⚡", "Energetic", true),
-        Voice("thaddeus", "Thaddeus", false, "🎙️", "Announcer", true),
+        Voice("morgana", "Morgana", true, "🧙", "Witch character", true),
     )
 
     private const val REPO = "https://huggingface.co/Zyphra/ZONOS3-Mini/resolve/d2d142a86b1e6aeb4252679673c86ecd86177bf8/gguf/"

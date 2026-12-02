@@ -146,6 +146,15 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             android:process=":tts"
             android:windowSoftInputMode="stateHidden|adjustResize"
             android:exported="false" />
+        <activity android:name="helium314.keyboard.tts.BookReaderActivity"
+            android:label="Open Reader"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:taskAffinity="io.github.jrod86.openkeyboard.reader"
+            android:process=":tts"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
+            android:exported="false" />
         <activity android:name="helium314.keyboard.media.StickerMakerActivity"
             android:label="Make a sticker"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"

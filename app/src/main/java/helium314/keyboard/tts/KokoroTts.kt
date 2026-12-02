@@ -21,19 +21,47 @@ object KokoroTts {
     private const val TAG = "KokoroTts"
 
     /**
-     * The best English voices by the Kokoro makers' own grades (VOICES.md): female af_heart (A), af_bella (A-),
-     * bf_emma (B-, British); male am_fenrir, am_michael, am_puck (C+, the top male grade). [sid] is the speaker id
-     * in voices.bin of kokoro-multi-lang-v1_0.
+     * All 28 English voices in kokoro-multi-lang-v1_0 (voices.bin indices 0..27), ranked strictly
+     * from best to worst by Kokoro's official VOICES.md quality grades (A -> A- -> B- -> C+ -> C -> C- -> D -> D- -> F+).
      */
-    class Voice(val id: String, val name: String, val sid: Int, val female: Boolean, val british: Boolean, val about: String)
+    class Voice(val id: String, val name: String, val sid: Int, val female: Boolean, val british: Boolean, val about: String, val grade: String = "")
 
     val VOICES = listOf(
-        Voice("af_heart", "Heart", 3, true, false, "Warm and natural · top rated"),
-        Voice("af_bella", "Bella", 2, true, false, "Bright and lively"),
-        Voice("bf_emma", "Emma", 21, true, true, "British, calm and clear"),
-        Voice("am_fenrir", "Fenrir", 14, false, false, "Deep and strong"),
-        Voice("am_michael", "Michael", 16, false, false, "Friendly and steady"),
-        Voice("am_puck", "Puck", 18, false, false, "Upbeat and playful"),
+        // Grade A / A-
+        Voice("af_heart", "Heart", 3, true, false, "Warm & natural · top rated", "A"),
+        Voice("af_bella", "Bella", 2, true, false, "Bright & expressive", "A-"),
+        // Grade B-
+        Voice("af_nicole", "Nicole", 6, true, false, "Soft, calm & intimate", "B-"),
+        Voice("bf_emma", "Emma", 21, true, true, "British, calm & clear", "B-"),
+        // Grade C+
+        Voice("af_aoede", "Aoede", 1, true, false, "Smooth & melodic", "C+"),
+        Voice("af_kore", "Kore", 5, true, false, "Clear & confident", "C+"),
+        Voice("af_sarah", "Sarah", 9, true, false, "Gentle & conversational", "C+"),
+        Voice("am_fenrir", "Fenrir", 14, false, false, "Deep & strong", "C+"),
+        Voice("am_michael", "Michael", 16, false, false, "Friendly & steady", "C+"),
+        Voice("am_puck", "Puck", 18, false, false, "Upbeat & lively", "C+"),
+        Voice("bm_fable", "Fable", 25, false, true, "British storyteller", "C+"),
+        Voice("bm_george", "George", 26, false, true, "British, rich & warm", "C+"),
+        // Grade C
+        Voice("af_alloy", "Alloy", 0, true, false, "Balanced & neutral", "C"),
+        Voice("af_nova", "Nova", 7, true, false, "Crisp & modern", "C"),
+        Voice("bf_isabella", "Isabella", 22, true, true, "British, gentle", "C"),
+        // Grade C-
+        Voice("af_sky", "Sky", 10, true, false, "Light & airy", "C-"),
+        Voice("am_onyx", "Onyx", 17, false, false, "Low & resonant", "C-"),
+        // Grade D
+        Voice("af_jessica", "Jessica", 4, true, false, "Casual American", "D"),
+        Voice("af_river", "River", 8, true, false, "Relaxed & mellow", "D"),
+        Voice("am_echo", "Echo", 12, false, false, "Calm & measured", "D"),
+        Voice("am_eric", "Eric", 13, false, false, "Direct & clear", "D"),
+        Voice("am_liam", "Liam", 15, false, false, "Youthful American", "D"),
+        Voice("bf_alice", "Alice", 20, true, true, "British, crisp", "D"),
+        Voice("bf_lily", "Lily", 23, true, true, "British, soft", "D"),
+        Voice("bm_daniel", "Daniel", 24, false, true, "British, formal", "D"),
+        // Grade D- / F+
+        Voice("bm_lewis", "Lewis", 27, false, true, "British, deep", "D-"),
+        Voice("am_santa", "Santa", 19, false, false, "Jolly character voice", "D-"),
+        Voice("am_adam", "Adam", 11, false, false, "Classic narration", "F+"),
     )
 
     private const val REPO = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/57adb37fc0e8d4bd430cfc1b8f8c2294945b9af2/"
