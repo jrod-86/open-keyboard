@@ -270,12 +270,15 @@ private class ReaderSpeaker {
         return ends
     }
 
-    /** Cleans text for TTS synthesis so Kokoro never skips quoted/bracketed/slash-joined words as OOV. */
+    /** Cleans text for TTS synthesis so Kokoro never skips quoted/bracketed/apostrophe/slash-joined words as OOV. */
     private fun sanitizeForTts(raw: String): String = raw
+        .replace('\u2019', '\'') // curly right apostrophe -> straight ASCII ' (fixes "That’s", "what’s", "Dee’s" OOV!)
+        .replace('\u2018', '\'')
         .replace(Regex("([A-Za-z0-9])/([A-Za-z0-9])"), "$1 $2")
         .replace(Regex("[\"“”«»()\\[\\]{}*_`]"), "")
         .replace("—", ", ")
         .replace("–", ", ")
+        .replace(Regex("\\s+-\\s+"), ", ")
         .replace(Regex("\\s+"), " ")
         .trim()
 
@@ -295,14 +298,19 @@ private class ReaderSpeaker {
         val myGen = gen.incrementAndGet()
         val app = ctx.applicationContext
         val start = startIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
-        // Bounded 8-sentence look-ahead buffer: instant start + plenty of cushion without over-generating
-        val buffer = ArrayBlockingQueue<ReadyChunk>(8)
+        // Bounded 12-sentence look-ahead buffer (~60-90s cushion) with 2-chunk pre-roll before play starts
+        val buffer = ArrayBlockingQueue<ReadyChunk>(12)
         val endMarker = ReadyChunk(-1, 0, FloatArray(0), FloatArray(0), true)
         val producerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val lastGenMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val lastAudioMs = java.util.concurrent.atomic.AtomicLong(0L)
 
         val pThread = Thread({
+            // Keep Kokoro/Zonos synthesis on performance CPU cores instead of getting throttled on efficiency cores
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE) }
             try {
                 var idx = start
+                var loggedFirst = false
                 while (idx < paragraphs.size && gen.get() == myGen) {
                     val text = paragraphs[idx].trim()
                     if (text.isEmpty()) { idx++; continue }
@@ -313,9 +321,10 @@ private class ReaderSpeaker {
                         val (wOff, cWords) = chunks[ci]
                         val speakText = sanitizeForTts(cWords.joinToString(" "))
                         if (speakText.isEmpty()) continue
+                        val t0 = System.currentTimeMillis()
                         val samples = if (voice.engine == TextToSpeechActivity.KOKORO) {
                             val kv = voice.kokoro ?: throw IllegalStateException("Voice not found")
-                            val eng = KokoroTts.engine(app, kv)
+                            val eng = KokoroTts.engine(app, kv, maxThreads = 6)
                             val prepared = Pronounce.prepare(speakText, KokoroTts.knownWords(app, kv))
                             if (gen.get() != myGen) return@Thread
                             eng.generate(prepared, sid = kv.sid, speed = speed).samples
@@ -334,6 +343,15 @@ private class ReaderSpeaker {
                             }
                         }
                         if (gen.get() != myGen) return@Thread
+                        val genMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                        val sr = if (voice.engine == TextToSpeechActivity.ZONOS) ZonosTts.RATE else KokoroTts.RATE
+                        val audioMs = (samples.size * 1000L / sr).coerceAtLeast(1L)
+                        lastGenMs.set(genMs)
+                        lastAudioMs.set(audioMs)
+                        if (!loggedFirst) {
+                            loggedFirst = true
+                            android.util.Log.w("OpenReader", "First chunk: gen=${genMs}ms audio=${audioMs}ms rtf=${"%.2f".format(genMs.toFloat() / audioMs)} (${cWords.size}w)")
+                        }
                         buffer.put(ReadyChunk(idx, wOff, samples, wordTimeline(cWords), ci == chunks.lastIndex))
                     }
                     idx++
@@ -351,6 +369,7 @@ private class ReaderSpeaker {
         producer = pThread
 
         val cThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             var sThread: Thread? = null
             try {
                 val rate = if (voice.engine == TextToSpeechActivity.ZONOS) ZonosTts.RATE else KokoroTts.RATE
@@ -424,9 +443,23 @@ private class ReaderSpeaker {
                 var totalWrittenFrames = 0L
 
                 while (gen.get() == myGen) {
-                    if (buffer.isEmpty() && !started) onBusy(if (voice.engine == TextToSpeechActivity.ZONOS) "Buffering Zonos…" else "Buffering audio…")
+                    if (buffer.isEmpty()) {
+                        if (!started) {
+                            onBusy(if (voice.engine == TextToSpeechActivity.ZONOS) "Buffering Zonos…" else "Buffering audio…")
+                        } else {
+                            val g = lastGenMs.get(); val a = lastAudioMs.get().coerceAtLeast(1L)
+                            android.util.Log.w("OpenReader", "Buffer empty mid-play! lastGen=${g}ms lastAudio=${a}ms rtf=${"%.2f".format(g.toFloat() / a)}")
+                        }
+                    }
                     val ready = buffer.take()
                     if (gen.get() != myGen) return@Thread
+                    // Pre-roll: before starting audio, wait briefly for a 2nd chunk so we launch with a ~10s runway
+                    if (!started && ready.paraIndex >= 0 && buffer.isEmpty()) {
+                        val waitEnd = System.currentTimeMillis() + 2500L
+                        while (gen.get() == myGen && buffer.isEmpty() && System.currentTimeMillis() < waitEnd) {
+                            Thread.sleep(40)
+                        }
+                    }
                     if (ready.paraIndex < 0) {
                         val err = producerError.get()
                         onBusy(null)
