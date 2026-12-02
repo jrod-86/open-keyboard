@@ -245,15 +245,18 @@ private class ReaderSpeaker {
         pool?.shutdownNow(); pool = null
     }
 
-    /** Splits a paragraph's words into natural sentence-sized chunks (10..28 words) so Kokoro avoids per-call overhead on tiny fragments. */
-    private fun splitSentenceChunks(words: List<String>): List<Pair<Int, List<String>>> {
+    /** Splits a paragraph's words into natural sentence-sized chunks (larger for Zonos to amortize prompt-prefill overhead). */
+    private fun splitSentenceChunks(words: List<String>, forZonos: Boolean = false): List<Pair<Int, List<String>>> {
         if (words.isEmpty()) return emptyList()
+        val minW = if (forZonos) 24 else 10
+        val softMax = if (forZonos) 48 else 24
+        val hardMax = if (forZonos) 56 else 28
         val out = ArrayList<Pair<Int, List<String>>>()
         var start = 0
         for (i in words.indices) {
             val len = i - start + 1
-            val endOfSent = isSentenceEnd(words[i]) && len >= 10
-            val tooLong = len >= 24 && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || len >= 28)
+            val endOfSent = isSentenceEnd(words[i]) && len >= minW
+            val tooLong = len >= softMax && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || len >= hardMax)
             if (endOfSent || tooLong || i == words.lastIndex) {
                 out += start to words.subList(start, i + 1)
                 start = i + 1
@@ -399,7 +402,7 @@ private class ReaderSpeaker {
                     val text = paragraphs[idx].trim()
                     if (text.isEmpty()) { idx++; continue }
                     val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                    val chunks = splitSentenceChunks(words)
+                    val chunks = splitSentenceChunks(words, forZonos = !useDualKokoro)
                     for (ci in chunks.indices) {
                         if (gen.get() != myGen) return@Thread
                         val (wOff, cWords) = chunks[ci]
@@ -424,7 +427,7 @@ private class ReaderSpeaker {
                                     val zRate = if (kotlin.math.abs(speed - 1.0f) < 0.01f) null else (15.0 * speed).coerceIn(7.5, 30.0)
                                     val parts = ArrayList<FloatArray>()
                                     var totalLen = 0
-                                    ZonosTts.speak(app, speakText, zv, zRate, { gen.get() != myGen }) { chunk ->
+                                    ZonosTts.speak(app, speakText, zv, zRate, { gen.get() != myGen }, highPriority = true) { chunk ->
                                         parts += chunk; totalLen += chunk.size
                                     }
                                     if (gen.get() != myGen) return@Callable endMarker

@@ -128,36 +128,44 @@ object ZonosTts {
 
     private var process: Process? = null
     @Volatile private var port = 0
+    @Volatile private var runningHighPrio = false
 
     /** Starts the engine (once; loading takes a few seconds) and returns its port. */
     @Synchronized
-    fun start(ctx: Context): Int {
-        process?.let { p -> if (isAlive(p) && port > 0) return port }
+    fun start(ctx: Context, highPriority: Boolean = false): Int {
+        process?.let { p -> if (isAlive(p) && port > 0 && runningHighPrio == highPriority) return port }
         stop()
         val exe = File(ctx.applicationInfo.nativeLibraryDir, "libzonos3_server.so")
         val work = File(ctx.cacheDir, "zonos3").apply { mkdirs() }
         val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val zacThreads = if (highPriority) threads else 2
         val cmd = listOf(exe.path, File(dir(ctx), "backbone-ptq.gguf").path,
             "--zac", File(dir(ctx), "zac-keep2.gguf").path,
-            "--host", "127.0.0.1", "--port", "0", "--cpu", "--batch", "1", "--zac-threads", "2",
+            "--host", "127.0.0.1", "--port", "0", "--cpu", "--batch", "1", "--zac-threads", zacThreads.toString(),
             "--tts-default-voices-dir", "", "--studio-dir", work.path, "--python-src", work.path)
-        Log.i(TAG, "starting engine: $cmd")
+        Log.w(TAG, "starting engine (highPrio=$highPriority, threads=$threads, zac=$zacThreads)")
         val t0 = System.currentTimeMillis()
-        // Lower thread nice priority before fork/spawn so libzonos3_server.so inherits lowest background priority
-        // and never starves ExoPlayer music playback (prevents audio stop/start stuttering during DJ prep).
+        // For DJ Announcer (highPriority=false), spawn at lowest priority so ExoPlayer music never stutters.
+        // For Open Reader (highPriority=true), spawn at favorable priority so Zonos runs on big cores (test 417, Jarrod).
         val prevPrio = runCatching { android.os.Process.getThreadPriority(android.os.Process.myTid()) }.getOrDefault(0)
         val p = try {
-            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST) }
+            runCatching {
+                android.os.Process.setThreadPriority(
+                    if (highPriority) android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE
+                    else android.os.Process.THREAD_PRIORITY_LOWEST
+                )
+            }
             ProcessBuilder(cmd).directory(work).redirectErrorStream(true).apply {
                 environment()["HOME"] = work.path
                 environment()["TMPDIR"] = work.path
-                environment()["ZAC_THREADS"] = "2"
+                environment()["ZAC_THREADS"] = zacThreads.toString()
                 environment()["OMP_NUM_THREADS"] = threads.toString()
             }.start()
         } finally {
             runCatching { android.os.Process.setThreadPriority(prevPrio) }
         }
         process = p
+        runningHighPrio = highPriority
         // the engine prints "listening on http://127.0.0.1:PORT" once the model is loaded
         val found = java.util.concurrent.CompletableFuture<Int>()
         Thread({
@@ -200,8 +208,16 @@ object ZonosTts {
      * Speaks [text] with [v], calling [onChunk] with float samples (44.1 kHz mono) as they arrive. [rate] is speaking
      * speed in UTF-8 bytes per second (null = the voice's natural pace). Stops early when [cancel] says so.
      */
-    fun speak(ctx: Context, text: String, v: Voice, rate: Double?, cancel: () -> Boolean, onChunk: (FloatArray) -> Unit) {
-        val p = start(ctx)
+    fun speak(
+        ctx: Context,
+        text: String,
+        v: Voice,
+        rate: Double?,
+        cancel: () -> Boolean,
+        highPriority: Boolean = false,
+        onChunk: (FloatArray) -> Unit,
+    ) {
+        val p = start(ctx, highPriority = highPriority)
         for (part in split(text)) {
             if (cancel()) return
             val body = JSONObject().apply {
