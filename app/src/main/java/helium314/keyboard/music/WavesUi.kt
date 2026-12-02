@@ -738,9 +738,13 @@ private fun sortedAlbums(lib: Library, by: Int) = when (by) {
 private fun AlbumsTab(lib: Library, open: (Page) -> Unit) {
     val ctx = LocalContext.current
     val by = Sorts.albumSort.intValue
-    // test 282: real albums only, also leaving out anything named like one of your playlists with mixed artists
-    val names = Playlists.all.value.map { it.name.trim().lowercase() }.toSet()
-    val albums = remember(lib, by, names) { sortedAlbums(lib, by).filter { AlbumRules.looksLikeAlbum(it, names) } }
+    // test 282/399 (Jarrod): real albums only — leave out playlists, playlist folders, and 1-track loose playlist songs
+    val playlists = Playlists.all.value
+    val names = remember(playlists) {
+        playlists.flatMap { listOf(it.name.trim().lowercase(), AlbumRules.titleKey(it.name)) }.filter { it.isNotEmpty() }.toSet()
+    }
+    val playlistSongIds = remember(playlists) { playlists.flatMap { it.songs }.toHashSet() }
+    val albums = remember(lib, by, names, playlistSongIds) { sortedAlbums(lib, by).filter { AlbumRules.looksLikeAlbum(it, names, playlistSongIds) } }
     val grid = TabScroll.albums
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize()) {
