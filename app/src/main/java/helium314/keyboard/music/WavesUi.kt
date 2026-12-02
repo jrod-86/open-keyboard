@@ -258,8 +258,6 @@ internal fun WavesTabHeader(pager: PagerState) {
                 color = if (on) MaterialTheme.colorScheme.onSurface else dimText,
                 modifier = Modifier.clip(RoundedCornerShape(8.dp)).combinedClickable(onLongClick = { tabSettings = name }) { scope.launch { pager.animateScrollToPage(i) } })
         }
-        // test 316: the open tab's own settings
-        item { IconButton({ tabSettings = WavesTabs.getOrNull(pager.currentPage) }) { Icon(MusicIcons.settings, "Tab settings", Modifier.size(20.dp), tint = dimText) } }
     }
     tabSettings?.let { TabSettingsDialog(it) { tabSettings = null } }
 }
