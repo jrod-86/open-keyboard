@@ -38,10 +38,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -85,6 +81,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -139,6 +138,7 @@ class BookReaderActivity : ComponentActivity() {
 
     override fun onDestroy() {
         speaker.stop()
+        ReaderPlaybackService.stop(this)
         if (isFinishing) ZonosTts.stop()
         super.onDestroy()
     }
@@ -415,10 +415,11 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     var busyText by remember { mutableStateOf<String?>(null) }
     var speed by remember { mutableFloatStateOf(prefs.getFloat("speed", 1.0f)) }
     var fontSize by remember { mutableFloatStateOf(prefs.getFloat("font_size", 18f)) }
-    var pageSwipeMode by remember { mutableStateOf(prefs.getBoolean("page_swipe_mode", false)) }
     // test 409 (Jarrod): highlight block ("paragraph", "sentence", "none") + independent word-by-word switch
     var highlightBlock by remember { mutableStateOf(prefs.getString("highlight_block", "paragraph") ?: "paragraph") }
     var wordHighlightMode by remember { mutableStateOf(prefs.getBoolean("word_highlight_mode", false)) }
+    // test 410 (Jarrod): background playback toggle — keeps reading aloud when screen turns off
+    var backgroundPlay by remember { mutableStateOf(prefs.getBoolean("background_play", true)) }
     var currentWordIdx by remember { mutableIntStateOf(-1) }
     var bookmarks by remember { mutableStateOf<List<ReaderBookmark>>(emptyList()) }
 
@@ -483,6 +484,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
         paraIdx = pI.coerceIn(0, ch.paragraphs.lastIndex)
         playing = true
         activeBook?.let { BookReaderStore.updateProgress(ctx, it.id, chI, paraIdx) }
+        if (backgroundPlay) ReaderPlaybackService.start(ctx, activeBook?.title ?: "Open Reader")
         speaker.start(
             ctx = ctx,
             paragraphs = ch.paragraphs,
@@ -507,6 +509,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                     } else {
                         playing = false
                         busyText = null
+                        ReaderPlaybackService.stop(ctx)
                     }
                 }
             },
@@ -514,6 +517,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                 scope.launch(Dispatchers.Main) {
                     playing = false
                     busyText = null
+                    ReaderPlaybackService.stop(ctx)
                     Toast.makeText(ctx, err, Toast.LENGTH_LONG).show()
                 }
             },
@@ -522,12 +526,28 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
 
     fun pauseReading() {
         speaker.stop()
+        ReaderPlaybackService.stop(ctx)
         playing = false
         busyText = null
         currentWordIdx = -1
     }
 
-    DisposableEffect(Unit) { onDispose { speaker.stop() } }
+    DisposableEffect(ctx) {
+        ReaderPlaybackService.onStopRequested = { scope.launch(Dispatchers.Main) { pauseReading() } }
+        val owner = ctx as? LifecycleOwner
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && playing && !backgroundPlay) {
+                pauseReading()
+            }
+        }
+        owner?.lifecycle?.addObserver(obs)
+        onDispose {
+            owner?.lifecycle?.removeObserver(obs)
+            ReaderPlaybackService.onStopRequested = null
+            speaker.stop()
+            ReaderPlaybackService.stop(ctx)
+        }
+    }
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -588,19 +608,26 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             busyText = busyText,
             speed = speed,
             fontSize = fontSize,
-            pageSwipeMode = pageSwipeMode,
             highlightBlock = highlightBlock,
             wordHighlightMode = wordHighlightMode,
+            backgroundPlay = backgroundPlay,
             bookmarks = bookmarks,
             accent = accent,
             voice = selectedVoice,
             onBack = { pauseReading(); books = BookReaderStore.list(ctx); activeBook = null },
             onChapters = { if (chapters.size > 1) showChaptersDialog = true },
-            onTogglePageMode = {
-                pageSwipeMode = !pageSwipeMode
-                prefs.edit().putBoolean("page_swipe_mode", pageSwipeMode).apply()
-            },
             onOpenHighlightOptions = { showHighlightDialog = true },
+            onToggleBackgroundPlay = {
+                backgroundPlay = !backgroundPlay
+                prefs.edit().putBoolean("background_play", backgroundPlay).apply()
+                if (backgroundPlay) {
+                    if (playing) ReaderPlaybackService.start(ctx, book.title)
+                    Toast.makeText(ctx, "Background playback ON — keeps reading with screen off", Toast.LENGTH_SHORT).show()
+                } else {
+                    ReaderPlaybackService.stop(ctx)
+                    Toast.makeText(ctx, "Background playback OFF — pauses when screen turns off", Toast.LENGTH_SHORT).show()
+                }
+            },
             onToggleBookmark = {
                 val txt = paragraphs.getOrNull(paraIdx).orEmpty()
                 val added = BookReaderStore.toggleBookmark(ctx, book.id, chapterIdx, paraIdx, txt)
@@ -1315,7 +1342,30 @@ private fun LibraryScreen(
     }
 }
 
-private const val PARAS_PER_PAGE = 6
+/**
+ * Splits a chapter's paragraphs into screen-sized pages using a character budget scaled by font size,
+ * so each page fits cleanly above the bottom player dock like a real e-book page.
+ */
+private fun paginateParagraphs(paragraphs: List<String>, fontSize: Float): List<IntRange> {
+    if (paragraphs.isEmpty()) return listOf(IntRange.EMPTY)
+    // ~950 chars at 18sp; smaller budget when font is larger so every page stays comfortably above the dock
+    val budget = (950f * (18f / fontSize).coerceIn(0.55f, 1.35f)).toInt().coerceIn(420, 1250)
+    val pages = ArrayList<IntRange>()
+    var start = 0
+    var chars = 0
+    for (i in paragraphs.indices) {
+        val len = paragraphs[i].length + 60 // account for paragraph spacing
+        if (i > start && chars + len > budget) {
+            pages += start until i
+            start = i
+            chars = len
+        } else {
+            chars += len
+        }
+    }
+    pages += start until paragraphs.size
+    return pages
+}
 
 private fun isSentenceEnd(word: String): Boolean {
     val t = word.trimEnd('"', '\'', '”', '’', ')', ']')
@@ -1432,16 +1482,16 @@ private fun ReaderScreen(
     busyText: String?,
     speed: Float,
     fontSize: Float,
-    pageSwipeMode: Boolean,
     highlightBlock: String,
     wordHighlightMode: Boolean,
+    backgroundPlay: Boolean,
     bookmarks: List<ReaderBookmark>,
     accent: Color,
     voice: ReaderVoice,
     onBack: () -> Unit,
     onChapters: () -> Unit,
-    onTogglePageMode: () -> Unit,
     onOpenHighlightOptions: () -> Unit,
+    onToggleBackgroundPlay: () -> Unit,
     onToggleBookmark: () -> Unit,
     onOpenBookmarks: () -> Unit,
     onFontDelta: (Float) -> Unit,
@@ -1454,17 +1504,30 @@ private fun ReaderScreen(
 ) {
     val dim = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
     val listState = rememberLazyListState()
-    val totalPages = maxOf(1, (paragraphs.size + PARAS_PER_PAGE - 1) / PARAS_PER_PAGE)
-    val activePage = (currentPara / PARAS_PER_PAGE).coerceIn(0, totalPages - 1)
+    val pages = remember(paragraphs, fontSize) { paginateParagraphs(paragraphs, fontSize) }
+    val totalPages = pages.size.coerceAtLeast(1)
+    val activePage = remember(pages, currentPara) {
+        pages.indexOfFirst { currentPara in it }.takeIf { it >= 0 } ?: 0
+    }
+    // Map each paragraph index to its page index + whether it starts/ends a visual page card
+    val paraToPage = remember(pages) {
+        val m = HashMap<Int, Int>()
+        pages.forEachIndexed { pi, r -> for (idx in r) m[idx] = pi }
+        m
+    }
+    val pageStarts = remember(pages) { pages.mapNotNull { it.firstOrNull() }.toHashSet() }
+    val pageEnds = remember(pages) { pages.mapNotNull { it.lastOrNull() }.toHashSet() }
     val bookmarkedSet = remember(bookmarks, chapterIdx) {
         bookmarks.filter { it.chapterIndex == chapterIdx }.map { it.paragraphIndex }.toHashSet()
     }
     val isCurrentBookmarked = currentPara in bookmarkedSet
 
-    // Auto-scroll smoothly in Scroll mode whenever the active paragraph advances
-    LaunchedEffect(currentPara, chapterIdx, pageSwipeMode) {
-        if (!pageSwipeMode && paragraphs.isNotEmpty() && currentPara in paragraphs.indices) {
-            listState.animateScrollToItem((currentPara - 1).coerceAtLeast(0))
+    // test 410 (Jarrod): auto-follow smoothly keeps the active paragraph centered in the middle of the screen, clear of the bottom dock
+    LaunchedEffect(currentPara, chapterIdx) {
+        if (paragraphs.isNotEmpty() && currentPara in paragraphs.indices) {
+            val vpH = listState.layoutInfo.viewportSize.height
+            val centerOffset = if (vpH > 0) -(vpH * 0.34f).toInt() else -240
+            listState.animateScrollToItem(currentPara, centerOffset)
         }
     }
 
@@ -1485,16 +1548,6 @@ private fun ReaderScreen(
                     Text("Ch ${chapterIdx + 1}/$chapterCount · ${chapter.title} ▾", fontSize = 11.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            // Toggle Scroll vs Swipe Pages
-            Box(
-                Modifier.clip(RoundedCornerShape(8.dp))
-                    .background(accent.copy(alpha = 0.14f))
-                    .clickable(onClick = onTogglePageMode)
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-            ) {
-                Text(if (pageSwipeMode) "📖 Pages" else "↕ Scroll", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent)
-            }
-            Spacer(Modifier.width(4.dp))
             // Toggle bookmark on current paragraph
             Box(
                 Modifier.clip(CircleShape)
@@ -1513,67 +1566,34 @@ private fun ReaderScreen(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
 
-        // Main reading area: either Swipe-Pages (HorizontalPager) or Vertical Scroll (LazyColumn)
-        if (pageSwipeMode) {
-            val pagerState = rememberPagerState(initialPage = activePage) { totalPages }
-            LaunchedEffect(activePage, chapterIdx) {
-                if (pagerState.currentPage != activePage && activePage in 0 until totalPages) {
-                    pagerState.animateScrollToPage(activePage)
-                }
-            }
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-            ) { page ->
-                val start = page * PARAS_PER_PAGE
-                val end = minOf(paragraphs.size, start + PARAS_PER_PAGE)
+        // Continuous scrolling book with distinct visual Page Cards (so you clearly see every page boundary)
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF1F2023)),
+            // Generous bottom padding lets even the last paragraph scroll cleanly into the middle of the screen
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 240.dp),
+        ) {
+            itemsIndexed(paragraphs) { idx, text ->
+                val pNum = (paraToPage[idx] ?: 0) + 1
+                val isFirst = idx in pageStarts
+                val isLast = idx in pageEnds
+                val shape = RoundedCornerShape(
+                    topStart = if (isFirst) 16.dp else 0.dp,
+                    topEnd = if (isFirst) 16.dp else 0.dp,
+                    bottomStart = if (isLast) 16.dp else 0.dp,
+                    bottomEnd = if (isLast) 16.dp else 0.dp,
+                )
                 Column(
-                    Modifier.fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 14.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    Modifier.fillMaxWidth()
+                        .padding(top = if (isFirst && idx > 0) 18.dp else 0.dp)
+                        .clip(shape)
+                        .background(Color(0xFF2D2F34))
+                        .padding(
+                            start = 8.dp, end = 8.dp,
+                            top = if (isFirst) 14.dp else 4.dp,
+                            bottom = if (isLast) 12.dp else 4.dp,
+                        ),
                 ) {
-                    for (idx in start until end) {
-                        ParagraphCard(
-                            idx = idx,
-                            text = paragraphs[idx],
-                            active = idx == currentPara,
-                            activeWordIdx = if (idx == currentPara) currentWord else -1,
-                            highlightBlock = highlightBlock,
-                            wordHighlightMode = wordHighlightMode,
-                            bookmarked = idx in bookmarkedSet,
-                            playing = playing,
-                            fontSize = fontSize,
-                            accent = accent,
-                            onClick = { onTapParagraph(idx) },
-                        )
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "Page ${page + 1} of $totalPages · Swipe left/right to turn page",
-                        fontSize = 11.sp, color = dim,
-                        modifier = Modifier.align(Alignment.CenterHorizontally),
-                    )
-                }
-            }
-        } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                itemsIndexed(paragraphs) { idx, text ->
-                    if (idx % PARAS_PER_PAGE == 0 && totalPages > 1) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(top = if (idx == 0) 0.dp else 8.dp, bottom = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            HorizontalDivider(Modifier.weight(1f), color = Color.White.copy(alpha = 0.08f))
-                            Text("  Page ${idx / PARAS_PER_PAGE + 1} of $totalPages  ", fontSize = 11.sp, color = dim)
-                            HorizontalDivider(Modifier.weight(1f), color = Color.White.copy(alpha = 0.08f))
-                        }
-                    }
                     ParagraphCard(
                         idx = idx,
                         text = text,
@@ -1587,6 +1607,18 @@ private fun ReaderScreen(
                         accent = accent,
                         onClick = { onTapParagraph(idx) },
                     )
+                    if (isLast) {
+                        Spacer(Modifier.height(10.dp))
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Page $pNum of $totalPages",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = dim,
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                        )
+                    }
                 }
             }
         }
@@ -1615,6 +1647,20 @@ private fun ReaderScreen(
                     highlightBlock == "none" -> "Word"
                     else -> "Paragraph"
                 }
+                Box(
+                    Modifier.clip(RoundedCornerShape(6.dp))
+                        .background(if (backgroundPlay) accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant)
+                        .clickable(onClick = onToggleBackgroundPlay)
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        if (backgroundPlay) "🌙 Bg: ON" else "🌙 Bg: OFF",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (backgroundPlay) accent else dim,
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
                 Box(
                     Modifier.clip(RoundedCornerShape(6.dp))
                         .background(accent.copy(alpha = 0.14f))
