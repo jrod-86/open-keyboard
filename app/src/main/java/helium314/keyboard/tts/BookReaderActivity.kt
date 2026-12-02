@@ -3,6 +3,7 @@ package helium314.keyboard.tts
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -14,10 +15,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,16 +44,20 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -65,7 +71,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,6 +84,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -96,22 +107,15 @@ class BookReaderActivity : ComponentActivity() {
         enableEdgeToEdge()
         val incomingText = intent.getStringExtra(EXTRA_TEXT)?.trim().orEmpty()
         setContent {
-            val dark = isSystemInDarkTheme()
-            val accent = if (dark) Color(0xFF60A5FA) else Color(0xFF2563EB)
-            val scheme = if (dark) darkColorScheme(
+            // NaturalReader-inspired dark charcoal & sky-blue theme (test 406, Jarrod)
+            val accent = Color(0xFF3B9EFF)
+            val scheme = darkColorScheme(
                 primary = accent,
-                background = Color(0xFF0E1117),
-                surface = Color(0xFF161B22),
-                surfaceVariant = Color(0xFF1F2630),
-                onBackground = Color(0xFFF0F4F8),
-                onSurface = Color(0xFFF0F4F8),
-            ) else lightColorScheme(
-                primary = accent,
-                background = Color(0xFFF8FAFC),
-                surface = Color(0xFFFFFFFF),
-                surfaceVariant = Color(0xFFEEF2F6),
-                onBackground = Color(0xFF0F172A),
-                onSurface = Color(0xFF0F172A),
+                background = Color(0xFF282828),
+                surface = Color(0xFF303030),
+                surfaceVariant = Color(0xFF3A3A3A),
+                onBackground = Color(0xFFF3F4F6),
+                onSurface = Color(0xFFF3F4F6),
             )
             MaterialTheme(colorScheme = scheme) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -334,6 +338,7 @@ private class ReaderSpeaker {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: String) {
     val ctx = LocalContext.current
@@ -367,7 +372,10 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     }
 
     var showVoicePicker by remember { mutableStateOf(false) }
+    var showAddSheet by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
+    var showUrlDialog by remember { mutableStateOf(false) }
+    var renamingBook by remember { mutableStateOf<ReaderBook?>(null) }
     var showChaptersDialog by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
     var downloadingEngine by remember { mutableStateOf<String?>(null) }
@@ -472,27 +480,20 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
 
     val book = activeBook
     if (book == null) {
-        // ---- LIBRARY HOME SCREEN ----
+        // ---- NATURALREADER-STYLE LIBRARY SCREEN ----
         LibraryScreen(
             books = books,
             accent = accent,
             selectedVoice = selectedVoice,
             onVoiceClick = { showVoicePicker = true },
-            onPasteClick = { showPasteDialog = true },
-            onImportClick = {
-                importPicker.launch(arrayOf(
-                    "application/pdf",
-                    "application/epub+zip",
-                    "text/plain",
-                    "text/markdown",
-                    "text/html",
-                    "application/rtf",
-                    "text/rtf",
-                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    "*/*",
-                ))
-            },
+            onAddClick = { showAddSheet = true },
+            onQuickPasteClick = { showPasteDialog = true },
             onOpenBook = ::openBook,
+            onRenameBook = { renamingBook = it },
+            onResetBook = { b ->
+                BookReaderStore.updateProgress(ctx, b.id, 0, 0)
+                books = BookReaderStore.list(ctx)
+            },
             onDeleteBook = { b ->
                 BookReaderStore.delete(ctx, b.id)
                 books = BookReaderStore.list(ctx)
@@ -549,6 +550,108 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                 prefs.edit().putFloat("speed", next).apply()
                 if (playing) startReadingFrom(chapterIdx, paraIdx, selectedVoice, next)
             },
+        )
+    }
+
+    if (showAddSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showAddSheet = false },
+            sheetState = sheetState,
+            containerColor = Color(0xFF333333),
+            dragHandle = null,
+        ) {
+            Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 18.dp)) {
+                Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    Text("Add", fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.align(Alignment.Center))
+                    Text(
+                        "✕", fontSize = 18.sp, color = Color(0xFFAAAAAA),
+                        modifier = Modifier.align(Alignment.CenterEnd).clip(CircleShape).clickable { showAddSheet = false }.padding(6.dp),
+                    )
+                }
+                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                Spacer(Modifier.height(6.dp))
+                AddSheetRow("☁️", "Document", "Add PDF, EPUB, DOCX, RTF, and text files from your phone") {
+                    showAddSheet = false
+                    importPicker.launch(arrayOf(
+                        "application/pdf", "application/epub+zip", "text/plain", "text/markdown",
+                        "text/html", "application/rtf", "text/rtf",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "*/*",
+                    ))
+                }
+                AddSheetRow("📋", "Text", "Input or paste text to read") {
+                    showAddSheet = false
+                    showPasteDialog = true
+                }
+                AddSheetRow("🔗", "Webpage URL", "Listen to the contents of a webpage") {
+                    showAddSheet = false
+                    showUrlDialog = true
+                }
+            }
+        }
+    }
+
+    if (showUrlDialog) {
+        var url by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showUrlDialog = false },
+            title = { Text("Webpage URL", fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = url, onValueChange = { url = it },
+                        label = { Text("https://…") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    TextButton(onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty().trim()
+                        if (clip.isNotBlank()) url = clip else Toast.makeText(ctx, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                    }) { Text("📋 Paste URL from clipboard", color = accent) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (url.isBlank()) return@Button
+                        showUrlDialog = false
+                        importing = true
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) { runCatching { BookReaderStore.importUrl(ctx, url) } }
+                            importing = false
+                            res.onSuccess { b ->
+                                books = BookReaderStore.list(ctx)
+                                openBook(b)
+                            }.onFailure { e ->
+                                Toast.makeText(ctx, e.message ?: "Couldn't load webpage", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accent),
+                ) { Text("Import") }
+            },
+            dismissButton = { TextButton({ showUrlDialog = false }) { Text("Cancel") } },
+        )
+    }
+
+    renamingBook?.let { rb ->
+        var newName by remember(rb.id) { mutableStateOf(rb.title) }
+        AlertDialog(
+            onDismissRequest = { renamingBook = null },
+            title = { Text("Rename", fontWeight = FontWeight.Bold) },
+            text = { OutlinedTextField(newName, { newName = it }, singleLine = true, modifier = Modifier.fillMaxWidth()) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        BookReaderStore.rename(ctx, rb.id, newName)
+                        books = BookReaderStore.list(ctx)
+                        renamingBook = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accent),
+                ) { Text("Save") }
+            },
+            dismissButton = { TextButton({ renamingBook = null }) { Text("Cancel") } },
         )
     }
 
@@ -785,98 +888,196 @@ private fun EnginePill(label: String, selected: Boolean, accent: Color, modifier
 }
 
 @Composable
+private fun AddSheetRow(icon: String, title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(icon, fontSize = 22.sp, modifier = Modifier.width(34.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Color(0xFFF3F4F6))
+            Spacer(Modifier.height(2.dp))
+            Text(subtitle, fontSize = 13.sp, color = Color(0xFFAAAAAA), lineHeight = 17.sp)
+        }
+    }
+}
+
+@Composable
+private fun BookThumbnail(book: ReaderBook, modifier: Modifier = Modifier) {
+    val bmp = remember(book.thumbPath) {
+        if (book.thumbPath.isNotEmpty() && File(book.thumbPath).isFile) {
+            runCatching { BitmapFactory.decodeFile(book.thumbPath) }.getOrNull()
+        } else null
+    }
+    if (bmp != null) {
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier.size(62.dp).clip(RoundedCornerShape(12.dp)).background(Color.White),
+        )
+    } else {
+        // NaturalReader-style blue wave document card
+        Box(
+            modifier.size(62.dp).clip(RoundedCornerShape(12.dp))
+                .background(Brush.verticalGradient(listOf(Color(0xFF3E9EF5), Color(0xFF56B2FA)))),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val p = Path().apply {
+                    moveTo(0f, size.height * 0.65f)
+                    cubicTo(size.width * 0.35f, size.height * 0.45f, size.width * 0.65f, size.height * 0.90f, size.width, size.height * 0.68f)
+                    lineTo(size.width, size.height)
+                    lineTo(0f, size.height)
+                    close()
+                }
+                drawPath(p, Color.White.copy(alpha = 0.18f))
+            }
+            Box(
+                Modifier.size(26.dp, 30.dp).clip(RoundedCornerShape(4.dp)).background(Color.White),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Box(Modifier.fillMaxWidth().height(2.5.dp).clip(RoundedCornerShape(1.dp)).background(Color(0xFF3E9EF5)))
+                    Box(Modifier.fillMaxWidth().height(2.5.dp).clip(RoundedCornerShape(1.dp)).background(Color(0xFF3E9EF5)))
+                    Box(Modifier.fillMaxWidth(0.65f).height(2.5.dp).clip(RoundedCornerShape(1.dp)).background(Color(0xFF3E9EF5)))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun LibraryScreen(
     books: List<ReaderBook>,
     accent: Color,
     selectedVoice: ReaderVoice,
     onVoiceClick: () -> Unit,
-    onPasteClick: () -> Unit,
-    onImportClick: () -> Unit,
+    onAddClick: () -> Unit,
+    onQuickPasteClick: () -> Unit,
     onOpenBook: (ReaderBook) -> Unit,
+    onRenameBook: (ReaderBook) -> Unit,
+    onResetBook: (ReaderBook) -> Unit,
     onDeleteBook: (ReaderBook) -> Unit,
 ) {
-    val dim = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+    val dim = Color(0xFF9EA3AA)
+    var searching by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    val shown = remember(books, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) books else books.filter { q in it.title.lowercase() || q in it.author.lowercase() }
+    }
+
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        // Header
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("📖 Open Reader", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                Text("Offline book & text reader", fontSize = 13.sp, color = dim)
-            }
-            Row(
-                Modifier.clip(RoundedCornerShape(20.dp))
-                    .background(accent.copy(alpha = 0.14f))
-                    .clickable(onClick = onVoiceClick)
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("${selectedVoice.flag} ${selectedVoice.name}", color = accent, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-            }
-        }
-
-        // Action cards: Paste text / Import book
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Column(
-                Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
-                    .background(accent.copy(alpha = 0.14f))
-                    .clickable(onClick = onPasteClick)
-                    .padding(14.dp),
-            ) {
-                Text("📋", fontSize = 24.sp)
-                Spacer(Modifier.height(6.dp))
-                Text("Paste / Type text", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = accent)
-                Text("Articles, notes, stories", fontSize = 12.sp, color = dim)
-            }
-            Column(
-                Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .clickable(onClick = onImportClick)
-                    .padding(14.dp),
-            ) {
-                Text("📂", fontSize = 24.sp)
-                Spacer(Modifier.height(6.dp))
-                Text("Import book", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                Text("PDF, EPUB, DOCX, RTF, TXT", fontSize = 12.sp, color = dim)
+        // Top header: centered "Library <count>", right search + voice icon
+        Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+            if (searching) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = query, onValueChange = { query = it },
+                        placeholder = { Text("Search library…") }, singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton({ searching = false; query = "" }) { Text("Cancel", color = accent) }
+                }
+            } else {
+                Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.Bottom) {
+                    Text("Library", fontSize = 24.sp, fontWeight = FontWeight.Normal, color = Color.White)
+                    if (books.isNotEmpty()) {
+                        Spacer(Modifier.width(7.dp))
+                        Text("${books.size}", fontSize = 13.sp, color = dim, modifier = Modifier.padding(bottom = 3.dp))
+                    }
+                }
+                Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        Modifier.size(34.dp).clip(CircleShape)
+                            .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                            .clickable { searching = true },
+                        contentAlignment = Alignment.Center,
+                    ) { Text("🔍", fontSize = 14.sp) }
+                    Box(
+                        Modifier.clip(RoundedCornerShape(8.dp))
+                            .background(accent.copy(alpha = 0.16f))
+                            .clickable(onClick = onVoiceClick)
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                    ) { Text(selectedVoice.flag, fontSize = 15.sp) }
+                }
             }
         }
+        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
 
-        Spacer(Modifier.height(16.dp))
-        Text("Your library", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), fontWeight = FontWeight.Bold, fontSize = 16.sp)
-
-        if (books.isEmpty()) {
-            Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+        // Library rows
+        if (shown.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
                 Text(
-                    "Paste any text or import an EPUB / TXT / DOCX book to start listening with Kokoro or Zonos voices.",
+                    if (books.isEmpty()) "Tap + below to add a PDF, EPUB, DOCX, webpage, or pasted text." else "No matching books.",
                     color = dim, fontSize = 14.sp,
                 )
             }
         } else {
-            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                itemsIndexed(books, key = { _, b -> b.id }) { _, b ->
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(vertical = 6.dp)) {
+                itemsIndexed(shown, key = { _, b -> b.id }) { _, b ->
+                    var rowMenu by remember(b.id) { mutableStateOf(false) }
                     Row(
                         Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(MaterialTheme.colorScheme.surface)
-                            .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
                             .clickable { onOpenBook(b) }
-                            .padding(14.dp),
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        BookThumbnail(b)
+                        Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(b.title, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val sub = buildString {
-                                if (b.author.isNotBlank()) append("${b.author} · ")
-                                if (b.chapterCount > 1) append("Ch ${b.chapterIndex + 1}/${b.chapterCount} · ")
-                                append("Section ${b.paragraphIndex + 1}")
+                            Text(b.title, fontWeight = FontWeight.Medium, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(b.sizeLabel(), fontSize = 13.sp, color = accent)
+                                if (b.addedDate.isNotBlank()) {
+                                    Text(" • ${b.addedDate}", fontSize = 13.sp, color = dim)
+                                }
+                                val mins = b.minutesLeft()
+                                if (mins > 0) {
+                                    Text(" • ", fontSize = 13.sp, color = dim)
+                                    Text("$mins min left", fontSize = 13.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
-                            Text(sub, fontSize = 12.sp, color = dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        TextButton(onClick = { onDeleteBook(b) }) {
-                            Text("🗑", fontSize = 16.sp)
+                        Box {
+                            Text(
+                                "⋮", fontSize = 20.sp, color = dim,
+                                modifier = Modifier.clip(CircleShape).clickable { rowMenu = true }.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                            DropdownMenu(rowMenu, { rowMenu = false }) {
+                                DropdownMenuItem({ Text("Rename") }, { rowMenu = false; onRenameBook(b) })
+                                DropdownMenuItem({ Text("Reset progress") }, { rowMenu = false; onResetBook(b) })
+                                DropdownMenuItem({ Text("Delete", color = Color(0xFFFF6B6B)) }, { rowMenu = false; onDeleteBook(b) })
+                            }
                         }
                     }
                 }
             }
+        }
+
+        // Bottom bar (NaturalReader style: Quick paste | Blue + circle | Voices)
+        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+        Row(
+            Modifier.fillMaxWidth().background(Color(0xFF232323)).padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+            Box(
+                Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onQuickPasteClick).padding(horizontal = 18.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) { Text("📋", fontSize = 22.sp) }
+            Box(
+                Modifier.size(44.dp).clip(CircleShape)
+                    .border(2.5.dp, accent, CircleShape)
+                    .clickable(onClick = onAddClick),
+                contentAlignment = Alignment.Center,
+            ) { Text("+", color = accent, fontSize = 26.sp, fontWeight = FontWeight.Medium) }
+            Box(
+                Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onVoiceClick).padding(horizontal = 14.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) { Text("🎙️", fontSize = 21.sp) }
         }
     }
 }

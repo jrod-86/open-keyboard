@@ -2,7 +2,12 @@
 package helium314.keyboard.tts
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
@@ -12,7 +17,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.Charset
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.zip.ZipFile
 
 /**
@@ -31,13 +40,37 @@ data class ReaderBook(
     val chapterCount: Int = 1,
     val totalParagraphs: Int = 0,
     val updatedAt: Long = System.currentTimeMillis(),
-)
+    val sizeBytes: Long = 0L,
+    val totalWords: Int = 0,
+    val thumbPath: String = "",
+    val addedDate: String = "",
+) {
+    /** Estimated minutes left to listen at ~155 words/min. */
+    fun minutesLeft(): Int {
+        if (totalWords <= 0 || totalParagraphs <= 0) return 0
+        val doneFrac = if (chapterCount <= 1) {
+            (paragraphIndex.toFloat() / totalParagraphs).coerceIn(0f, 1f)
+        } else {
+            (chapterIndex.toFloat() / chapterCount).coerceIn(0f, 0.95f)
+        }
+        val remWords = (totalWords * (1f - doneFrac)).toInt()
+        return maxOf(1, remWords / 155)
+    }
+
+    fun sizeLabel(): String = when {
+        sizeBytes >= 1_048_576L -> "${(sizeBytes / 1_048_576L).coerceAtLeast(1)} MB"
+        sizeBytes >= 1024L -> "${(sizeBytes / 1024L).coerceAtLeast(1)} KB"
+        sizeBytes > 0L -> "$sizeBytes B"
+        else -> "${maxOf(1, totalWords / 150)} KB"
+    }
+}
 
 object BookReaderStore {
     @Volatile private var pdfBoxInited = false
     private fun dir(ctx: Context) = File(ctx.filesDir, "reader").apply { mkdirs() }
     private fun indexFile(ctx: Context) = File(dir(ctx), "library.json")
     private fun contentFile(ctx: Context, id: String) = File(dir(ctx), "book_$id.json")
+    private fun thumbFile(ctx: Context, id: String) = File(dir(ctx), "thumb_$id.jpg")
 
     fun list(ctx: Context): List<ReaderBook> = runCatching {
         val f = indexFile(ctx)
@@ -45,6 +78,7 @@ object BookReaderStore {
         val arr = JSONArray(f.readText())
         (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
+            val at = o.optLong("at", 0L)
             ReaderBook(
                 id = o.getString("id"),
                 title = o.optString("title", "Untitled"),
@@ -53,10 +87,18 @@ object BookReaderStore {
                 paragraphIndex = o.optInt("p", 0),
                 chapterCount = o.optInt("chCount", 1),
                 totalParagraphs = o.optInt("total", 0),
-                updatedAt = o.optLong("at", 0L),
+                updatedAt = at,
+                sizeBytes = o.optLong("sz", 0L),
+                totalWords = o.optInt("words", 0),
+                thumbPath = o.optString("thumb", ""),
+                addedDate = o.optString("date", "").ifBlank { formatDate(at) },
             )
         }.sortedByDescending { it.updatedAt }
     }.getOrDefault(emptyList())
+
+    private fun formatDate(ms: Long): String = runCatching {
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(if (ms > 0L) ms else System.currentTimeMillis()))
+    }.getOrDefault("")
 
     private fun saveIndex(ctx: Context, books: List<ReaderBook>) {
         val arr = JSONArray()
@@ -69,7 +111,11 @@ object BookReaderStore {
                 .put("p", b.paragraphIndex)
                 .put("chCount", b.chapterCount)
                 .put("total", b.totalParagraphs)
-                .put("at", b.updatedAt))
+                .put("at", b.updatedAt)
+                .put("sz", b.sizeBytes)
+                .put("words", b.totalWords)
+                .put("thumb", b.thumbPath)
+                .put("date", b.addedDate))
         }
         runCatching { indexFile(ctx).writeText(arr.toString()) }
     }
@@ -88,16 +134,32 @@ object BookReaderStore {
         }
     }.getOrDefault(emptyList())
 
-    fun addBook(ctx: Context, title: String, author: String, chapters: List<ReaderChapter>): ReaderBook {
+    fun addBook(
+        ctx: Context,
+        title: String,
+        author: String,
+        chapters: List<ReaderChapter>,
+        sizeBytes: Long = 0L,
+        thumbSrc: File? = null,
+    ): ReaderBook {
         val clean = chapters.map { it.copy(paragraphs = it.paragraphs.filter { p -> p.isNotBlank() }) }
             .filter { it.paragraphs.isNotEmpty() }
             .ifEmpty { throw IllegalStateException("No readable text found in this file (scanned image PDFs need OCR first).") }
         val id = System.currentTimeMillis().toString(36) + "_" + (100..999).random()
         val arr = JSONArray()
+        var words = 0
         for (ch in clean) {
             arr.put(JSONObject().put("t", ch.title).put("p", JSONArray(ch.paragraphs)))
+            for (p in ch.paragraphs) words += p.split(' ').count { it.isNotBlank() }
         }
-        contentFile(ctx, id).writeText(arr.toString())
+        val outContent = contentFile(ctx, id)
+        outContent.writeText(arr.toString())
+        var savedThumb = ""
+        if (thumbSrc != null && thumbSrc.isFile) {
+            val dst = thumbFile(ctx, id)
+            runCatching { thumbSrc.copyTo(dst, overwrite = true); savedThumb = dst.path }
+        }
+        val now = System.currentTimeMillis()
         val book = ReaderBook(
             id = id,
             title = title.trim().ifBlank { "Untitled" },
@@ -106,10 +168,20 @@ object BookReaderStore {
             paragraphIndex = 0,
             chapterCount = clean.size,
             totalParagraphs = clean.sumOf { it.paragraphs.size },
-            updatedAt = System.currentTimeMillis(),
+            updatedAt = now,
+            sizeBytes = if (sizeBytes > 0L) sizeBytes else outContent.length(),
+            totalWords = words,
+            thumbPath = savedThumb,
+            addedDate = formatDate(now),
         )
         saveIndex(ctx, listOf(book) + list(ctx))
         return book
+    }
+
+    fun rename(ctx: Context, id: String, newTitle: String) {
+        val t = newTitle.trim()
+        if (t.isEmpty()) return
+        saveIndex(ctx, list(ctx).map { if (it.id == id) it.copy(title = t) else it })
     }
 
     fun updateProgress(ctx: Context, id: String, chapterIndex: Int, paragraphIndex: Int) {
@@ -121,7 +193,41 @@ object BookReaderStore {
 
     fun delete(ctx: Context, id: String) {
         contentFile(ctx, id).delete()
+        thumbFile(ctx, id).delete()
         saveIndex(ctx, list(ctx).filter { it.id != id })
+    }
+
+    /** Renders page 1 of a PDF into a crisp 240x240 JPEG cover thumbnail for the NaturalReader-style Library list. */
+    private fun renderPdfThumb(ctx: Context, pdf: File): File? = runCatching {
+        val out = File(ctx.cacheDir, "pdf_thumb_${System.currentTimeMillis()}.jpg")
+        ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { r ->
+                if (r.pageCount <= 0) return null
+                r.openPage(0).use { page ->
+                    val scale = 240f / maxOf(page.width, page.height, 1)
+                    val w = (page.width * scale).toInt().coerceIn(80, 280)
+                    val h = (page.height * scale).toInt().coerceIn(80, 280)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    Canvas(bmp).drawColor(Color.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+                    bmp.recycle()
+                }
+            }
+        }
+        out
+    }.getOrNull()
+
+    /** Imports a webpage article cleanly via Jsoup (strips nav/ads/scripts). */
+    fun importUrl(ctx: Context, rawUrl: String): ReaderBook {
+        val url = rawUrl.trim().let { if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it" }
+        val doc = Jsoup.connect(url)
+            .userAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
+            .timeout(20_000)
+            .get()
+        val title = doc.title().trim().ifBlank { url.substringAfter("://").substringBefore('/') }
+        val paras = splitLongParagraphs(extractJsoupParagraphs(doc))
+        return addBook(ctx, title, url.substringAfter("://").substringBefore('/'), listOf(ReaderChapter(title, paras)))
     }
 
     // ---- parsers: PDF, EPUB, DOCX, RTF, HTML, TXT/MD, pasted text ----
@@ -154,32 +260,36 @@ object BookReaderStore {
             val isHtml = ext == "html" || ext == "htm" || "html" in mime
             val isText = ext in setOf("txt", "md", "markdown", "csv", "log", "text", "") || mime.startsWith("text/")
 
+            val fileSize = tmp.length()
             return when {
                 isPdf -> {
-                    val (t, a, chs) = parsePdf(ctx, tmp, baseTitle)
-                    addBook(ctx, t, a, chs)
+                    val thumb = renderPdfThumb(ctx, tmp)
+                    try {
+                        val (t, a, chs) = parsePdf(ctx, tmp, baseTitle)
+                        addBook(ctx, t, a, chs, sizeBytes = fileSize, thumbSrc = thumb)
+                    } finally { thumb?.delete() }
                 }
                 isEpub -> {
                     val (t, a, chs) = parseEpub(tmp, baseTitle)
-                    addBook(ctx, t, a, chs)
+                    addBook(ctx, t, a, chs, sizeBytes = fileSize)
                 }
                 isDocx -> {
                     val paras = parseDocx(tmp)
-                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, splitLongParagraphs(paras))))
+                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, splitLongParagraphs(paras))), sizeBytes = fileSize)
                 }
                 isRtf -> {
                     val text = stripRtf(decodeTextFile(tmp))
-                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, textToParagraphs(text))))
+                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, textToParagraphs(text))), sizeBytes = fileSize)
                 }
                 isHtml -> {
                     val paras = htmlToParagraphs(decodeTextFile(tmp))
-                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, splitLongParagraphs(paras))))
+                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, splitLongParagraphs(paras))), sizeBytes = fileSize)
                 }
                 isText -> {
-                    if (tmp.length() > 15L * 1024 * 1024) throw IllegalStateException("Text file is too large (>15 MB)")
+                    if (fileSize > 15L * 1024 * 1024) throw IllegalStateException("Text file is too large (>15 MB)")
                     val text = decodeTextFile(tmp)
                     if (looksBinary(text)) throw IllegalStateException("Unsupported binary file. Try PDF, EPUB, DOCX, RTF, HTML, or TXT.")
-                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, textToParagraphs(text))))
+                    addBook(ctx, baseTitle, "", listOf(ReaderChapter(baseTitle, textToParagraphs(text))), sizeBytes = fileSize)
                 }
                 else -> throw IllegalStateException("Unsupported file type (.$ext). Supported: PDF, EPUB, DOCX, RTF, HTML, TXT.")
             }
