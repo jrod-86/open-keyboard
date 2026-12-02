@@ -723,6 +723,13 @@ private fun PlaylistsTab(lib: Library, ui: PlayerUi, open: (Page) -> Unit) {
         dismissButton = { TextButton({ confirmDelete = false }) { Text("Cancel") } })
 }
 
+/** test 402 (Jarrod): caches sorted/filtered tab lists across HorizontalPager swipes so swiping left/right is instant. */
+private object TabListCache {
+    var tracksKey: Any? = null; var tracks: List<Song> = emptyList()
+    var albumsKey: Any? = null; var albums: List<Album> = emptyList()
+    var artistsKey: Any? = null; var artists: List<Artist> = emptyList()
+}
+
 private fun sortedTracks(lib: Library, by: Int, hideDupes: Boolean = Sorts.hideDuplicates.value) = (if (hideDupes) lib.uniqueSongs else lib.songs).let { songs -> when (by) {
     1 -> songs.sortedWith(compareBy({ it.artist.lowercase() }, { it.title.lowercase() }))
     2 -> songs.sortedWith(compareBy({ it.album.lowercase() }, { it.disc }, { it.track }))
@@ -735,7 +742,11 @@ private fun TracksTab(lib: Library, ui: PlayerUi, open: (Page) -> Unit) {
     val ctx = LocalContext.current
     val by = Sorts.trackSort.intValue
     val hideDupes = Sorts.hideDuplicates.value
-    val songs = remember(lib, by, hideDupes) { sortedTracks(lib, by, hideDupes) }
+    val key = remember(lib, by, hideDupes) { Triple(lib, by, hideDupes) }
+    val songs = remember(key) {
+        if (TabListCache.tracksKey == key) TabListCache.tracks
+        else sortedTracks(lib, by, hideDupes).also { TabListCache.tracksKey = key; TabListCache.tracks = it }
+    }
     val state = TabScroll.tracks
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize()) {
@@ -768,17 +779,19 @@ private fun AlbumsTab(lib: Library, open: (Page) -> Unit) {
     // test 282/399/400/401 (Jarrod): real albums only — leave out playlists (by name or song overlap), playlist folders, and 1-track loose playlist songs
     val playlists = Playlists.all.value
     val smarts = SmartLists.all.value
-    val names = remember(playlists, smarts) {
-        (playlists.map { it.name } + smarts.map { it.name })
-            .flatMap { listOf(it.trim().lowercase(), AlbumRules.titleKey(it)) }
-            .filter { it.isNotEmpty() }.toSet()
-    }
-    val playlistSets = remember(playlists) { playlists.map { it.songs.toHashSet() }.filter { it.isNotEmpty() } }
-    val playlistSongIds = remember(playlistSets) { playlistSets.flatten().toHashSet() }
-    val albums = remember(lib, by, hideDupes, names, playlistSets, playlistSongIds) {
-        val base = lib.albums.filter { AlbumRules.looksLikeAlbum(it, names, playlistSongIds, playlistSets) }
-        val deduped = if (hideDupes) AlbumRules.uniqueAlbums(base) else base
-        sortedAlbums(deduped, by)
+    val cacheKey = remember(lib, by, hideDupes, playlists, smarts) { listOf(lib, by, hideDupes, playlists, smarts) }
+    val albums = remember(cacheKey) {
+        if (TabListCache.albumsKey == cacheKey) TabListCache.albums
+        else {
+            val names = (playlists.map { it.name } + smarts.map { it.name })
+                .flatMap { listOf(it.trim().lowercase(), AlbumRules.titleKey(it)) }
+                .filter { it.isNotEmpty() }.toSet()
+            val playlistSets = playlists.map { it.songs.toHashSet() }.filter { it.isNotEmpty() }
+            val playlistSongIds = playlistSets.flatten().toHashSet()
+            val source = if (hideDupes) lib.uniqueAlbums else lib.albums
+            sortedAlbums(source.filter { AlbumRules.looksLikeAlbum(it, names, playlistSongIds, playlistSets) }, by)
+                .also { TabListCache.albumsKey = cacheKey; TabListCache.albums = it }
+        }
     }
     val grid = TabScroll.albums
     val scope = rememberCoroutineScope()
@@ -805,11 +818,14 @@ private fun ArtistsTab(lib: Library, open: (Page) -> Unit) {
     val ctx = LocalContext.current
     val by = Sorts.artistSort.intValue
     val hideDupes = Sorts.hideDuplicates.value
-    val artists = remember(lib, by, hideDupes) {
-        val list = if (hideDupes) {
-            lib.artists.map { a -> a.copy(albums = AlbumRules.uniqueAlbums(a.albums), songs = AlbumRules.unique(a.songs)) }
-        } else lib.artists
-        if (by == 1) list.sortedByDescending { it.songs.size } else list
+    val key = remember(lib, by, hideDupes) { Triple(lib, by, hideDupes) }
+    val artists = remember(key) {
+        if (TabListCache.artistsKey == key) TabListCache.artists
+        else {
+            val list = if (hideDupes) lib.uniqueArtists else lib.artists
+            (if (by == 1) list.sortedByDescending { it.songs.size } else list)
+                .also { TabListCache.artistsKey = key; TabListCache.artists = it }
+        }
     }
     val state = TabScroll.artists
     val scope = rememberCoroutineScope()

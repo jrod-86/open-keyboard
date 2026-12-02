@@ -85,6 +85,11 @@ class Library(val songs: List<Song>) {
     /** Test 283 (Jarrod): the same song saved in lots of playlist folders shows once in Tracks. Copies = same name
      *  and main artist and within 3 seconds of each other in length; the best-tagged copy is the one shown. */
     val uniqueSongs: List<Song> by lazy { AlbumRules.unique(songs) }
+    /** test 402 (Jarrod): pre-computed deduplicated albums & artists so swiping tabs never stalls the UI thread. */
+    val uniqueAlbums: List<Album> by lazy { AlbumRules.uniqueAlbums(albums) }
+    val uniqueArtists: List<Artist> by lazy {
+        artists.map { a -> a.copy(albums = AlbumRules.uniqueAlbums(a.albums), songs = AlbumRules.unique(a.songs)) }
+    }
     val recentlyAdded: List<Album> = realAlbums.sortedByDescending { it.dateAdded }.take(20)
 
     fun search(q: String): Triple<List<Song>, List<Album>, List<Artist>> {
@@ -141,7 +146,11 @@ class Library(val songs: List<Song>) {
             if (hidden.isNotEmpty() || hiddenPaths.isNotEmpty()) out.removeAll { it.id in hidden || it.path in hiddenPaths }
             val fixes = SongFixer.all(ctx)
             if (fixes.isNotEmpty()) for (i in out.indices) if (out[i].id in fixes) out[i] = SongFixer.apply(ctx, out[i])
-            Library(out.sortedBy { it.title.lowercase() }).also { cached = it }
+            Library(out.sortedBy { it.title.lowercase() }).also { lib ->
+                // test 402 (Jarrod): warm up deduped views off the main thread so tab swipes are instant
+                lib.uniqueSongs; lib.uniqueAlbums; lib.uniqueArtists
+                cached = lib
+            }
         }
     }
 }
@@ -253,7 +262,10 @@ object AlbumRules {
         .thenByDescending { it.year > 0 }
         .thenBy { it.dateAdded }).first()
 
-    private val playlistPath = Regex("(?i)(^|/)playlists?/")
+    private fun isPlaylistPath(path: String): Boolean {
+        val lp = path.lowercase()
+        return "/playlists/" in lp || "/playlist/" in lp || lp.startsWith("playlists/") || lp.startsWith("playlist/")
+    }
     private val genericAlbumArtists = setOf("", "various artists", "various", "va", "v.a.", "unknown", "unknown artist", "compilation")
 
     private fun parentFolder(path: String): String =
@@ -267,18 +279,16 @@ object AlbumRules {
     ): Boolean {
         val songs = a.songs
         if (songs.isEmpty() || a.title.isBlank()) return false
-        val normTitle = titleKey(a.title)
         val rawTitle = a.title.trim().lowercase()
-        val inPlaylistFolder = songs.all { playlistPath.containsMatchIn(it.path) }
-        val sameAsFolder = songs.all { val f = parentFolder(it.path); f.isNotEmpty() && f.equals(a.title.trim(), ignoreCase = true) }
-
-        // test 399/400 (Jarrod): playlists must never show up as albums
-        // 1. Named like one of your playlists (exact or normalized)
-        if (rawTitle in playlistNames || (normTitle.isNotEmpty() && normTitle in playlistNames)) return false
+        if (rawTitle in playlistNames) return false
+        val inPlaylistFolder = songs.all { isPlaylistPath(it.path) }
         // 2. Single-track loose song pulled from a playlist or playlist folder (not a real multi-track album)
         if (songs.size == 1 && (inPlaylistFolder || songs[0].id in playlistSongIds)) return false
+        val sameAsFolder = songs.all { val f = parentFolder(it.path); f.isNotEmpty() && f.equals(a.title.trim(), ignoreCase = true) }
         // 3. Playlist folder on disk masquerading as an album (no real album tag -> MediaStore used the folder name)
         if (inPlaylistFolder && sameAsFolder) return false
+        val normTitle = titleKey(a.title)
+        if (normTitle.isNotEmpty() && normTitle in playlistNames) return false
 
         val byArtist = songs.groupingBy { mainArtist(it.artist) }.eachCount()
         val sameArtist = byArtist.values.max() >= songs.size * 0.7f || byArtist.size <= 1
