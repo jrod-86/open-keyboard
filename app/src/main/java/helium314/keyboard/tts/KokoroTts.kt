@@ -137,18 +137,19 @@ object KokoroTts {
 
     private var tts: OfflineTts? = null
     private var loadedBritish: Boolean? = null
+    private var loadedThreads: Int? = null
     private var words: Set<String>? = null
     private var wordsBritish: Boolean? = null
 
     /** Loads the engine for the voice's accent (British voices read with the British word list). Slow the first time. */
     @Synchronized
-    fun engine(ctx: Context, voice: Voice, maxThreads: Int = 4): OfflineTts {
-        tts?.let { if (loadedBritish == voice.british) return it }
+    fun engine(ctx: Context, voice: Voice, maxThreads: Int = 2): OfflineTts {
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, maxThreads.coerceAtLeast(1))
+        tts?.let { if (loadedBritish == voice.british && loadedThreads == threads) return it }
         release()
         val d = dir(ctx)
         val extra = Pronounce.writeExtraLexicon(File(d, "extra-lexicon.txt"))
         val lexicon = File(d, if (voice.british) "lexicon-gb-en.txt" else "lexicon-us-en.txt").path + "," + extra.path
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, maxThreads.coerceAtLeast(2))
         val config = OfflineTtsConfig(
             model = OfflineTtsModelConfig(
                 kokoro = OfflineTtsKokoroModelConfig(
@@ -163,8 +164,8 @@ object KokoroTts {
         )
         val t0 = System.currentTimeMillis()
         val e = OfflineTts(config = config)
-        Log.i(TAG, "engine ready in ${System.currentTimeMillis() - t0} ms (british=${voice.british}, threads=$threads)")
-        tts = e; loadedBritish = voice.british
+        Log.w(TAG, "Kokoro ready in ${System.currentTimeMillis() - t0} ms (british=${voice.british}, threads=$threads)")
+        tts = e; loadedBritish = voice.british; loadedThreads = threads
         return e
     }
 

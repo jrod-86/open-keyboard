@@ -228,14 +228,15 @@ private class ReaderSpeaker {
         producer?.interrupt(); producer = null
     }
 
-    /** Splits a paragraph's words into natural sentence-sized chunks (max ~24 words) so TTS buffers fast and word timing stays razor-sharp. */
+    /** Splits a paragraph's words into natural sentence-sized chunks (10..28 words) so Kokoro avoids per-call overhead on tiny fragments. */
     private fun splitSentenceChunks(words: List<String>): List<Pair<Int, List<String>>> {
         if (words.isEmpty()) return emptyList()
         val out = ArrayList<Pair<Int, List<String>>>()
         var start = 0
         for (i in words.indices) {
-            val endOfSent = isSentenceEnd(words[i])
-            val tooLong = (i - start + 1) >= 24 && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || (i - start + 1) >= 28)
+            val len = i - start + 1
+            val endOfSent = isSentenceEnd(words[i]) && len >= 10
+            val tooLong = len >= 24 && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || len >= 28)
             if (endOfSent || tooLong || i == words.lastIndex) {
                 out += start to words.subList(start, i + 1)
                 start = i + 1
@@ -310,7 +311,7 @@ private class ReaderSpeaker {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE) }
             try {
                 var idx = start
-                var loggedFirst = false
+                var chunkCount = 0
                 while (idx < paragraphs.size && gen.get() == myGen) {
                     val text = paragraphs[idx].trim()
                     if (text.isEmpty()) { idx++; continue }
@@ -324,7 +325,8 @@ private class ReaderSpeaker {
                         val t0 = System.currentTimeMillis()
                         val samples = if (voice.engine == TextToSpeechActivity.KOKORO) {
                             val kv = voice.kokoro ?: throw IllegalStateException("Voice not found")
-                            val eng = KokoroTts.engine(app, kv, maxThreads = 6)
+                            // 2 threads keeps ONNX strictly on ARM big cores (avoids big.LITTLE barrier stalls that caused rtf=1.35 at 6 threads!)
+                            val eng = KokoroTts.engine(app, kv, maxThreads = 2)
                             val prepared = Pronounce.prepare(speakText, KokoroTts.knownWords(app, kv))
                             if (gen.get() != myGen) return@Thread
                             eng.generate(prepared, sid = kv.sid, speed = speed).samples
@@ -348,9 +350,9 @@ private class ReaderSpeaker {
                         val audioMs = (samples.size * 1000L / sr).coerceAtLeast(1L)
                         lastGenMs.set(genMs)
                         lastAudioMs.set(audioMs)
-                        if (!loggedFirst) {
-                            loggedFirst = true
-                            android.util.Log.w("OpenReader", "First chunk: gen=${genMs}ms audio=${audioMs}ms rtf=${"%.2f".format(genMs.toFloat() / audioMs)} (${cWords.size}w)")
+                        chunkCount++
+                        if (chunkCount <= 4) {
+                            android.util.Log.w("OpenReader", "Chunk #$chunkCount: gen=${genMs}ms audio=${audioMs}ms rtf=${"%.2f".format(genMs.toFloat() / audioMs)} (${cWords.size}w, q=${buffer.size + 1}/12)")
                         }
                         buffer.put(ReadyChunk(idx, wOff, samples, wordTimeline(cWords), ci == chunks.lastIndex))
                     }
