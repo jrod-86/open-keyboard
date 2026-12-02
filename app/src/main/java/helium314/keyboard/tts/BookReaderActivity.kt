@@ -53,6 +53,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -285,12 +287,8 @@ private class ReaderSpeaker {
                     } else {
                         val zv = voice.zonos ?: throw IllegalStateException("Voice not found")
                         onBusy("Starting Zonos…")
-                        val zRate = when {
-                            speed < 0.9f -> 11.0
-                            speed > 1.25f -> 20.0
-                            speed > 1.05f -> 17.5
-                            else -> null
-                        }
+                        // Continuous 5%-step speaking_rate mapping (natural pace ~15.0 bytes/s at 100%)
+                        val zRate = if (kotlin.math.abs(speed - 1.0f) < 0.01f) null else (15.0 * speed).coerceIn(7.5, 30.0)
                         var gotFirst = false
                         ZonosTts.speak(app, text, zv, zRate, { gen.get() != myGen }) { chunk ->
                             if (!gotFirst) { gotFirst = true; onBusy(null) }
@@ -372,6 +370,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     }
 
     var showVoicePicker by remember { mutableStateOf(false) }
+    var showSpeedDialog by remember { mutableStateOf(false) }
     var showAddSheet by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
     var showUrlDialog by remember { mutableStateOf(false) }
@@ -543,13 +542,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                 BookReaderStore.updateProgress(ctx, book.id, chapterIdx, target)
                 if (playing) startReadingFrom(chapterIdx, target)
             },
-            onCycleSpeed = {
-                val speeds = listOf(0.75f, 0.9f, 1.0f, 1.15f, 1.3f, 1.5f, 1.75f, 2.0f)
-                val next = speeds[(speeds.indexOfFirst { it >= speed - 0.01f }.coerceAtLeast(0) + 1) % speeds.size]
-                speed = next
-                prefs.edit().putFloat("speed", next).apply()
-                if (playing) startReadingFrom(chapterIdx, paraIdx, selectedVoice, next)
-            },
+            onCycleSpeed = { showSpeedDialog = true },
         )
     }
 
@@ -749,6 +742,53 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                 }
             },
             confirmButton = { TextButton({ showChaptersDialog = false }) { Text("Close") } },
+        )
+    }
+
+    // ---- SPEED SLIDER DIALOG (5% increments: 50%..200%) ----
+    if (showSpeedDialog) {
+        var draftPct by remember { mutableIntStateOf(((speed * 100f) / 5f).let { kotlin.math.round(it).toInt() * 5 }.coerceIn(50, 200)) }
+        fun applySpeed(pct: Int) {
+            val clamped = (pct / 5 * 5).coerceIn(50, 200)
+            draftPct = clamped
+            val s = clamped / 100f
+            speed = s
+            prefs.edit().putFloat("speed", s).apply()
+            if (playing) startReadingFrom(chapterIdx, paraIdx, selectedVoice, s)
+        }
+        AlertDialog(
+            onDismissRequest = { showSpeedDialog = false },
+            title = {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Reading speed", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text("$draftPct%", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = accent)
+                }
+            },
+            text = {
+                Column(Modifier.fillMaxWidth()) {
+                    Slider(
+                        value = draftPct.toFloat(),
+                        onValueChange = { v -> draftPct = (kotlin.math.round(v / 5f).toInt() * 5).coerceIn(50, 200) },
+                        onValueChangeFinished = { applySpeed(draftPct) },
+                        valueRange = 50f..200f,
+                        steps = 29, // 5% increments from 50% to 200%
+                        colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("50%", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                        Text("100%", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                        Text("200%", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { applySpeed(draftPct - 5) }, modifier = Modifier.weight(1f)) { Text("-5%") }
+                        OutlinedButton(onClick = { applySpeed(100) }, modifier = Modifier.weight(1f)) { Text("100%", color = accent) }
+                        OutlinedButton(onClick = { applySpeed(draftPct + 5) }, modifier = Modifier.weight(1f)) { Text("+5%") }
+                    }
+                }
+            },
+            confirmButton = { TextButton({ showSpeedDialog = false }) { Text("Done", color = accent) } },
         )
     }
 
@@ -1207,15 +1247,15 @@ private fun ReaderScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                // Speed button
+                // Speed button (shows percentage in 5% steps, tap for slider)
                 Box(
                     Modifier.clip(RoundedCornerShape(10.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                         .clickable(onClick = onCycleSpeed)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                 ) {
-                    val label = if (speed % 1f == 0f) "${speed.toInt()}.0×" else "${speed}×"
-                    Text(label, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    val pct = (kotlin.math.round(speed * 100f / 5f).toInt() * 5).coerceIn(50, 200)
+                    Text("$pct%", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
 
                 // Prev / Play-Pause / Next
