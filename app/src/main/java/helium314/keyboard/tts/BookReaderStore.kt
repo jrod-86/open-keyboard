@@ -31,6 +31,14 @@ import java.util.zip.ZipFile
  */
 data class ReaderChapter(val title: String, val paragraphs: List<String>)
 
+data class ReaderBookmark(
+    val id: String,
+    val chapterIndex: Int,
+    val paragraphIndex: Int,
+    val snippet: String,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
 data class ReaderBook(
     val id: String,
     val title: String,
@@ -71,6 +79,50 @@ object BookReaderStore {
     private fun indexFile(ctx: Context) = File(dir(ctx), "library.json")
     private fun contentFile(ctx: Context, id: String) = File(dir(ctx), "book_$id.json")
     private fun thumbFile(ctx: Context, id: String) = File(dir(ctx), "thumb_$id.jpg")
+    private fun bookmarksFile(ctx: Context, id: String) = File(dir(ctx), "bm_$id.json")
+
+    fun bookmarks(ctx: Context, bookId: String): List<ReaderBookmark> = runCatching {
+        val f = bookmarksFile(ctx, bookId)
+        if (!f.isFile) return emptyList()
+        val arr = JSONArray(f.readText())
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            ReaderBookmark(
+                id = o.getString("id"),
+                chapterIndex = o.optInt("ch", 0),
+                paragraphIndex = o.optInt("p", 0),
+                snippet = o.optString("s", ""),
+                createdAt = o.optLong("at", 0L),
+            )
+        }.sortedWith(compareBy({ it.chapterIndex }, { it.paragraphIndex }))
+    }.getOrDefault(emptyList())
+
+    private fun saveBookmarks(ctx: Context, bookId: String, list: List<ReaderBookmark>) {
+        val arr = JSONArray()
+        for (b in list) {
+            arr.put(JSONObject().put("id", b.id).put("ch", b.chapterIndex).put("p", b.paragraphIndex).put("s", b.snippet).put("at", b.createdAt))
+        }
+        runCatching { bookmarksFile(ctx, bookId).writeText(arr.toString()) }
+    }
+
+    /** Toggles a bookmark on (chapterIndex, paragraphIndex). Returns true if added, false if removed. */
+    fun toggleBookmark(ctx: Context, bookId: String, chapterIndex: Int, paragraphIndex: Int, text: String): Boolean {
+        val cur = bookmarks(ctx, bookId)
+        val existing = cur.firstOrNull { it.chapterIndex == chapterIndex && it.paragraphIndex == paragraphIndex }
+        return if (existing != null) {
+            saveBookmarks(ctx, bookId, cur.filter { it.id != existing.id })
+            false
+        } else {
+            val snippet = text.trim().take(80).let { if (it.length == 80) "$it…" else it }
+            val bm = ReaderBookmark("${chapterIndex}_${paragraphIndex}_${System.currentTimeMillis()}", chapterIndex, paragraphIndex, snippet)
+            saveBookmarks(ctx, bookId, cur + bm)
+            true
+        }
+    }
+
+    fun deleteBookmark(ctx: Context, bookId: String, bookmarkId: String) {
+        saveBookmarks(ctx, bookId, bookmarks(ctx, bookId).filter { it.id != bookmarkId })
+    }
 
     fun list(ctx: Context): List<ReaderBook> = runCatching {
         val f = indexFile(ctx)
@@ -194,6 +246,7 @@ object BookReaderStore {
     fun delete(ctx: Context, id: String) {
         contentFile(ctx, id).delete()
         thumbFile(ctx, id).delete()
+        bookmarksFile(ctx, id).delete()
         saveIndex(ctx, list(ctx).filter { it.id != id })
     }
 

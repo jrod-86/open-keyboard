@@ -38,6 +38,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -79,14 +83,18 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -171,21 +179,52 @@ private fun allZonosVoices(ctx: Context): List<ReaderVoice> {
 }
 
 /**
- * Paragraph-by-paragraph offline TTS playback engine with Kokoro look-ahead prefetching
- * and Zonos real-time PCM streaming. Runs strictly off the UI thread.
+ * Paragraph-by-paragraph offline TTS playback engine with a 3-paragraph look-ahead audio buffer
+ * (keeps ~3 paragraphs pre-generated ahead for seamless playback without over-generating) and
+ * live word-by-word timing callbacks. Runs strictly off the UI thread.
  */
 private class ReaderSpeaker {
+    private class ReadyChunk(val index: Int, val samples: FloatArray, val wordEnds: FloatArray)
+
     private val gen = AtomicInteger(0)
     @Volatile private var track: AudioTrack? = null
     @Volatile private var worker: Thread? = null
+    @Volatile private var producer: Thread? = null
 
     fun stop() {
         gen.incrementAndGet()
         val t = track
         track = null
         runCatching { t?.pause(); t?.flush(); t?.stop(); t?.release() }
-        worker?.interrupt()
-        worker = null
+        worker?.interrupt(); worker = null
+        producer?.interrupt(); producer = null
+    }
+
+    /** Computes normalized cumulative end-fractions [0..1] for each whitespace-delimited word using length + punctuation pauses. */
+    private fun wordTimeline(text: String): FloatArray {
+        val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return FloatArray(0)
+        val weights = FloatArray(words.size)
+        var total = 0f
+        for (i in words.indices) {
+            val w = words[i]
+            val letters = w.count { it.isLetterOrDigit() }.coerceAtLeast(1)
+            val pause = when {
+                w.endsWith('.') || w.endsWith('!') || w.endsWith('?') || w.endsWith('…') -> 4.0f
+                w.endsWith(',') || w.endsWith(';') || w.endsWith(':') || w.endsWith('—') -> 2.0f
+                else -> 0f
+            }
+            val wt = (letters.toFloat().coerceAtLeast(2.2f) + pause)
+            weights[i] = wt
+            total += wt
+        }
+        val ends = FloatArray(words.size)
+        var acc = 0f
+        for (i in words.indices) {
+            acc += weights[i]
+            ends[i] = acc / total.coerceAtLeast(1f)
+        }
+        return ends
     }
 
     fun start(
@@ -195,6 +234,7 @@ private class ReaderSpeaker {
         voice: ReaderVoice,
         speed: Float,
         onParagraph: (Int) -> Unit,
+        onWord: (Int) -> Unit,
         onBusy: (String?) -> Unit,
         onFinishedChapter: () -> Unit,
         onError: (String) -> Unit,
@@ -202,10 +242,55 @@ private class ReaderSpeaker {
         stop()
         val myGen = gen.incrementAndGet()
         val app = ctx.applicationContext
-        val t = Thread({
-            var nextCacheIdx = -1
-            var nextCacheSamples: FloatArray? = null
-            var prefetchThread: Thread? = null
+        val start = startIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
+        // Bounded 3-paragraph look-ahead buffer: stays up to 3 paragraphs ahead for seamless transitions
+        val buffer = ArrayBlockingQueue<ReadyChunk>(3)
+        val endMarker = ReadyChunk(-1, FloatArray(0), FloatArray(0))
+        @Volatile var producerError: String? = null
+
+        val pThread = Thread({
+            try {
+                var idx = start
+                while (idx < paragraphs.size && gen.get() == myGen) {
+                    val text = paragraphs[idx].trim()
+                    if (text.isEmpty()) { idx++; continue }
+                    val samples = if (voice.engine == TextToSpeechActivity.KOKORO) {
+                        val kv = voice.kokoro ?: throw IllegalStateException("Voice not found")
+                        val eng = KokoroTts.engine(app, kv)
+                        val prepared = Pronounce.prepare(text, KokoroTts.knownWords(app, kv))
+                        if (gen.get() != myGen) return@Thread
+                        eng.generate(prepared, sid = kv.sid, speed = speed).samples
+                    } else {
+                        val zv = voice.zonos ?: throw IllegalStateException("Voice not found")
+                        val zRate = if (kotlin.math.abs(speed - 1.0f) < 0.01f) null else (15.0 * speed).coerceIn(7.5, 30.0)
+                        val parts = ArrayList<FloatArray>()
+                        var totalLen = 0
+                        ZonosTts.speak(app, text, zv, zRate, { gen.get() != myGen }) { chunk ->
+                            parts += chunk; totalLen += chunk.size
+                        }
+                        if (gen.get() != myGen) return@Thread
+                        FloatArray(totalLen).also { out ->
+                            var p = 0
+                            for (arr in parts) { System.arraycopy(arr, 0, out, p, arr.size); p += arr.size }
+                        }
+                    }
+                    if (gen.get() != myGen) return@Thread
+                    buffer.put(ReadyChunk(idx, samples, wordTimeline(text)))
+                    idx++
+                }
+                if (gen.get() == myGen) buffer.put(endMarker)
+            } catch (_: InterruptedException) {
+                // clean stop
+            } catch (e: Exception) {
+                if (gen.get() == myGen) {
+                    producerError = e.message ?: "Could not generate speech"
+                    runCatching { buffer.offer(endMarker) }
+                }
+            }
+        }, "open-reader-buffer").apply { isDaemon = true; start() }
+        producer = pThread
+
+        val cThread = Thread({
             try {
                 val rate = if (voice.engine == TextToSpeechActivity.ZONOS) ZonosTts.RATE else KokoroTts.RATE
                 val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
@@ -230,80 +315,26 @@ private class ReaderSpeaker {
                 track = at
                 at.play()
 
-                var idx = startIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
-                while (idx < paragraphs.size && gen.get() == myGen) {
-                    val text = paragraphs[idx].trim()
-                    if (text.isEmpty()) { idx++; continue }
-                    onParagraph(idx)
-
-                    if (voice.engine == TextToSpeechActivity.KOKORO) {
-                        val kv = voice.kokoro ?: throw IllegalStateException("Voice not found")
-                        var samples: FloatArray? = null
-                        if (nextCacheIdx == idx && nextCacheSamples != null) {
-                            samples = nextCacheSamples
-                            nextCacheIdx = -1; nextCacheSamples = null
-                        } else {
-                            prefetchThread?.join(5000)
-                            if (nextCacheIdx == idx && nextCacheSamples != null) {
-                                samples = nextCacheSamples
-                                nextCacheIdx = -1; nextCacheSamples = null
-                            }
-                        }
-                        if (samples == null) {
-                            onBusy("Generating audio…")
-                            val eng = KokoroTts.engine(app, kv)
-                            val prepared = Pronounce.prepare(text, KokoroTts.knownWords(app, kv))
-                            if (gen.get() != myGen) return@Thread
-                            samples = eng.generate(prepared, sid = kv.sid, speed = speed).samples
-                        }
+                while (gen.get() == myGen) {
+                    if (buffer.isEmpty()) onBusy(if (voice.engine == TextToSpeechActivity.ZONOS) "Buffering Zonos…" else "Buffering audio…")
+                    val ready = buffer.take()
+                    if (gen.get() != myGen) return@Thread
+                    if (ready.index < 0) {
+                        val err = producerError
                         onBusy(null)
-
-                        // Prefetch next paragraph in the background while current one plays!
-                        val nextIdx = idx + 1
-                        if (nextIdx < paragraphs.size && gen.get() == myGen) {
-                            val nextText = paragraphs[nextIdx].trim()
-                            if (nextText.isNotEmpty()) {
-                                nextCacheIdx = -1; nextCacheSamples = null
-                                prefetchThread = Thread({
-                                    runCatching {
-                                        if (gen.get() != myGen) return@runCatching
-                                        val eng = KokoroTts.engine(app, kv)
-                                        val prep = Pronounce.prepare(nextText, KokoroTts.knownWords(app, kv))
-                                        if (gen.get() != myGen) return@runCatching
-                                        val s = eng.generate(prep, sid = kv.sid, speed = speed).samples
-                                        if (gen.get() == myGen) { nextCacheSamples = s; nextCacheIdx = nextIdx }
-                                    }
-                                }, "reader-prefetch").apply { isDaemon = true; start() }
-                            }
-                        }
-
-                        if (samples != null && samples.isNotEmpty()) {
-                            writeSamples(at, samples, myGen)
-                            // Short natural pause between paragraphs (~280 ms)
-                            if (gen.get() == myGen && idx + 1 < paragraphs.size) {
-                                writeSamples(at, FloatArray((rate * 0.28f).toInt()), myGen)
-                            }
-                        }
-                    } else {
-                        val zv = voice.zonos ?: throw IllegalStateException("Voice not found")
-                        onBusy("Starting Zonos…")
-                        // Continuous 5%-step speaking_rate mapping (natural pace ~15.0 bytes/s at 100%)
-                        val zRate = if (kotlin.math.abs(speed - 1.0f) < 0.01f) null else (15.0 * speed).coerceIn(7.5, 30.0)
-                        var gotFirst = false
-                        ZonosTts.speak(app, text, zv, zRate, { gen.get() != myGen }) { chunk ->
-                            if (!gotFirst) { gotFirst = true; onBusy(null) }
-                            writeSamples(at, chunk, myGen)
-                        }
-                        onBusy(null)
-                        if (gen.get() == myGen && idx + 1 < paragraphs.size) {
-                            writeSamples(at, FloatArray((rate * 0.28f).toInt()), myGen)
+                        if (err != null) onError(err) else onFinishedChapter()
+                        return@Thread
+                    }
+                    onBusy(null)
+                    onParagraph(ready.index)
+                    onWord(0)
+                    if (ready.samples.isNotEmpty()) {
+                        writeSamplesWithWords(at, ready.samples, ready.wordEnds, rate, myGen, onWord)
+                        // Short natural pause between paragraphs (~280 ms)
+                        if (gen.get() == myGen && ready.index + 1 < paragraphs.size) {
+                            writeSilence(at, (rate * 0.28f).toInt(), myGen)
                         }
                     }
-                    idx++
-                }
-                if (gen.get() == myGen) {
-                    onBusy(null)
-                    onFinishedChapter()
                 }
             } catch (_: InterruptedException) {
                 // clean stop
@@ -313,25 +344,54 @@ private class ReaderSpeaker {
                     onError(e.message ?: "Could not read aloud")
                 }
             } finally {
-                prefetchThread?.interrupt()
+                pThread.interrupt()
                 if (gen.get() == myGen) {
                     val cur = track
                     track = null
                     runCatching { cur?.stop(); cur?.release() }
                 }
             }
-        }, "open-reader-tts").apply { isDaemon = true; start() }
-        worker = t
+        }, "open-reader-play").apply { isDaemon = true; start() }
+        worker = cThread
     }
 
-    private fun writeSamples(at: AudioTrack, samples: FloatArray, myGen: Int) {
+    private fun writeSamplesWithWords(
+        at: AudioTrack,
+        samples: FloatArray,
+        wordEnds: FloatArray,
+        rate: Int,
+        myGen: Int,
+        onWord: (Int) -> Unit,
+    ) {
         var pos = 0
-        val chunk = 4096
+        val chunk = (rate / 12).coerceIn(1600, 4096) // ~80 ms updates for crisp word highlighting
+        val total = samples.size.toFloat().coerceAtLeast(1f)
+        var lastWord = -1
         while (pos < samples.size && gen.get() == myGen) {
+            if (wordEnds.isNotEmpty()) {
+                val frac = (pos / total).coerceIn(0f, 1f)
+                var wi = lastWord.coerceAtLeast(0)
+                while (wi < wordEnds.lastIndex && frac > wordEnds[wi]) wi++
+                if (wi != lastWord) {
+                    lastWord = wi
+                    onWord(wi)
+                }
+            }
             val n = minOf(chunk, samples.size - pos)
             val w = at.write(samples, pos, n, AudioTrack.WRITE_BLOCKING)
             if (w <= 0) break
             pos += w
+        }
+    }
+
+    private fun writeSilence(at: AudioTrack, count: Int, myGen: Int) {
+        val zeros = FloatArray(minOf(count, 4096))
+        var rem = count
+        while (rem > 0 && gen.get() == myGen) {
+            val n = minOf(rem, zeros.size)
+            val w = at.write(zeros, 0, n, AudioTrack.WRITE_BLOCKING)
+            if (w <= 0) break
+            rem -= w
         }
     }
 }
@@ -353,6 +413,10 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     var busyText by remember { mutableStateOf<String?>(null) }
     var speed by remember { mutableFloatStateOf(prefs.getFloat("speed", 1.0f)) }
     var fontSize by remember { mutableFloatStateOf(prefs.getFloat("font_size", 18f)) }
+    var pageSwipeMode by remember { mutableStateOf(prefs.getBoolean("page_swipe_mode", false)) }
+    var wordHighlightMode by remember { mutableStateOf(prefs.getBoolean("word_highlight_mode", false)) }
+    var currentWordIdx by remember { mutableIntStateOf(-1) }
+    var bookmarks by remember { mutableStateOf<List<ReaderBookmark>>(emptyList()) }
 
     var kokoroReady by remember { mutableStateOf(KokoroTts.installed(ctx)) }
     var zonosReady by remember { mutableStateOf(ZonosTts.installed(ctx) && ZonosTts.supported(ctx)) }
@@ -371,6 +435,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
 
     var showVoicePicker by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
+    var showBookmarksDialog by remember { mutableStateOf(false) }
     var showAddSheet by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
     var showUrlDialog by remember { mutableStateOf(false) }
@@ -387,6 +452,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
         chapterIdx = book.chapterIndex.coerceIn(0, (loaded.size - 1).coerceAtLeast(0))
         val chParas = loaded.getOrNull(chapterIdx)?.paragraphs.orEmpty()
         paraIdx = book.paragraphIndex.coerceIn(0, (chParas.size - 1).coerceAtLeast(0))
+        bookmarks = BookReaderStore.bookmarks(ctx, book.id)
         activeBook = book
     }
 
@@ -421,11 +487,13 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             onParagraph = { p ->
                 scope.launch(Dispatchers.Main) {
                     paraIdx = p
+                    currentWordIdx = 0
                     activeBook?.let { b ->
                         withContext(Dispatchers.IO) { BookReaderStore.updateProgress(ctx, b.id, chI, p) }
                     }
                 }
             },
+            onWord = { w -> scope.launch(Dispatchers.Main) { currentWordIdx = w } },
             onBusy = { msg -> scope.launch(Dispatchers.Main) { busyText = msg } },
             onFinishedChapter = {
                 scope.launch(Dispatchers.Main) {
@@ -451,6 +519,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
         speaker.stop()
         playing = false
         busyText = null
+        currentWordIdx = -1
     }
 
     DisposableEffect(Unit) { onDispose { speaker.stop() } }
@@ -509,14 +578,33 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             chapterCount = chapters.size,
             paragraphs = paragraphs,
             currentPara = paraIdx,
+            currentWord = currentWordIdx,
             playing = playing,
             busyText = busyText,
             speed = speed,
             fontSize = fontSize,
+            pageSwipeMode = pageSwipeMode,
+            wordHighlightMode = wordHighlightMode,
+            bookmarks = bookmarks,
             accent = accent,
             voice = selectedVoice,
             onBack = { pauseReading(); books = BookReaderStore.list(ctx); activeBook = null },
             onChapters = { if (chapters.size > 1) showChaptersDialog = true },
+            onTogglePageMode = {
+                pageSwipeMode = !pageSwipeMode
+                prefs.edit().putBoolean("page_swipe_mode", pageSwipeMode).apply()
+            },
+            onToggleWordHighlight = {
+                wordHighlightMode = !wordHighlightMode
+                prefs.edit().putBoolean("word_highlight_mode", wordHighlightMode).apply()
+            },
+            onToggleBookmark = {
+                val txt = paragraphs.getOrNull(paraIdx).orEmpty()
+                val added = BookReaderStore.toggleBookmark(ctx, book.id, chapterIdx, paraIdx, txt)
+                bookmarks = BookReaderStore.bookmarks(ctx, book.id)
+                Toast.makeText(ctx, if (added) "Bookmarked!" else "Bookmark removed", Toast.LENGTH_SHORT).show()
+            },
+            onOpenBookmarks = { showBookmarksDialog = true },
             onFontDelta = { d ->
                 fontSize = (fontSize + d).coerceIn(14f, 28f)
                 prefs.edit().putFloat("font_size", fontSize).apply()
@@ -745,6 +833,52 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
         )
     }
 
+    // ---- BOOKMARKS DIALOG ----
+    if (showBookmarksDialog && activeBook != null) {
+        val bk = activeBook!!
+        AlertDialog(
+            onDismissRequest = { showBookmarksDialog = false },
+            title = { Text("Bookmarks (${bookmarks.size})", fontWeight = FontWeight.Bold) },
+            text = {
+                if (bookmarks.isEmpty()) {
+                    Text("No bookmarks yet. Tap 🔖 in the top bar while reading to save your spot.", fontSize = 14.sp, color = Color(0xFF9EA3AA))
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                        itemsIndexed(bookmarks, key = { _, bm -> bm.id }) { _, bm ->
+                            val pageNum = bm.paragraphIndex / 6 + 1
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        showBookmarksDialog = false
+                                        val targetCh = bm.chapterIndex.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+                                        val chLen = chapters.getOrNull(targetCh)?.paragraphs?.size ?: 1
+                                        val targetP = bm.paragraphIndex.coerceIn(0, (chLen - 1).coerceAtLeast(0))
+                                        chapterIdx = targetCh; paraIdx = targetP
+                                        BookReaderStore.updateProgress(ctx, bk.id, targetCh, targetP)
+                                        if (playing) startReadingFrom(targetCh, targetP)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    val loc = if (chapters.size > 1) "Ch ${bm.chapterIndex + 1} · Page $pageNum" else "Page $pageNum · Section ${bm.paragraphIndex + 1}"
+                                    Text(loc, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = accent)
+                                    Text(bm.snippet.ifBlank { "Saved spot" }, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                TextButton(onClick = {
+                                    BookReaderStore.deleteBookmark(ctx, bk.id, bm.id)
+                                    bookmarks = BookReaderStore.bookmarks(ctx, bk.id)
+                                }) { Text("🗑", fontSize = 15.sp) }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton({ showBookmarksDialog = false }) { Text("Close", color = accent) } },
+        )
+    }
+
     // ---- SPEED SLIDER DIALOG (5% increments: 50%..200%) ----
     if (showSpeedDialog) {
         var draftPct by remember { mutableIntStateOf(((speed * 100f) / 5f).let { kotlin.math.round(it).toInt() * 5 }.coerceIn(50, 200)) }
@@ -892,7 +1026,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(
-                                        "${v.flag} ${v.name} ${if (v.female) "♀" else "♂"}",
+                                        "${v.flag} ${v.name}",
                                         fontWeight = if (isSel) FontWeight.Bold else FontWeight.SemiBold,
                                         fontSize = 15.sp,
                                     )
@@ -1122,6 +1256,85 @@ private fun LibraryScreen(
     }
 }
 
+private const val PARAS_PER_PAGE = 6
+
+@Composable
+private fun ParagraphCard(
+    idx: Int,
+    text: String,
+    active: Boolean,
+    activeWordIdx: Int,
+    wordHighlightMode: Boolean,
+    bookmarked: Boolean,
+    playing: Boolean,
+    fontSize: Float,
+    accent: Color,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        active && !wordHighlightMode -> accent.copy(alpha = 0.16f)
+        active && wordHighlightMode -> accent.copy(alpha = 0.06f)
+        else -> Color.Transparent
+    }
+    val textColor = when {
+        active -> MaterialTheme.colorScheme.onBackground
+        playing -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f)
+        else -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.88f)
+    }
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        if (active) {
+            Box(
+                Modifier.width(3.5.dp).height(24.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(accent)
+            )
+            Spacer(Modifier.width(10.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            if (bookmarked) {
+                Text("🔖 Bookmarked", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent, modifier = Modifier.padding(bottom = 3.dp))
+            }
+            if (active && wordHighlightMode && activeWordIdx >= 0) {
+                val words = remember(text) { text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() } }
+                val annotated = remember(words, activeWordIdx, accent) {
+                    buildAnnotatedString {
+                        for (wi in words.indices) {
+                            if (wi > 0) append(' ')
+                            if (wi == activeWordIdx) {
+                                withStyle(SpanStyle(background = accent.copy(alpha = 0.45f), color = Color.White, fontWeight = FontWeight.Bold)) {
+                                    append(words[wi])
+                                }
+                            } else {
+                                append(words[wi])
+                            }
+                        }
+                    }
+                }
+                Text(
+                    text = annotated,
+                    fontSize = fontSize.sp,
+                    lineHeight = (fontSize * 1.52f).sp,
+                    color = textColor,
+                )
+            } else {
+                Text(
+                    text = text,
+                    fontSize = fontSize.sp,
+                    lineHeight = (fontSize * 1.52f).sp,
+                    fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                    color = textColor,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ReaderScreen(
     book: ReaderBook,
@@ -1130,14 +1343,22 @@ private fun ReaderScreen(
     chapterCount: Int,
     paragraphs: List<String>,
     currentPara: Int,
+    currentWord: Int,
     playing: Boolean,
     busyText: String?,
     speed: Float,
     fontSize: Float,
+    pageSwipeMode: Boolean,
+    wordHighlightMode: Boolean,
+    bookmarks: List<ReaderBookmark>,
     accent: Color,
     voice: ReaderVoice,
     onBack: () -> Unit,
     onChapters: () -> Unit,
+    onTogglePageMode: () -> Unit,
+    onToggleWordHighlight: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onOpenBookmarks: () -> Unit,
     onFontDelta: (Float) -> Unit,
     onVoiceClick: () -> Unit,
     onTapParagraph: (Int) -> Unit,
@@ -1148,10 +1369,16 @@ private fun ReaderScreen(
 ) {
     val dim = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
     val listState = rememberLazyListState()
+    val totalPages = maxOf(1, (paragraphs.size + PARAS_PER_PAGE - 1) / PARAS_PER_PAGE)
+    val activePage = (currentPara / PARAS_PER_PAGE).coerceIn(0, totalPages - 1)
+    val bookmarkedSet = remember(bookmarks, chapterIdx) {
+        bookmarks.filter { it.chapterIndex == chapterIdx }.map { it.paragraphIndex }.toHashSet()
+    }
+    val isCurrentBookmarked = currentPara in bookmarkedSet
 
-    // Auto-scroll smoothly whenever the active paragraph advances
-    LaunchedEffect(currentPara, chapterIdx) {
-        if (paragraphs.isNotEmpty() && currentPara in paragraphs.indices) {
+    // Auto-scroll smoothly in Scroll mode whenever the active paragraph advances
+    LaunchedEffect(currentPara, chapterIdx, pageSwipeMode) {
+        if (!pageSwipeMode && paragraphs.isNotEmpty() && currentPara in paragraphs.indices) {
             listState.animateScrollToItem((currentPara - 1).coerceAtLeast(0))
         }
     }
@@ -1159,61 +1386,119 @@ private fun ReaderScreen(
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         // Top bar
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = onBack) { Text("←", fontSize = 22.sp, fontWeight = FontWeight.Bold) }
+            TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("←", fontSize = 22.sp, fontWeight = FontWeight.Bold) }
             Column(
                 Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = chapterCount > 1, onClick = onChapters)
                     .padding(horizontal = 4.dp, vertical = 2.dp),
             ) {
-                Text(book.title, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(book.title, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (chapterCount > 1 && chapter != null) {
-                    Text("Ch ${chapterIdx + 1}/$chapterCount · ${chapter.title} ▾", fontSize = 12.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Ch ${chapterIdx + 1}/$chapterCount · ${chapter.title} ▾", fontSize = 11.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            TextButton(onClick = { onFontDelta(-2f) }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("A-", fontSize = 14.sp, fontWeight = FontWeight.Bold) }
-            TextButton(onClick = { onFontDelta(2f) }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("A+", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+            // Toggle Scroll vs Swipe Pages
+            Box(
+                Modifier.clip(RoundedCornerShape(8.dp))
+                    .background(accent.copy(alpha = 0.14f))
+                    .clickable(onClick = onTogglePageMode)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+            ) {
+                Text(if (pageSwipeMode) "📖 Pages" else "↕ Scroll", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent)
+            }
+            Spacer(Modifier.width(4.dp))
+            // Toggle bookmark on current paragraph
+            Box(
+                Modifier.clip(CircleShape)
+                    .background(if (isCurrentBookmarked) accent.copy(alpha = 0.22f) else Color.Transparent)
+                    .clickable(onClick = onToggleBookmark)
+                    .padding(horizontal = 7.dp, vertical = 5.dp),
+            ) { Text("🔖", fontSize = 16.sp) }
+            // Open bookmarks list
+            Box(
+                Modifier.clip(CircleShape)
+                    .clickable(onClick = onOpenBookmarks)
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+            ) { Text(if (bookmarks.isNotEmpty()) "📑${bookmarks.size}" else "📑", fontSize = 13.sp, color = if (bookmarks.isNotEmpty()) accent else dim) }
+            TextButton(onClick = { onFontDelta(-2f) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("A-", fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+            TextButton(onClick = { onFontDelta(2f) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("A+", fontSize = 15.sp, fontWeight = FontWeight.Bold) }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
 
-        // Highlighted paragraph stream
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            itemsIndexed(paragraphs) { idx, text ->
-                val active = idx == currentPara
-                val bg = if (active) accent.copy(alpha = 0.16f) else Color.Transparent
-                val textColor = when {
-                    active -> MaterialTheme.colorScheme.onBackground
-                    playing -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f)
-                    else -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.88f)
+        // Main reading area: either Swipe-Pages (HorizontalPager) or Vertical Scroll (LazyColumn)
+        if (pageSwipeMode) {
+            val pagerState = rememberPagerState(initialPage = activePage) { totalPages }
+            LaunchedEffect(activePage, chapterIdx) {
+                if (pagerState.currentPage != activePage && activePage in 0 until totalPages) {
+                    pagerState.animateScrollToPage(activePage)
                 }
-                Row(
-                    Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(bg)
-                        .clickable { onTapParagraph(idx) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+            }
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            ) { page ->
+                val start = page * PARAS_PER_PAGE
+                val end = minOf(paragraphs.size, start + PARAS_PER_PAGE)
+                Column(
+                    Modifier.fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (active) {
-                        Box(
-                            Modifier.width(3.5.dp).height(24.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(accent)
+                    for (idx in start until end) {
+                        ParagraphCard(
+                            idx = idx,
+                            text = paragraphs[idx],
+                            active = idx == currentPara,
+                            activeWordIdx = if (idx == currentPara) currentWord else -1,
+                            wordHighlightMode = wordHighlightMode,
+                            bookmarked = idx in bookmarkedSet,
+                            playing = playing,
+                            fontSize = fontSize,
+                            accent = accent,
+                            onClick = { onTapParagraph(idx) },
                         )
-                        Spacer(Modifier.width(10.dp))
                     }
+                    Spacer(Modifier.height(12.dp))
                     Text(
+                        "Page ${page + 1} of $totalPages · Swipe left/right to turn page",
+                        fontSize = 11.sp, color = dim,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                itemsIndexed(paragraphs) { idx, text ->
+                    if (idx % PARAS_PER_PAGE == 0 && totalPages > 1) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = if (idx == 0) 0.dp else 8.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            HorizontalDivider(Modifier.weight(1f), color = Color.White.copy(alpha = 0.08f))
+                            Text("  Page ${idx / PARAS_PER_PAGE + 1} of $totalPages  ", fontSize = 11.sp, color = dim)
+                            HorizontalDivider(Modifier.weight(1f), color = Color.White.copy(alpha = 0.08f))
+                        }
+                    }
+                    ParagraphCard(
+                        idx = idx,
                         text = text,
-                        fontSize = fontSize.sp,
-                        lineHeight = (fontSize * 1.52f).sp,
-                        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
-                        color = textColor,
+                        active = idx == currentPara,
+                        activeWordIdx = if (idx == currentPara) currentWord else -1,
+                        wordHighlightMode = wordHighlightMode,
+                        bookmarked = idx in bookmarkedSet,
+                        playing = playing,
+                        fontSize = fontSize,
+                        accent = accent,
+                        onClick = { onTapParagraph(idx) },
                     )
                 }
             }
@@ -1231,11 +1516,19 @@ private fun ReaderScreen(
             Spacer(Modifier.height(6.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    busyText ?: "Section ${currentPara + 1} of ${paragraphs.size.coerceAtLeast(1)} · Tap any paragraph to jump",
+                    busyText ?: "Page ${activePage + 1}/$totalPages · Section ${currentPara + 1} of ${paragraphs.size.coerceAtLeast(1)}",
                     fontSize = 11.sp, color = if (busyText != null) accent else dim,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                Box(
+                    Modifier.clip(RoundedCornerShape(6.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .clickable(onClick = onToggleWordHighlight)
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                ) {
+                    Text(if (wordHighlightMode) "🔤 Word" else "¶ Para", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent)
+                }
                 if (busyText != null) {
                     Spacer(Modifier.width(6.dp))
                     CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = accent)
@@ -1258,19 +1551,39 @@ private fun ReaderScreen(
                     Text("$pct%", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
 
-                // Prev / Play-Pause / Next
+                // Prev / Play-Pause / Next (crisp pure-white vector icons — no Samsung emoji boxes!)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedButton(onClick = onPrev, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp), shape = CircleShape) {
-                        Text("⏮", fontSize = 18.sp)
+                    OutlinedButton(onClick = onPrev, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp), shape = CircleShape) {
+                        Canvas(Modifier.size(16.dp)) {
+                            val w = size.width; val h = size.height
+                            drawRect(Color.White, topLeft = androidx.compose.ui.geometry.Offset(w * 0.12f, h * 0.18f), size = androidx.compose.ui.geometry.Size(w * 0.14f, h * 0.64f))
+                            val tri = Path().apply { moveTo(w * 0.88f, h * 0.18f); lineTo(w * 0.34f, h * 0.5f); lineTo(w * 0.88f, h * 0.82f); close() }
+                            drawPath(tri, Color.White)
+                        }
                     }
                     Box(
                         Modifier.size(54.dp).clip(CircleShape).background(accent).clickable(onClick = onTogglePlay),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(if (playing) "⏸" else "▶", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        Canvas(Modifier.size(22.dp)) {
+                            val w = size.width; val h = size.height
+                            if (playing) {
+                                val r = androidx.compose.ui.geometry.CornerRadius(w * 0.10f)
+                                drawRoundRect(Color.White, topLeft = androidx.compose.ui.geometry.Offset(w * 0.18f, h * 0.14f), size = androidx.compose.ui.geometry.Size(w * 0.24f, h * 0.72f), cornerRadius = r)
+                                drawRoundRect(Color.White, topLeft = androidx.compose.ui.geometry.Offset(w * 0.58f, h * 0.14f), size = androidx.compose.ui.geometry.Size(w * 0.24f, h * 0.72f), cornerRadius = r)
+                            } else {
+                                val tri = Path().apply { moveTo(w * 0.26f, h * 0.14f); lineTo(w * 0.86f, h * 0.5f); lineTo(w * 0.26f, h * 0.86f); close() }
+                                drawPath(tri, Color.White)
+                            }
+                        }
                     }
-                    OutlinedButton(onClick = onNext, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp), shape = CircleShape) {
-                        Text("⏭", fontSize = 18.sp)
+                    OutlinedButton(onClick = onNext, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp), shape = CircleShape) {
+                        Canvas(Modifier.size(16.dp)) {
+                            val w = size.width; val h = size.height
+                            val tri = Path().apply { moveTo(w * 0.12f, h * 0.18f); lineTo(w * 0.66f, h * 0.5f); lineTo(w * 0.12f, h * 0.82f); close() }
+                            drawPath(tri, Color.White)
+                            drawRect(Color.White, topLeft = androidx.compose.ui.geometry.Offset(w * 0.74f, h * 0.18f), size = androidx.compose.ui.geometry.Size(w * 0.14f, h * 0.64f))
+                        }
                     }
                 }
 
