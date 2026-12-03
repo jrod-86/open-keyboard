@@ -38,6 +38,18 @@ object HomeShortcuts {
     fun pin(ctx: Context, id: String, label: String, icon: Drawable?) {
         // Open Waves gets a real app icon (no shortcut badge), test 245
         if (id == "music") { helium314.keyboard.music.OpenWavesIcon.add(ctx); return }
+        // Open Read gets a real launcher app icon (no shortcut badge), test 433
+        if (id == "open reader") {
+            runCatching {
+                ctx.packageManager.setComponentEnabledSetting(
+                    android.content.ComponentName(ctx.packageName, "helium314.keyboard.tts.OpenReadLauncher"),
+                    android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    android.content.pm.PackageManager.DONT_KILL_APP,
+                )
+            }
+            Toast.makeText(ctx, "Open Read is in your Apps list with its own icon — drag it to your Home screen (no shortcut badge!).", Toast.LENGTH_LONG).show()
+            return
+        }
         val sm = ctx.getSystemService(ShortcutManager::class.java)
         if (sm == null || !sm.isRequestPinShortcutSupported) {
             Toast.makeText(ctx, "Your home screen doesn't take shortcuts", Toast.LENGTH_LONG).show(); return

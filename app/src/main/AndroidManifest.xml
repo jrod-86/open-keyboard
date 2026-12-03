@@ -149,6 +149,8 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             android:exported="false" />
         <activity android:name="helium314.keyboard.tts.BookReaderActivity"
             android:label="Open Read"
+            android:icon="@mipmap/ic_open_read"
+            android:roundIcon="@mipmap/ic_open_read"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:taskAffinity="io.github.jrod86.openkeyboard.reader"
@@ -156,6 +158,19 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
             android:exported="false" />
+        <!-- Open Read's own real launcher icon (test 433, Jarrod): no shortcut badge, drags straight to Home screen -->
+        <activity-alias android:name="helium314.keyboard.tts.OpenReadLauncher"
+            android:targetActivity="helium314.keyboard.tts.BookReaderActivity"
+            android:label="Open Read"
+            android:icon="@mipmap/ic_open_read"
+            android:roundIcon="@mipmap/ic_open_read"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <service android:name="helium314.keyboard.tts.ReaderPlaybackService"
             android:process=":tts"
             android:foregroundServiceType="mediaPlayback"
