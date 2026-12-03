@@ -91,6 +91,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import helium314.keyboard.latin.R
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -207,7 +209,7 @@ private fun readerFontFamily(key: String): FontFamily = when (key) {
     else -> FontFamily.SansSerif
 }
 
-/** Voice selection descriptor for O-Read (all 27 English Kokoro voices, graded highest to lowest). */
+/** Voice selection descriptor for Open Read (all 27 English Kokoro voices, graded highest to lowest). */
 private data class ReaderVoice(
     val id: String,
     val name: String,
@@ -1854,8 +1856,8 @@ private fun LibraryScreen(
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        // Top header: O-Read brand top-left + Library <count> on the right (test 424, Jarrod)
-        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        // Top header: Open Read logo top-left + Library <count> on the right (test 428, Jarrod)
+        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
             if (searching) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
@@ -1871,10 +1873,12 @@ private fun LibraryScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("O-", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = accent)
-                        Text("Read", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                    }
+                    Image(
+                        painter = painterResource(R.drawable.open_read_logo),
+                        contentDescription = "Open Read",
+                        modifier = Modifier.height(42.dp),
+                        contentScale = ContentScale.FillHeight,
+                    )
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text("Library", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = Color.White.copy(alpha = 0.90f))
                         if (books.isNotEmpty()) {

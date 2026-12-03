@@ -147,7 +147,7 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             android:windowSoftInputMode="stateHidden|adjustResize"
             android:exported="false" />
         <activity android:name="helium314.keyboard.tts.BookReaderActivity"
-            android:label="O-Read"
+            android:label="Open Read"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:taskAffinity="io.github.jrod86.openkeyboard.reader"

@@ -1,10 +1,10 @@
 # Session Handoff (Relay Baton)
 
 - **Last updated:** 2026-12-03 by Gemini (Antigravity)
-- **Brand suite:** **O-Board** (keyboard) + **Open Hub** (built-in mini app store / plugins) + **Open Waves** (music player) + **O-Read** (offline book reader)
+- **Brand suite:** **O-Board** (keyboard) + **Open Hub** (built-in mini app store / plugins) + **Open Waves** (music player) + **Open Read** (offline book reader)
 - **Active branch:** `claude/book-reader` (branched from `claude/genre-overhaul`)
-- **Latest APK:** **test 427** (building via GitHub Actions → GitHub Pre-Release `test-427`, signed with shared `app/debug.keystore`)
-- **Next build number:** **test 428**
+- **Latest APK:** **test 428** (building via GitHub Actions → GitHub Pre-Release `test-428`, signed with shared `app/debug.keystore`)
+- **Next build number:** **test 429**
 
 ## Confirmed Working on S24 (23–28 Nov)
 - ✅ Custom volume level, Hide any tab, Measure All
