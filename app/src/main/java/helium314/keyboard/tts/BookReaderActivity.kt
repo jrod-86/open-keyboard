@@ -1856,7 +1856,7 @@ private fun LibraryScreen(
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        // Top header: Open Read logo top-left + Library <count> on the right (test 428, Jarrod)
+        // Top header: Open Read logo (left) | Search (middle) | Library <count> (right) (test 429, Jarrod)
         Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
             if (searching) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1879,6 +1879,13 @@ private fun LibraryScreen(
                         modifier = Modifier.height(42.dp),
                         contentScale = ContentScale.FillHeight,
                     )
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .clickable { searching = true }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { Text("🔍", fontSize = 20.sp) }
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text("Library", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = Color.White.copy(alpha = 0.90f))
                         if (books.isNotEmpty()) {
@@ -1942,17 +1949,13 @@ private fun LibraryScreen(
             }
         }
 
-        // Bottom bar: Search | Quick paste | Blue + circle | Voices (single voice button, test 424)
+        // Bottom bar: Quick paste | Blue + circle | Voices (test 429)
         HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
         Row(
             Modifier.fillMaxWidth().background(Color(0xFF232323)).padding(vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            Box(
-                Modifier.clip(RoundedCornerShape(12.dp)).clickable { searching = !searching; if (!searching) query = "" }.padding(horizontal = 14.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) { Text("🔍", fontSize = 20.sp) }
             Box(
                 Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onQuickPasteClick).padding(horizontal = 14.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
