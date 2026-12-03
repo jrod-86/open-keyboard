@@ -89,8 +89,28 @@ object TorrentSearchEngine {
                     } else emptyList()
                 },
                 async {
+                    if (settings.enableOpenStax && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
+                        runCatching { searchOpenStax(q) }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
+                    if (settings.enableArxiv && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
+                        runCatching { searchArxiv(q) }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
+                    if (settings.enableLiveMusicArchive && (category == SearchCategory.ALL || category == SearchCategory.MUSIC)) {
+                        runCatching { searchLiveMusicArchive(q) }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
                     if (settings.enableAcademicTorrents && (category == SearchCategory.ALL || category == SearchCategory.BOOKS || category == SearchCategory.SOFTWARE)) {
                         runCatching { searchAcademicTorrents(q) }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
+                    if (settings.enableFossTorrents && (category == SearchCategory.ALL || category == SearchCategory.SOFTWARE)) {
+                        runCatching { searchFossTorrents(q) }.getOrDefault(emptyList())
                     } else emptyList()
                 },
                 async {
@@ -336,7 +356,121 @@ object TorrentSearchEngine {
         return out
     }
 
-    // ---- 6. Academic Torrents (open datasets & research papers) ----
+    // ---- 6. OpenStax (free peer-reviewed open-license textbooks, PDF) ----
+    @Volatile private var openStaxCache: List<TorrentSearchResult>? = null
+
+    private fun searchOpenStax(query: String): List<TorrentSearchResult> {
+        val all = openStaxCache ?: run {
+            val body = httpGet("https://openstax.org/apps/cms/api/v2/pages/?type=books.Book&fields=title,slug,high_resolution_pdf_url&limit=150")
+                ?: return emptyList()
+            val items = JSONObject(body).optJSONArray("items") ?: return emptyList()
+            val parsed = ArrayList<TorrentSearchResult>(items.length())
+            for (i in 0 until items.length()) {
+                val it = items.optJSONObject(i) ?: continue
+                val title = it.optString("title").trim()
+                val pdf = it.optString("high_resolution_pdf_url").trim()
+                val meta = it.optJSONObject("meta")
+                if (title.isEmpty() || pdf.isEmpty()) continue
+                parsed += TorrentSearchResult(
+                    id = "openstax:${it.optInt("id")}",
+                    title = title,
+                    source = "OpenStax",
+                    category = SearchCategory.BOOKS,
+                    downloadUrl = pdf,
+                    infoUrl = meta?.optString("html_url").orEmpty(),
+                    dateLabel = meta?.optString("first_published_at").orEmpty().take(10),
+                    creator = "OpenStax Textbook",
+                )
+            }
+            openStaxCache = parsed
+            parsed
+        }
+        val words = query.lowercase().split(Regex("\\s+")).filter { it.length >= 2 }
+        return all.filter { r -> words.all { it in r.title.lowercase() } }.take(15)
+    }
+
+    // ---- 7. arXiv (free open-access science, math & CS papers, direct PDF) ----
+    private fun searchArxiv(query: String): List<TorrentSearchResult> {
+        val enc = URLEncoder.encode(query, "UTF-8")
+        val xml = httpGet("https://export.arxiv.org/api/query?search_query=all:$enc&start=0&max_results=12")
+            ?: return emptyList()
+        val doc = Jsoup.parse(xml, "", Parser.xmlParser())
+        val entries = doc.select("entry")
+        val out = ArrayList<TorrentSearchResult>(entries.size)
+        for (e in entries) {
+            val id = e.selectFirst("id")?.text()?.trim().orEmpty()
+            val title = e.selectFirst("title")?.text()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+            if (id.isEmpty() || title.isEmpty()) continue
+            val pdfUrl = e.select("link[title=pdf]").firstOrNull()?.attr("href")?.trim()
+                ?: id.replace("/abs/", "/pdf/") + ".pdf"
+            val authors = e.select("author > name").map { it.text().trim() }.filter { it.isNotEmpty() }.take(2).joinToString(", ")
+            val published = e.selectFirst("published")?.text()?.trim().orEmpty().take(10)
+            out += TorrentSearchResult(
+                id = "arxiv:$id",
+                title = title,
+                source = "arXiv",
+                category = SearchCategory.BOOKS,
+                downloadUrl = pdfUrl,
+                infoUrl = id,
+                dateLabel = published,
+                creator = authors,
+            )
+        }
+        return out
+    }
+
+    // ---- 8. Live Music Archive (etree.org legal live concert BitTorrents) ----
+    private fun searchLiveMusicArchive(query: String): List<TorrentSearchResult> {
+        val escaped = query.replace("\"", "")
+        val fullQuery = "($escaped) AND collection:etree AND format:\"Archive BitTorrent\""
+        val encQ = URLEncoder.encode(fullQuery, "UTF-8")
+        val url = "https://archive.org/advancedsearch.php?q=$encQ" +
+            "&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=downloads&fl[]=item_size&fl[]=publicdate" +
+            "&sort[]=downloads+desc&rows=15&page=1&output=json"
+        val body = httpGet(url) ?: return emptyList()
+        val docs = JSONObject(body).optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
+        val out = ArrayList<TorrentSearchResult>(docs.length())
+        for (i in 0 until docs.length()) {
+            val d = docs.optJSONObject(i) ?: continue
+            val id = d.optString("identifier").trim()
+            val title = d.optString("title").trim()
+            if (id.isEmpty() || title.isEmpty()) continue
+            val creator = when (val c = d.opt("creator")) {
+                is String -> c
+                is org.json.JSONArray -> (0 until c.length()).mapNotNull { c.optString(it).takeIf { s -> s.isNotBlank() } }.take(2).joinToString(", ")
+                else -> ""
+            }
+            out += TorrentSearchResult(
+                id = "etree:$id",
+                title = title,
+                source = "Live Music (etree)",
+                category = SearchCategory.MUSIC,
+                downloadUrl = "https://archive.org/download/$id/${id}_archive.torrent",
+                infoUrl = "https://archive.org/details/$id",
+                sizeBytes = d.optLong("item_size", 0L),
+                downloads = d.optLong("downloads", 0L),
+                dateLabel = d.optString("publicdate").take(10),
+                creator = creator,
+            )
+        }
+        return out
+    }
+
+    // ---- 9. FOSS Torrents (open-source software & Linux distributions via .torrent) ----
+    @Volatile private var fossCache: List<TorrentSearchResult>? = null
+
+    private fun searchFossTorrents(query: String): List<TorrentSearchResult> {
+        val all = fossCache ?: run {
+            val xml = httpGet("https://fosstorrents.com/feed/torrents.xml") ?: return emptyList()
+            val parsed = parseRssOrTorznab(xml, "FOSS Torrents", SearchCategory.SOFTWARE, query)
+            fossCache = parsed
+            parsed
+        }
+        val words = query.lowercase().split(Regex("\\s+")).filter { it.length >= 2 }
+        return all.filter { r -> words.all { it in r.title.lowercase() } }.take(20)
+    }
+
+    // ---- 10. Academic Torrents (open datasets & research papers) ----
     private fun searchAcademicTorrents(query: String): List<TorrentSearchResult> {
         val enc = URLEncoder.encode(query, "UTF-8")
         val url = "https://academictorrents.com/database.php?search=$enc"

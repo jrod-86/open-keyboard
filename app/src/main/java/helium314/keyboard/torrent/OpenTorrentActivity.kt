@@ -646,7 +646,7 @@ private fun SearchTab(
                     Spacer(Modifier.height(6.dp))
                     Text(
                         if (!hasSearched) {
-                            "Search Internet Archive, Project Gutenberg, Standard Ebooks, DOAB, LibriVox, Academic Torrents, LinuxTracker, or your own custom Torznab / RSS sources in Settings."
+                            "Search 11 built-in open catalogs (Internet Archive, Gutenberg, Standard Ebooks, DOAB, OpenStax, arXiv, LibriVox, Live Music, FOSS Torrents, Academic Torrents, LinuxTracker) plus your custom Torznab / RSS sources."
                         } else {
                             "Try another keyword, switch category to All, or add custom Torznab / RSS sources in Settings."
                         },
@@ -1288,6 +1288,38 @@ private fun SettingsSheetContent(
                 accent = accent,
                 dim = dim,
                 onCheckedChange = { onUpdate(settings.copy(enableDoab = it)) },
+            )
+            SettingsToggleRow(
+                title = "OpenStax Textbooks",
+                subtitle = "Free peer-reviewed college & high-school PDF textbooks",
+                checked = settings.enableOpenStax,
+                accent = accent,
+                dim = dim,
+                onCheckedChange = { onUpdate(settings.copy(enableOpenStax = it)) },
+            )
+            SettingsToggleRow(
+                title = "arXiv Papers",
+                subtitle = "Open-access science, math & computing papers (PDF)",
+                checked = settings.enableArxiv,
+                accent = accent,
+                dim = dim,
+                onCheckedChange = { onUpdate(settings.copy(enableArxiv = it)) },
+            )
+            SettingsToggleRow(
+                title = "Live Music Archive (etree)",
+                subtitle = "Legal live concert recordings via BitTorrent",
+                checked = settings.enableLiveMusicArchive,
+                accent = accent,
+                dim = dim,
+                onCheckedChange = { onUpdate(settings.copy(enableLiveMusicArchive = it)) },
+            )
+            SettingsToggleRow(
+                title = "FOSS Torrents",
+                subtitle = "Open-source apps, games & OS images via BitTorrent",
+                checked = settings.enableFossTorrents,
+                accent = accent,
+                dim = dim,
+                onCheckedChange = { onUpdate(settings.copy(enableFossTorrents = it)) },
             )
             SettingsToggleRow(
                 title = "Academic Torrents",
