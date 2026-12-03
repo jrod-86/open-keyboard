@@ -30,8 +30,13 @@ object MusicState {
     val sleepAt = MutableStateFlow(0L)
     /** the player's audio session, for the phone's equaliser */
     @Volatile var audioSession = 0
-    /** Open Waves is on screen (the floating player hides then) */
-    @Volatile var appVisible = false
+    /** Open Waves is on screen (the floating player hides then; animations pause at 0% CPU/GPU when false) */
+    val visibleState = androidx.compose.runtime.mutableStateOf(false)
+    var appVisible: Boolean
+        get() = visibleState.value
+        set(v) { visibleState.value = v }
+    /** Now Playing sheet is covering the main screen (pauses the underlying ThemeBackground so we never draw 2 at once) */
+    val nowPlayingOpen = androidx.compose.runtime.mutableStateOf(false)
     /** the floating player was dragged away to close it; it comes back next time Open Waves is opened */
     @Volatile var floatClosed = false
 }

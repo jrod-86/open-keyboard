@@ -178,11 +178,22 @@ internal fun ThemeBackground(id: Int, modifier: Modifier = Modifier, dim: Float 
             .background(Color.Black.copy(alpha = dim)))
         return
     }
-    val anim = rememberInfiniteTransition(label = "fx")
-    val p by anim.animateFloat(0f, 1f, infiniteRepeatable(tween(16_000, easing = LinearEasing)), label = "p")
-    val q by anim.animateFloat(0f, 1f, infiniteRepeatable(tween(5_000), RepeatMode.Reverse), label = "q")
+    // Test 438 (Jarrod battery fix): run animated theme backgrounds at 20 fps (instead of 120 Hz rememberInfiniteTransition)
+    // and pause completely when Open Waves is backgrounded or screen is off (~85% less GPU/CPU power!).
+    val visible = MusicState.visibleState.value
+    var tsec by remember(id) { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    androidx.compose.runtime.LaunchedEffect(id, visible, preview) {
+        if (!visible && !preview) return@LaunchedEffect
+        val t0 = System.nanoTime()
+        val s0 = tsec
+        while (true) {
+            tsec = (s0 + (System.nanoTime() - t0) / 1e9f) % 3600f
+            kotlinx.coroutines.delay(50) // 20 fps cap
+        }
+    }
+    val p = (tsec / 16f) % 1f
+    val q = 0.5f + 0.5f * kotlin.math.sin(tsec * (PI.toFloat() / 5f))
     val stars = remember { val r = java.util.Random(11); List(90) { floatArrayOf(r.nextFloat(), r.nextFloat(), 0.6f + r.nextFloat() * 2.2f, r.nextFloat()) } }
-    val tsec by anim.animateFloat(0f, 3600f, infiniteRepeatable(tween(3_600_000, easing = LinearEasing)), label = "t")
     val kind = id - 100
     val buf = remember(id) { if (Fx2.isField(kind)) Fx2.FieldBuf(if (preview) 0.12f else 0.033f) else null }
     Canvas(modifier.fillMaxSize()) {

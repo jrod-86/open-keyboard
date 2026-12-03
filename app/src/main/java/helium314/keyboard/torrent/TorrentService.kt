@@ -70,22 +70,46 @@ class TorrentService : Service() {
         }
 
         val n = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, n)
+        val fgOk = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, n)
+            }
+            true
+        }.getOrDefault(false)
+        if (!fgOk) {
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         if (notifJob == null) {
             notifJob = scope.launch {
                 val nm = getSystemService(NotificationManager::class.java)
+                var idleTicks = 0
                 while (isActive) {
+                    val st = TorrentEngine.status.value
+                    if (st.activeCount == 0 && st.totalDownloadBps == 0L && !TorrentEngine.uiInForeground) {
+                        idleTicks++
+                        if (idleTicks >= 20) { // ~30 s idle in background -> stop FGS cleanly so we never hit Android's 6h dataSync limit!
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                            return@launch
+                        }
+                    } else {
+                        idleTicks = 0
+                    }
                     nm?.notify(NOTIF_ID, buildNotification())
                     delay(1500L)
                 }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onDestroy() {

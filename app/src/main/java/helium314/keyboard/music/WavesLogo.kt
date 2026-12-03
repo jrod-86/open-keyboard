@@ -48,14 +48,15 @@ private val bars = listOf(
 internal fun WavesLogo(playing: Boolean, height: Dp) {
     // 0 = the logo's own bar heights, 1 = fully bouncing; eases in and out so play/pause never jumps
     val amount by animateFloatAsState(if (playing) 1f else 0f, tween(if (playing) 400 else 700), label = "eq")
+    val visible = MusicState.visibleState.value
     var t by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(playing || amount > 0f) {
-        if (!(playing || amount > 0f)) return@LaunchedEffect
+    LaunchedEffect((playing || amount > 0f) && visible) {
+        if (!((playing || amount > 0f) && visible)) return@LaunchedEffect
         val start = System.nanoTime()
         val t0 = t
         while (true) {
             t = t0 + (System.nanoTime() - start) / 1e9f
-            kotlinx.coroutines.delay(33)
+            kotlinx.coroutines.delay(42) // ~24 fps cap, pauses when screen off / backgrounded (test 438)
         }
     }
     Box(Modifier.height(height).aspectRatio(384f / 232f)) {

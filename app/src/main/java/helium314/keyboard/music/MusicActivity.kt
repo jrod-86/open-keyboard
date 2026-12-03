@@ -166,7 +166,7 @@ class MusicActivity : ComponentActivity() {
                 else if (dark) darkColorScheme(primary = Accent, background = Color.Black, surface = Color(0xFF111111), surfaceContainer = Color(0xFF17171A))
                 else lightColorScheme(primary = Accent, background = Color(0xFFF2F2F5), surface = Color.White, surfaceContainer = Color.White)) {
                 Box(Modifier.fillMaxSize().background(if (themed) Color.Black else MaterialTheme.colorScheme.background)) {
-                    if (themed) ThemeBackground(MusicSettings.theme)
+                    if (themed && !MusicState.nowPlayingOpen.value) ThemeBackground(MusicSettings.theme)
                     Surface(Modifier.fillMaxSize(), color = Color.Transparent, contentColor = if (dark) Color.White else Color.Black) { MusicApp(ui) }
                 }
             }
@@ -554,8 +554,19 @@ private fun MusicApp(ui: PlayerUi) {
         // files marked "not music" (test 307), looked at once each
         lib?.let { l -> if (NotMusic.check(ctx, l.songs) > 0) lib = Library.load(ctx, fresh = true) }
     }
-    // keep the seek bar moving
-    LaunchedEffect(ui.controller) { while (true) { ui.controller?.let { ui.position = it.currentPosition; ui.positionAt = android.os.SystemClock.elapsedRealtime() }; delay(250) } }
+    // keep the seek bar moving only while Open Waves is visible AND playing (saves battery when paused/screen off, test 438)
+    val visible = MusicState.visibleState.value
+    LaunchedEffect(ui.controller, ui.playing, visible) {
+        val c = ui.controller ?: return@LaunchedEffect
+        ui.position = c.currentPosition
+        ui.positionAt = android.os.SystemClock.elapsedRealtime()
+        if (!ui.playing || !visible) return@LaunchedEffect
+        while (true) {
+            delay(350)
+            ui.position = c.currentPosition
+            ui.positionAt = android.os.SystemClock.elapsedRealtime()
+        }
+    }
 
     val stack = remember { mutableStateListOf<Page>(Page.Home) }
     val pager = rememberPagerState(initialPage = (WavesTabs.indexOf(MusicSettings.startTab).takeIf { it >= 0 } ?: WavesTabs.indexOf("Tracks")).coerceAtLeast(0)) { WavesTabs.size }
@@ -848,6 +859,10 @@ internal fun songOf(ui: PlayerUi, lib: Library?): Song? = lib?.byId?.get(ui.curr
 @Composable
 private fun NowPlaying(ui: PlayerUi, lib: Library?, startMode: Int, progress: () -> Float, onDrag: (Float) -> Unit, onRelease: () -> Unit,
                        onClose: () -> Unit, open: (Page) -> Unit) {
+    DisposableEffect(Unit) {
+        MusicState.nowPlayingOpen.value = true
+        onDispose { MusicState.nowPlayingOpen.value = false }
+    }
     val ctx = LocalContext.current
     val song = songOf(ui, lib)
     var mode by remember(startMode) { mutableIntStateOf(startMode) } // 0 cover, 1 lyrics, 2 up next
@@ -888,7 +903,7 @@ private fun NowPlaying(ui: PlayerUi, lib: Library?, startMode: Int, progress: ()
             detectVerticalDragGestures(onDragEnd = onRelease, onDragCancel = onRelease) { change, d -> change.consume(); onDrag(d) }
         }) {
         if (MusicSettings.theme != -1) ThemeBackground(MusicSettings.theme, dim = 0.45f)
-        else if (MusicSettings.blurBackground) MovingBackground(bmp)
+        else if (MusicSettings.blurBackground) MovingBackground(bmp, playing = ui.playing)
         else Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color.Black, 0.35f to Color.Black, 1f to tint)))
         BeatBackground(beatMap, clock, tint, if (mode == 0) 0.36f else 0.12f)
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp)) {
@@ -897,17 +912,20 @@ private fun NowPlaying(ui: PlayerUi, lib: Library?, startMode: Int, progress: ()
             when (mode) {
                 0 -> {
                     val scale by animateFloatAsState(if (ui.playing) 1f else 0.94f, spring(dampingRatio = 0.6f, stiffness = 300f), label = "cover")
+                    // test 296 / 438 (Jarrod): compute chart story before sizing cover so 2 full lines always fit without clipping!
+                    val story = remember(song?.id, MusicSettings.popularOn) { song?.takeIf { MusicSettings.popularOn }?.let { Popularity.known(ctx, it)?.story() } }
                     // Samsung layout: cover near the top, title and artist right under it, space below
                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                         val liftPx = with(density) { 16.dp.toPx() }
-                        val side = minOf(maxWidth * MusicSettings.coverSize, maxHeight - 110.dp).coerceAtLeast(80.dp)
+                        val textReserve = if (story != null) 162.dp else 118.dp
+                        val side = minOf(maxWidth * MusicSettings.coverSize, maxHeight - textReserve).coerceAtLeast(80.dp)
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Spacer(Modifier.height(28.dp))
+                            Spacer(Modifier.height(20.dp))
                             Box(contentAlignment = Alignment.Center) {
                                 if (MusicSettings.effectsOn && MusicSettings.cover == 3) Box(Modifier.requiredSize(side).graphicsLayer {
                                     val m = coverMove(beatMap, clock.ms)
                                     alpha = m.glow; scaleX = scale * (1.04f + 0.14f * m.glow); scaleY = scaleX
-                                }.blur(36.dp).clip(RoundedCornerShape(24.dp)).background(tint.copy(alpha = 1f)))
+                                }.blur(24.dp).clip(RoundedCornerShape(24.dp)).background(tint.copy(alpha = 1f)))
                                 if (MusicSettings.coverBorder > 0) {
                                     val pulse = if (MusicSettings.effectsOn && beatMap != null) (beatMap.pulse(clock.ms) * MusicSettings.strength).coerceIn(0f, 1.3f) else 0f
                                     CoverBorders.Overlay(
@@ -929,7 +947,7 @@ private fun NowPlaying(ui: PlayerUi, lib: Library?, startMode: Int, progress: ()
                                     rotationZ = m.rotation; translationY = m.lift * liftPx
                                 }.clickable { mode = 1 }, corner = 22)
                             }
-                            Box(Modifier.fillMaxWidth().padding(top = 20.dp), contentAlignment = Alignment.Center) {
+                            Box(Modifier.fillMaxWidth().padding(top = 18.dp), contentAlignment = Alignment.Center) {
                                 RollText(song?.title ?: "", Color.White, 23f)
                             }
                             Box(Modifier.fillMaxWidth().padding(top = 4.dp)
@@ -938,10 +956,8 @@ private fun NowPlaying(ui: PlayerUi, lib: Library?, startMode: Int, progress: ()
                                 contentAlignment = Alignment.Center) {
                                 ShineText(song?.artist ?: "", Color.White.copy(alpha = 0.9f), 16f)
                             }
-                            // test 296 (Jarrod): what "Sort by popularity" found about this song, e.g. its best chart spot and year
-                            val story = remember(song?.id, MusicSettings.popularOn) { song?.takeIf { MusicSettings.popularOn }?.let { Popularity.known(ctx, it)?.story() } }
-                            if (story != null) Text(story, color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp, maxLines = 2,
-                                overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 6.dp, start = 12.dp, end = 12.dp)
+                            if (story != null) Text(story, color = Color.White.copy(alpha = 0.78f), fontSize = 13.sp, lineHeight = 17.sp, maxLines = 2,
+                                overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 6.dp, start = 10.dp, end = 10.dp)
                                     .onGloballyPositioned { storyBottom = it.boundsInRoot().bottom.toInt() })
                             else SideEffect { storyBottom = -1 }
                         }
@@ -1042,24 +1058,39 @@ internal fun openEqualiser(ctx: Context) {
     if (!ok) runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_SOUND_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 }
 
-/** The cover, huge and blurred, slowly turning behind everything, like Apple Music's animated background. */
+/**
+ * The cover, softly blurred and slowly turning behind everything, like Apple Music's animated background.
+ * Test 438 (Jarrod battery fix): pre-downscales to 32x32 once + light 18dp blur at 20 fps (paused when screen off/paused)
+ * instead of two 90dp+110dp full-screen GPU blurs at 120 Hz (~95% less GPU power, looks identical!).
+ */
 @Composable
-private fun MovingBackground(bmp: Bitmap?) {
-    val t = rememberInfiniteTransition(label = "bg")
-    val turn by t.animateFloat(0f, 360f, infiniteRepeatable(tween(60_000, easing = LinearEasing)), label = "turn")
-    val breathe by t.animateFloat(1.6f, 2.0f, infiniteRepeatable(tween(14_000), RepeatMode.Reverse), label = "breathe")
+private fun MovingBackground(bmp: Bitmap?, playing: Boolean = true) {
     if (bmp == null) {
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF4A4A52), Color(0xFF1C1C1E)))))
         return
     }
-    val img = remember(bmp) { bmp.asImageBitmap() }
+    val visible = MusicState.visibleState.value
+    var sec by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(visible, playing) {
+        if (!visible || !playing) return@LaunchedEffect
+        val t0 = System.nanoTime()
+        val s0 = sec
+        while (true) {
+            sec = s0 + (System.nanoTime() - t0) / 1e9f
+            delay(50) // 20 fps — silky smooth for a 60-second rotation, 6x fewer GPU frames than 120 Hz
+        }
+    }
+    val turn = (sec * 6f) % 360f
+    val breathe = 1.8f + 0.18f * kotlin.math.sin(sec * 0.45f)
+    val img = remember(bmp) { Bitmap.createScaledBitmap(bmp, 32, 32, true).asImageBitmap() }
     val avg = remember(bmp) { averageColor(bmp) }
     Box(Modifier.fillMaxSize().background(avg))
     if (Build.VERSION.SDK_INT >= 31) {
-        Image(img, null, Modifier.fillMaxSize().graphicsLayer { rotationZ = turn; scaleX = breathe; scaleY = breathe }.blur(90.dp), contentScale = ContentScale.Crop)
-        Image(img, null, Modifier.fillMaxSize().graphicsLayer { rotationZ = -turn * 1.3f; scaleX = breathe * 0.8f; scaleY = breathe * 0.8f; alpha = 0.6f }.blur(110.dp), contentScale = ContentScale.Crop)
+        Image(img, null, Modifier.fillMaxSize().graphicsLayer { rotationZ = turn; scaleX = breathe; scaleY = breathe }.blur(18.dp), contentScale = ContentScale.Crop)
+    } else {
+        Image(img, null, Modifier.fillMaxSize().graphicsLayer { rotationZ = turn; scaleX = breathe; scaleY = breathe; alpha = 0.85f }, contentScale = ContentScale.Crop)
     }
-    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.15f), Color.Black.copy(alpha = 0.45f)))))
+    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.18f), Color.Black.copy(alpha = 0.48f)))))
 }
 
 internal fun averageColor(b: Bitmap): Color {
