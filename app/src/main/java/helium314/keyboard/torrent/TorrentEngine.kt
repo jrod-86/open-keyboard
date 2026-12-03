@@ -27,6 +27,7 @@ import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
 import org.libtorrent4j.TorrentStatus
+import org.libtorrent4j.swig.settings_pack
 import org.libtorrent4j.alerts.AddTorrentAlert
 import org.libtorrent4j.alerts.Alert
 import org.libtorrent4j.alerts.AlertType
@@ -164,7 +165,7 @@ object TorrentEngine {
                             val th = a.handle() ?: return
                             runCatching {
                                 val hash = th.infoHash().toHex().lowercase()
-                                errorsByHash[hash] = a.error().message() ?: "Torrent error"
+                                errorsByHash[hash] = a.message() ?: "Torrent error"
                             }
                             refreshSnapshot()
                         }
@@ -199,7 +200,7 @@ object TorrentEngine {
     private fun buildSettingsPack(s: TorrentSettings): SettingsPack {
         return SettingsPack().apply {
             anonymousMode(s.hideIdentity)
-            enableDht(s.dhtEnabled)
+            setBoolean(settings_pack.bool_types.enable_dht.swigValue(), s.dhtEnabled)
             downloadRateLimit(if (s.maxDownloadKbps > 0) s.maxDownloadKbps * 1024 else 0)
             uploadRateLimit(if (s.maxUploadKbps > 0) s.maxUploadKbps * 1024 else 0)
             activeDownloads(s.maxActiveDownloads)
@@ -319,8 +320,8 @@ object TorrentEngine {
     fun remove(ctx: Context, hash: String, deleteFiles: Boolean) {
         val key = hash.lowercase()
         val th = handles.remove(key)
-        val name = runCatching { th?.takeIf { it.isValid }?.name() }.getOrNull()
-        val savePath = runCatching { th?.takeIf { it.isValid }?.savePath() }.getOrNull()
+        val name: String? = runCatching { th?.takeIf { it.isValid }?.name }.getOrNull()
+        val savePath: String? = runCatching { th?.takeIf { it.isValid }?.savePath() }.getOrNull()
         if (th != null && th.isValid) {
             runCatching { session?.remove(th) }
         }
@@ -418,7 +419,7 @@ object TorrentEngine {
                 val paused = st.flags().and_(TorrentFlags.PAUSED).non_zero() || sessionPausedByGuard
                 val seq = st.flags().and_(TorrentFlags.SEQUENTIAL_DOWNLOAD).non_zero()
                 val finished = st.isFinished || st.isSeeding || st.progress() >= 0.9999f
-                val name = th.name().takeIf { it.isNotBlank() } ?: titleHints[hash] ?: "Fetching metadata…"
+                val name = th.name?.takeIf { it.isNotBlank() } ?: titleHints[hash] ?: "Fetching metadata…"
                 if (!paused && !finished) active++
                 totalDl += dl
                 totalUl += ul
@@ -429,7 +430,6 @@ object TorrentEngine {
                     finished -> if (ul > 0) "Seeding" else "Completed"
                     st.state() == TorrentStatus.State.DOWNLOADING_METADATA -> "Fetching metadata"
                     st.state() == TorrentStatus.State.CHECKING_FILES -> "Checking files"
-                    st.state() == TorrentStatus.State.ALLOCATING -> "Allocating"
                     else -> "Downloading"
                 }
 
