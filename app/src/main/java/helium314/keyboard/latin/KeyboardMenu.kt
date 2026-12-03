@@ -551,6 +551,20 @@ object KeyboardMenu {
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
             },
+            Item("Open Read", ownIcon(R.drawable.ic_menu_reader), plugin = "app_reader", idOverride = "open reader") {
+                var c: Context? = context
+                while (c is android.content.ContextWrapper && c !is LatinIME) c = c.baseContext
+                val ic = (c as? LatinIME)?.currentInputConnection
+                val text = runCatching {
+                    ic?.getSelectedText(0)?.toString()?.takeIf { it.isNotBlank() }
+                }.getOrNull().orEmpty()
+                hide()
+                runCatching {
+                    context.startActivity(android.content.Intent(context, helium314.keyboard.tts.BookReaderActivity::class.java)
+                        .putExtra(helium314.keyboard.tts.BookReaderActivity.EXTRA_TEXT, text)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            },
             Item(tr("Chat", R.string.ok_tile_chat), ownIcon(R.drawable.ic_menu_chat), plugin = "app_chat", idOverride = "chat") {
                 hide()
                 runCatching {

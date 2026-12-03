@@ -85,6 +85,11 @@ class Library(val songs: List<Song>) {
     /** Test 283 (Jarrod): the same song saved in lots of playlist folders shows once in Tracks. Copies = same name
      *  and main artist and within 3 seconds of each other in length; the best-tagged copy is the one shown. */
     val uniqueSongs: List<Song> by lazy { AlbumRules.unique(songs) }
+    /** test 402 (Jarrod): pre-computed deduplicated albums & artists so swiping tabs never stalls the UI thread. */
+    val uniqueAlbums: List<Album> by lazy { AlbumRules.uniqueAlbums(albums) }
+    val uniqueArtists: List<Artist> by lazy {
+        artists.map { a -> a.copy(albums = AlbumRules.uniqueAlbums(a.albums), songs = AlbumRules.unique(a.songs)) }
+    }
     val recentlyAdded: List<Album> = realAlbums.sortedByDescending { it.dateAdded }.take(20)
 
     fun search(q: String): Triple<List<Song>, List<Album>, List<Artist>> {
@@ -141,7 +146,11 @@ class Library(val songs: List<Song>) {
             if (hidden.isNotEmpty() || hiddenPaths.isNotEmpty()) out.removeAll { it.id in hidden || it.path in hiddenPaths }
             val fixes = SongFixer.all(ctx)
             if (fixes.isNotEmpty()) for (i in out.indices) if (out[i].id in fixes) out[i] = SongFixer.apply(ctx, out[i])
-            Library(out.sortedBy { it.title.lowercase() }).also { cached = it }
+            Library(out.sortedBy { it.title.lowercase() }).also { lib ->
+                // test 402 (Jarrod): warm up deduped views off the main thread so tab swipes are instant
+                lib.uniqueSongs; lib.uniqueAlbums; lib.uniqueArtists
+                cached = lib
+            }
         }
     }
 }
@@ -231,6 +240,21 @@ object AlbumRules {
         // by more than a few seconds, so the length no longer matters; live / remix / extended versions say so in the name
         songs.groupBy { titleKey(it.title).ifEmpty { "#" + it.id } + "|" + artistKey(it.artist) }.values.map { best(it) }
 
+    /**
+     * test 401 (Jarrod): collapses duplicate tracks inside each album and merges duplicate album entries
+     * (same album name + main artist saved in different folders with different MediaStore albumIds), keeping the fullest copy.
+     */
+    fun uniqueAlbums(albums: List<Album>): List<Album> =
+        albums.map { a ->
+            val u = unique(a.songs).sortedWith(compareBy({ it.disc }, { it.track }, { it.title.lowercase() }))
+            if (u.size == a.songs.size) a else a.copy(songs = u)
+        }.groupBy { titleKey(it.title).ifEmpty { "#" + it.id } + "|" + artistKey(it.artist) }
+            .values.map { copies ->
+                copies.sortedWith(compareByDescending<Album> { it.songs.size }
+                    .thenByDescending { it.year }
+                    .thenBy { it.dateAdded }).first()
+            }
+
     /** the copy with the best info: fixed in Fix song info, has its own artwork, a real album artist and year, then the oldest */
     private fun best(copies: List<Song>): Song = copies.sortedWith(compareByDescending<Song> { it.fixed }
         .thenByDescending { it.artFile.isNotEmpty() }
@@ -238,19 +262,61 @@ object AlbumRules {
         .thenByDescending { it.year > 0 }
         .thenBy { it.dateAdded }).first()
 
-    fun looksLikeAlbum(a: Album, playlistNames: Set<String> = emptySet()): Boolean {
+    private fun isPlaylistPath(path: String): Boolean {
+        val lp = path.lowercase()
+        return "/playlists/" in lp || "/playlist/" in lp || lp.startsWith("playlists/") || lp.startsWith("playlist/")
+    }
+    private val genericAlbumArtists = setOf("", "various artists", "various", "va", "v.a.", "unknown", "unknown artist", "compilation")
+
+    private fun parentFolder(path: String): String =
+        path.substringBeforeLast('/', "").substringAfterLast('/').trim()
+
+    fun looksLikeAlbum(
+        a: Album,
+        playlistNames: Set<String> = emptySet(),
+        playlistSongIds: Set<Long> = emptySet(),
+        playlistSets: List<Set<Long>> = emptyList(),
+    ): Boolean {
         val songs = a.songs
         if (songs.isEmpty() || a.title.isBlank()) return false
+        val rawTitle = a.title.trim().lowercase()
+        if (rawTitle in playlistNames) return false
+        val inPlaylistFolder = songs.all { isPlaylistPath(it.path) }
+        // 2. Single-track loose song pulled from a playlist or playlist folder (not a real multi-track album)
+        if (songs.size == 1 && (inPlaylistFolder || songs[0].id in playlistSongIds)) return false
+        val sameAsFolder = songs.all { val f = parentFolder(it.path); f.isNotEmpty() && f.equals(a.title.trim(), ignoreCase = true) }
+        // 3. Playlist folder on disk masquerading as an album (no real album tag -> MediaStore used the folder name)
+        if (inPlaylistFolder && sameAsFolder) return false
+        val normTitle = titleKey(a.title)
+        if (normTitle.isNotEmpty() && normTitle in playlistNames) return false
+
         val byArtist = songs.groupingBy { mainArtist(it.artist) }.eachCount()
         val sameArtist = byArtist.values.max() >= songs.size * 0.7f || byArtist.size <= 1
-        if (a.title.trim().lowercase() in playlistNames && !sameArtist) return false
+        // 4. Multi-artist folder inside /Playlists/ is always a playlist
+        if (inPlaylistFolder && !sameArtist) return false
         if (sameArtist) return true
+
+        // 5. Multi-artist group whose songs are >=80% contained in a single playlist (catches renamed playlists too)
+        if (byArtist.size >= 3 && playlistSets.any { set -> songs.count { it.id in set } >= songs.size * 0.8f }) return false
+
         // names like "#Chill~Ax" or "My Hits 2024" with lots of artists are playlists, even if a downloader gave them
         // all one album artist
         val fancy = a.title.trimStart().startsWith("#") || a.title.contains('~') || a.title.any { Character.isSurrogate(it) }
         if (fancy || playlistLike.containsMatchIn(a.title)) return false
+
+        // 6. Multi-artist folder where album == folder name and tracks have missing or colliding track numbers (playlist dump)
+        val tracked = songs.filter { it.track > 0 }
+        val trackedRatio = tracked.size.toFloat() / songs.size
+        val uniqueTrackSlots = tracked.map { it.disc to it.track }.toSet().size
+        val hasCollidingTracks = tracked.size >= 4 && uniqueTrackSlots < tracked.size * 0.75f
+        if (sameAsFolder && byArtist.size >= 3 && (trackedRatio < 0.5f || hasCollidingTracks)) return false
+
         val albumArtists = songs.map { it.albumArtist.trim().lowercase() }.toSet()
-        if (albumArtists.size == 1 && albumArtists.first().isNotEmpty()) return true
+        if (albumArtists.size == 1 && albumArtists.first().isNotEmpty()) {
+            // A downloader often stamps "Various Artists" onto playlist folders; require real non-colliding track numbers
+            if (albumArtists.first() in genericAlbumArtists && (trackedRatio < 0.5f || sameAsFolder || hasCollidingTracks)) return false
+            return true
+        }
         // mixed artists, no album artist: only a real album if it has just two artists (a duet album)
         return byArtist.size <= 2
     }

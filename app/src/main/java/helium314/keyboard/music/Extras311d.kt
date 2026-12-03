@@ -115,7 +115,8 @@ object TagEdit {
                 // the phone re-reads the file in a while: show the new info straight away
                 val old = SongFixer.all(app)[s.id]
                 SongFixer.save(app, mapOf(s.id to SongFix(values[FieldKey.TITLE].orEmpty(), values[FieldKey.ARTIST].orEmpty(), values[FieldKey.ALBUM].orEmpty(),
-                    values[FieldKey.YEAR]?.take(4)?.toIntOrNull() ?: 0, old?.art.orEmpty())))
+                    values[FieldKey.YEAR]?.take(4)?.toIntOrNull() ?: 0, old?.art.orEmpty(), values[FieldKey.GENRE].orEmpty())))
+                MoodScan.version.intValue++
                 Library.load(app, fresh = true)
             } else android.util.Log.w("OpenWaves", "tag edit failed for ${s.path}", err)
             withContext(Dispatchers.Main) {

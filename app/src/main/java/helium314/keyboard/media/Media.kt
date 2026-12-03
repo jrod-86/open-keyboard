@@ -143,40 +143,58 @@ object MediaSender {
 
     /** Sends a sticker from one of the user's own packs. */
     fun sendPackSticker(ime: InputMethodService, file: File) {
-        MediaRecents.add(ime, RecentItem.PackSticker(file))
-        StickerPacks.used(ime, file)
-        // Messenger and friends keep a GIF animated but turn an animated WebP into a still photo
-        val alt = File(file.parentFile, "alt/${file.nameWithoutExtension}.gif")
-        val url = if (!alt.isFile && prefersGif(ime)) altUrl(file) else null
-        if (alt.isFile && prefersGif(ime)) commit(ime, alt, "image/gif", "Sticker", null)
-        else if (url != null) {
-            // fetch this sticker's GIF copy once, then keep it
-            Thread {
-                val ok = runCatching {
-                    val bytes = Klipy.download(url)
-                    alt.parentFile?.mkdirs()
-                    val part = File(alt.path + ".part" + Thread.currentThread().id); part.writeBytes(bytes); part.renameTo(alt)
-                }.isSuccess
-                Handler(Looper.getMainLooper()).post {
-                    if (ok && alt.isFile) commit(ime, alt, "image/gif", "Sticker", null)
-                    else commit(ime, file, StickerPacks.mimeOf(file), "Sticker", null)
-                }
-            }.start()
+        // Record usage & recents off the UI thread so sticker sending is instant (test 422, Jarrod)
+        io.execute {
+            runCatching {
+                MediaRecents.add(ime, RecentItem.PackSticker(file))
+                StickerPacks.used(ime, file)
+            }
         }
-        else commit(ime, file, StickerPacks.mimeOf(file), "Sticker", null)
+        // Messenger and friends keep a GIF animated but turn an animated WebP into a still photo
+        val wantGif = prefersGif(ime)
+        val alt = if (wantGif) File(file.parentFile, "alt/${file.nameWithoutExtension}.gif") else null
+        if (alt != null && alt.isFile) {
+            commit(ime, alt, "image/gif", "Sticker", null)
+            return
+        }
+        if (wantGif) {
+            // Check cached .alt_urls off UI thread if not cached yet
+            val cachedUrl = altUrlCached(file)
+            if (cachedUrl != null) {
+                io.execute {
+                    val ok = runCatching {
+                        val bytes = Klipy.download(cachedUrl)
+                        alt!!.parentFile?.mkdirs()
+                        val part = File(alt.path + ".part" + Thread.currentThread().id); part.writeBytes(bytes); part.renameTo(alt)
+                    }.isSuccess
+                    main.post {
+                        if (ok && alt!!.isFile) commit(ime, alt, "image/gif", "Sticker", null)
+                        else commit(ime, file, StickerPacks.mimeOf(file), "Sticker", null)
+                    }
+                }
+                return
+            }
+        }
+        commit(ime, file, StickerPacks.mimeOf(file), "Sticker", null)
     }
 
     private val prefetcher = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val prefetching = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val altUrlMapCache = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
 
-    /** In apps that get GIFs (Messenger…), fetch a pack's GIF copies in the background, most used first, so taps send at once. */
+    /** In apps that get GIFs (Messenger…), fetch a pack's GIF copies entirely off the UI thread (test 422, Jarrod). */
     fun prefetchAlts(ime: InputMethodService, files: List<File>) {
-        if (!prefersGif(ime)) return
-        files.forEach { file ->
-            val alt = File(file.parentFile, "alt/${file.nameWithoutExtension}.gif")
-            if (alt.isFile || !prefetching.add(alt.path)) return@forEach
-            val url = altUrl(file) ?: run { prefetching.remove(alt.path); return@forEach }
-            prefetcher.execute {
+        if (!prefersGif(ime) || files.isEmpty()) return
+        val copy = files.toList()
+        prefetcher.execute {
+            val packDir = copy.firstOrNull()?.parentFile ?: return@execute
+            val urls = loadAltUrls(packDir)
+            if (urls.isEmpty()) return@execute
+            for (file in copy) {
+                val alt = File(packDir, "alt/${file.nameWithoutExtension}.gif")
+                if (alt.isFile || !prefetching.add(alt.path)) continue
+                val url = urls[file.nameWithoutExtension]
+                if (url == null) { prefetching.remove(alt.path); continue }
                 runCatching {
                     if (!alt.isFile) {
                         val bytes = Klipy.download(url)
@@ -189,10 +207,26 @@ object MediaSender {
         }
     }
 
-    private fun altUrl(file: File): String? = runCatching {
-        File(file.parentFile, ".alt_urls").takeIf { it.isFile }?.readLines()
-            ?.firstOrNull { it.substringBefore('=') == file.nameWithoutExtension }?.substringAfter('=')
-    }.getOrNull()
+    private fun loadAltUrls(packDir: File): Map<String, String> {
+        val key = packDir.path
+        altUrlMapCache[key]?.let { return it }
+        val f = File(packDir, ".alt_urls")
+        val map = if (f.isFile) {
+            runCatching {
+                f.readLines().mapNotNull { line ->
+                    val eq = line.indexOf('=')
+                    if (eq > 0) line.substring(0, eq) to line.substring(eq + 1) else null
+                }.toMap()
+            }.getOrDefault(emptyMap())
+        } else emptyMap()
+        altUrlMapCache[key] = map
+        return map
+    }
+
+    private fun altUrlCached(file: File): String? {
+        val dir = file.parentFile ?: return null
+        return loadAltUrls(dir)[file.nameWithoutExtension]
+    }
 
     private fun prefersGif(ime: InputMethodService): Boolean {
         val ei = ime.currentInputEditorInfo ?: return false

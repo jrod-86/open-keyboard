@@ -31,17 +31,18 @@ object ZonosTts {
     class Voice(val id: String, val name: String, val female: Boolean, val flag: String, val about: String, val fun_: Boolean = false,
                 val file: File? = null)
 
+    /** Ranked best to worst for natural book & text reading (narrators first, character/ASMR styles after). */
     val VOICES = listOf(
-        Voice("savannah", "Savannah", true, "🇺🇸", "Clear and friendly"),
-        Voice("imogen", "Imogen", true, "🇬🇧", "British, warm"),
+        Voice("savannah", "Savannah", true, "🇺🇸", "Clear & friendly · top narrator"),
+        Voice("wyatt", "Wyatt", false, "🇺🇸", "Relaxed & natural · top male narrator"),
+        Voice("imogen", "Imogen", true, "🇬🇧", "British, warm · audiobook style"),
+        Voice("rupert", "Rupert", false, "🇬🇧", "British, polished · classic narrator"),
+        Voice("cillian", "Cillian", false, "🇮🇪", "Irish · warm storytelling"),
+        Voice("thaddeus", "Thaddeus", false, "🎙️", "Deep announcer", true),
+        Voice("jett", "Jett", false, "⚡", "Energetic & upbeat", true),
         Voice("willow", "Willow", true, "🌙", "Soft whisper (ASMR)", true),
         Voice("sakura", "Sakura", true, "🌸", "Anime style", true),
-        Voice("morgana", "Morgana", true, "🧙", "Witch", true),
-        Voice("wyatt", "Wyatt", false, "🇺🇸", "Relaxed and natural"),
-        Voice("rupert", "Rupert", false, "🇬🇧", "British, polished"),
-        Voice("cillian", "Cillian", false, "🇮🇪", "Irish"),
-        Voice("jett", "Jett", false, "⚡", "Energetic", true),
-        Voice("thaddeus", "Thaddeus", false, "🎙️", "Announcer", true),
+        Voice("morgana", "Morgana", true, "🧙", "Witch character", true),
     )
 
     private const val REPO = "https://huggingface.co/Zyphra/ZONOS3-Mini/resolve/d2d142a86b1e6aeb4252679673c86ecd86177bf8/gguf/"
@@ -127,36 +128,45 @@ object ZonosTts {
 
     private var process: Process? = null
     @Volatile private var port = 0
+    @Volatile private var runningHighPrio = false
 
     /** Starts the engine (once; loading takes a few seconds) and returns its port. */
     @Synchronized
-    fun start(ctx: Context): Int {
-        process?.let { p -> if (isAlive(p) && port > 0) return port }
+    fun start(ctx: Context, highPriority: Boolean = false): Int {
+        process?.let { p -> if (isAlive(p) && port > 0 && runningHighPrio == highPriority) return port }
         stop()
         val exe = File(ctx.applicationInfo.nativeLibraryDir, "libzonos3_server.so")
         val work = File(ctx.cacheDir, "zonos3").apply { mkdirs() }
         val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        // Keep --zac-threads 2 and normal priority (not MORE_FAVORABLE/4) so Zonos never overheats the phone (test 418, Jarrod)
+        val zacThreads = 2
         val cmd = listOf(exe.path, File(dir(ctx), "backbone-ptq.gguf").path,
             "--zac", File(dir(ctx), "zac-keep2.gguf").path,
-            "--host", "127.0.0.1", "--port", "0", "--cpu", "--batch", "1", "--zac-threads", "2",
+            "--host", "127.0.0.1", "--port", "0", "--cpu", "--batch", "1", "--zac-threads", zacThreads.toString(),
             "--tts-default-voices-dir", "", "--studio-dir", work.path, "--python-src", work.path)
-        Log.i(TAG, "starting engine: $cmd")
+        Log.w(TAG, "starting engine (highPrio=$highPriority, threads=$threads, zac=$zacThreads)")
         val t0 = System.currentTimeMillis()
-        // Lower thread nice priority before fork/spawn so libzonos3_server.so inherits lowest background priority
-        // and never starves ExoPlayer music playback (prevents audio stop/start stuttering during DJ prep).
+        // For DJ Announcer (highPriority=false), spawn at lowest priority so ExoPlayer music never stutters.
+        // For Open Reader (highPriority=true), spawn at default priority (safe thermal balance).
         val prevPrio = runCatching { android.os.Process.getThreadPriority(android.os.Process.myTid()) }.getOrDefault(0)
         val p = try {
-            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST) }
+            runCatching {
+                android.os.Process.setThreadPriority(
+                    if (highPriority) android.os.Process.THREAD_PRIORITY_DEFAULT
+                    else android.os.Process.THREAD_PRIORITY_LOWEST
+                )
+            }
             ProcessBuilder(cmd).directory(work).redirectErrorStream(true).apply {
                 environment()["HOME"] = work.path
                 environment()["TMPDIR"] = work.path
-                environment()["ZAC_THREADS"] = "2"
+                environment()["ZAC_THREADS"] = zacThreads.toString()
                 environment()["OMP_NUM_THREADS"] = threads.toString()
             }.start()
         } finally {
             runCatching { android.os.Process.setThreadPriority(prevPrio) }
         }
         process = p
+        runningHighPrio = highPriority
         // the engine prints "listening on http://127.0.0.1:PORT" once the model is loaded
         val found = java.util.concurrent.CompletableFuture<Int>()
         Thread({
@@ -199,8 +209,16 @@ object ZonosTts {
      * Speaks [text] with [v], calling [onChunk] with float samples (44.1 kHz mono) as they arrive. [rate] is speaking
      * speed in UTF-8 bytes per second (null = the voice's natural pace). Stops early when [cancel] says so.
      */
-    fun speak(ctx: Context, text: String, v: Voice, rate: Double?, cancel: () -> Boolean, onChunk: (FloatArray) -> Unit) {
-        val p = start(ctx)
+    fun speak(
+        ctx: Context,
+        text: String,
+        v: Voice,
+        rate: Double?,
+        cancel: () -> Boolean,
+        highPriority: Boolean = false,
+        onChunk: (FloatArray) -> Unit,
+    ) {
+        val p = start(ctx, highPriority = highPriority)
         for (part in split(text)) {
             if (cancel()) return
             val body = JSONObject().apply {

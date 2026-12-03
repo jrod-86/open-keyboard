@@ -794,6 +794,10 @@ private fun SongsPage(title: String, songs: List<Song>, ui: PlayerUi, lib: Libra
 
 @Composable
 private fun AlbumPage(a: Album, ui: PlayerUi, lib: Library, open: (Page) -> Unit, onBack: () -> Unit) {
+    val hideDupes = Sorts.hideDupesAlbums.value
+    val songs = remember(a, hideDupes) {
+        if (hideDupes) AlbumRules.unique(a.songs).sortedWith(compareBy({ it.disc }, { it.track }, { it.title.lowercase() })) else a.songs
+    }
     LazyColumn(Modifier.fillMaxSize()) {
         item { Header("", onBack) }
         item {
@@ -806,26 +810,29 @@ private fun AlbumPage(a: Album, ui: PlayerUi, lib: Library, open: (Page) -> Unit
                 Spacer(Modifier.height(8.dp))
             }
         }
-        item { PlayShuffle(a.songs, ui) }
-        itemsIndexed(a.songs, key = { _, s -> s.id }) { i, s -> SongRow(s, ui, lib, open, number = s.track.takeIf { it > 0 } ?: (i + 1)) { ui.play(a.songs, i) } }
+        item { PlayShuffle(songs, ui) }
+        itemsIndexed(songs, key = { _, s -> s.id }) { i, s -> SongRow(s, ui, lib, open, number = s.track.takeIf { it > 0 } ?: (i + 1)) { ui.play(songs, i) } }
         item {
-            val mins = a.songs.sumOf { it.durationMs } / 60000
-            Text("${a.songs.size} songs, $mins minutes", Modifier.padding(16.dp), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+            val mins = songs.sumOf { it.durationMs } / 60000
+            Text("${songs.size} songs, $mins minutes", Modifier.padding(16.dp), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
         }
     }
 }
 
 @Composable
 private fun ArtistPage(a: Artist, ui: PlayerUi, lib: Library, open: (Page) -> Unit, onBack: () -> Unit) {
+    val hideDupes = Sorts.hideDupesArtists.value
+    val albums = remember(a, hideDupes) { if (hideDupes) AlbumRules.uniqueAlbums(a.albums) else a.albums }
+    val songs = remember(a, hideDupes) { if (hideDupes) AlbumRules.unique(a.songs).sortedBy { it.title.lowercase() } else a.songs }
     LazyColumn(Modifier.fillMaxSize()) {
         item { Header(a.name, onBack) }
-        item { PlayShuffle(a.songs, ui) }
-        if (a.albums.isNotEmpty()) item {
+        item { PlayShuffle(songs, ui) }
+        if (albums.isNotEmpty()) item {
             Text("Albums", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 16.dp, top = 12.dp))
-            LazyRow(contentPadding = PaddingValues(horizontal = 8.dp)) { items(a.albums, key = { it.id }) { Box(Modifier.width(170.dp)) { AlbumTile(it, open) } } }
+            LazyRow(contentPadding = PaddingValues(horizontal = 8.dp)) { items(albums, key = { it.id }) { Box(Modifier.width(170.dp)) { AlbumTile(it, open) } } }
         }
         item { Text("Songs", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp)) }
-        itemsIndexed(a.songs, key = { _, s -> s.id }) { i, s -> SongRow(s, ui, lib, open) { ui.play(a.songs, i) } }
+        itemsIndexed(songs, key = { _, s -> s.id }) { i, s -> SongRow(s, ui, lib, open) { ui.play(songs, i) } }
     }
 }
 

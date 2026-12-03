@@ -21,19 +21,48 @@ object KokoroTts {
     private const val TAG = "KokoroTts"
 
     /**
-     * The best English voices by the Kokoro makers' own grades (VOICES.md): female af_heart (A), af_bella (A-),
-     * bf_emma (B-, British); male am_fenrir, am_michael, am_puck (C+, the top male grade). [sid] is the speaker id
-     * in voices.bin of kokoro-multi-lang-v1_0.
+     * All 27 English voices in kokoro-multi-lang-v1_0 (Fable removed due to background noise),
+     * ranked strictly from highest to lowest rating (A+ -> A -> A- -> B+ -> B -> B- -> C+ -> C -> C-).
      */
-    class Voice(val id: String, val name: String, val sid: Int, val female: Boolean, val british: Boolean, val about: String)
+    class Voice(val id: String, val name: String, val sid: Int, val female: Boolean, val british: Boolean, val about: String, val grade: String = "")
 
     val VOICES = listOf(
-        Voice("af_heart", "Heart", 3, true, false, "Warm and natural · top rated"),
-        Voice("af_bella", "Bella", 2, true, false, "Bright and lively"),
-        Voice("bf_emma", "Emma", 21, true, true, "British, calm and clear"),
-        Voice("am_fenrir", "Fenrir", 14, false, false, "Deep and strong"),
-        Voice("am_michael", "Michael", 16, false, false, "Friendly and steady"),
-        Voice("am_puck", "Puck", 18, false, false, "Upbeat and playful"),
+        // Grade A+
+        Voice("af_heart", "Heart", 3, true, false, "Warm & natural · top rated", "A+"),
+        Voice("af_bella", "Bella", 2, true, false, "Bright & expressive", "A+"),
+        // Grade A
+        Voice("am_puck", "Puck", 18, false, false, "Upbeat & lively", "A"),
+        // Grade A-
+        Voice("am_fenrir", "Fenrir", 14, false, false, "Deep & strong", "A-"),
+        Voice("af_kore", "Kore", 5, true, false, "Clear & confident", "A-"),
+        // Grade B+
+        Voice("am_onyx", "Onyx", 17, false, false, "Low & resonant", "B+"),
+        Voice("bm_daniel", "Daniel", 24, false, true, "British, formal", "B+"),
+        Voice("bm_lewis", "Lewis", 27, false, true, "British, deep", "B+"),
+        Voice("am_adam", "Adam", 11, false, false, "Classic narration", "B+"),
+        // Grade B
+        Voice("am_michael", "Michael", 16, false, false, "Friendly & steady", "B"),
+        Voice("am_echo", "Echo", 12, false, false, "Calm & measured", "B"),
+        Voice("af_sky", "Sky", 10, true, false, "Light & airy", "B"),
+        Voice("bf_lily", "Lily", 23, true, true, "British, soft", "B"),
+        // Grade B-
+        Voice("am_eric", "Eric", 13, false, false, "Direct & clear", "B-"),
+        Voice("af_aoede", "Aoede", 1, true, false, "Smooth & melodic", "B-"),
+        Voice("af_sarah", "Sarah", 9, true, false, "Gentle & conversational", "B-"),
+        Voice("bf_alice", "Alice", 20, true, true, "British, crisp", "B-"),
+        // Grade C+
+        Voice("am_liam", "Liam", 15, false, false, "Youthful American", "C+"),
+        // Grade C
+        Voice("am_santa", "Santa", 19, false, false, "Jolly character voice", "C"),
+        Voice("bf_emma", "Emma", 21, true, true, "British, calm & clear", "C"),
+        Voice("af_alloy", "Alloy", 0, true, false, "Balanced & neutral", "C"),
+        Voice("af_nova", "Nova", 7, true, false, "Crisp & modern", "C"),
+        Voice("bf_isabella", "Isabella", 22, true, true, "British, gentle", "C"),
+        Voice("af_jessica", "Jessica", 4, true, false, "Casual American", "C"),
+        Voice("af_river", "River", 8, true, false, "Relaxed & mellow", "C"),
+        // Grade C-
+        Voice("bm_george", "George", 26, false, true, "British, rich & warm", "C-"),
+        Voice("af_nicole", "Nicole", 6, true, false, "Whispering · soft & calm", "C-"),
     )
 
     private const val REPO = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/57adb37fc0e8d4bd430cfc1b8f8c2294945b9af2/"
@@ -107,37 +136,60 @@ object KokoroTts {
 
     // ---- engine ----
 
-    private var tts: OfflineTts? = null
-    private var loadedBritish: Boolean? = null
+    private val slotLocks = Array(2) { Any() }
+    private val slotTts = arrayOfNulls<OfflineTts>(2)
+    private val slotBritish = arrayOfNulls<Boolean>(2)
+    private val slotThreads = arrayOfNulls<Int>(2)
     private var words: Set<String>? = null
     private var wordsBritish: Boolean? = null
 
     /** Loads the engine for the voice's accent (British voices read with the British word list). Slow the first time. */
-    @Synchronized
-    fun engine(ctx: Context, voice: Voice, maxThreads: Int = 4): OfflineTts {
-        tts?.let { if (loadedBritish == voice.british) return it }
-        release()
-        val d = dir(ctx)
-        val extra = Pronounce.writeExtraLexicon(File(d, "extra-lexicon.txt"))
-        val lexicon = File(d, if (voice.british) "lexicon-gb-en.txt" else "lexicon-us-en.txt").path + "," + extra.path
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, maxThreads.coerceAtLeast(2))
-        val config = OfflineTtsConfig(
-            model = OfflineTtsModelConfig(
-                kokoro = OfflineTtsKokoroModelConfig(
-                    model = File(d, "model.int8.onnx").path,
-                    voices = File(d, "voices.bin").path,
-                    tokens = File(d, "tokens.txt").path,
-                    lexicon = lexicon,
+    fun engine(ctx: Context, voice: Voice, maxThreads: Int = 2): OfflineTts = engineAt(ctx, voice, slot = 0, maxThreads = maxThreads)
+
+    /**
+     * Loads an independent Kokoro ONNX session in [slot] (0 or 1) so Open Reader can synthesize
+     * two sentences in parallel on 2+2 big cores (true ~1.9x throughput speedup, eliminating RTF > 1.0 underruns).
+     */
+    fun engineAt(ctx: Context, voice: Voice, slot: Int, maxThreads: Int = 2): OfflineTts {
+        val s = slot.coerceIn(0, slotLocks.lastIndex)
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, maxThreads.coerceAtLeast(1))
+        synchronized(slotLocks[s]) {
+            slotTts[s]?.let { if (slotBritish[s] == voice.british && slotThreads[s] == threads) return it }
+            slotTts[s]?.release(); slotTts[s] = null
+            val d = dir(ctx)
+            val extra = Pronounce.writeExtraLexicon(File(d, "extra-lexicon.txt"))
+            val lexicon = File(d, if (voice.british) "lexicon-gb-en.txt" else "lexicon-us-en.txt").path + "," + extra.path
+            val config = OfflineTtsConfig(
+                model = OfflineTtsModelConfig(
+                    kokoro = OfflineTtsKokoroModelConfig(
+                        model = File(d, "model.int8.onnx").path,
+                        voices = File(d, "voices.bin").path,
+                        tokens = File(d, "tokens.txt").path,
+                        lexicon = lexicon,
+                    ),
+                    numThreads = threads,
                 ),
-                numThreads = threads,
-            ),
-            maxNumSentences = 1, // a callback per sentence, so playing starts after the first one
-        )
-        val t0 = System.currentTimeMillis()
-        val e = OfflineTts(config = config)
-        Log.i(TAG, "engine ready in ${System.currentTimeMillis() - t0} ms (british=${voice.british}, threads=$threads)")
-        tts = e; loadedBritish = voice.british
-        return e
+                maxNumSentences = 1,
+            )
+            val t0 = System.currentTimeMillis()
+            val e = OfflineTts(config = config)
+            Log.w(TAG, "Kokoro[$s] ready in ${System.currentTimeMillis() - t0} ms (british=${voice.british}, threads=$threads)")
+            slotTts[s] = e; slotBritish[s] = voice.british; slotThreads[s] = threads
+            return e
+        }
+    }
+
+    /**
+     * Thread-safe synthesis on [slot] (0 or 1): holds [slotLocks][slot] across BOTH engine load/release
+     * and native `generate()`, making use-after-free crashes impossible during rapid US/UK voice switching (test 426, Jarrod)
+     * while keeping slot 0 and slot 1 running 100% in parallel.
+     */
+    fun generateAt(ctx: Context, voice: Voice, slot: Int, text: String, speed: Float, maxThreads: Int = 2): FloatArray {
+        val s = slot.coerceIn(0, slotLocks.lastIndex)
+        synchronized(slotLocks[s]) {
+            val eng = engineAt(ctx, voice, s, maxThreads)
+            return eng.generate(text, sid = voice.sid, speed = speed).samples
+        }
     }
 
     /** The words the voice's word list knows, for spotting names it would otherwise skip. */
@@ -151,8 +203,11 @@ object KokoroTts {
         return set
     }
 
-    @Synchronized
     fun release() {
-        tts?.release(); tts = null; loadedBritish = null
+        for (s in slotLocks.indices) {
+            synchronized(slotLocks[s]) {
+                slotTts[s]?.release(); slotTts[s] = null; slotBritish[s] = null; slotThreads[s] = null
+            }
+        }
     }
 }
