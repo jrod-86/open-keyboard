@@ -23,6 +23,7 @@ import org.libtorrent4j.AlertListener
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
+import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
@@ -89,7 +90,8 @@ object TorrentEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var appCtx: Context? = null
     private var session: SessionManager? = null
-    private val handles = ConcurrentHashMap<String, TorrentHandle>()
+    // Store pure value Sha1Hash keys — NEVER cache Alert.handle() because libtorrent frees the alert buffer when alert() returns!
+    private val trackedHashes = ConcurrentHashMap<String, Sha1Hash>()
     private val directItems = ConcurrentHashMap<String, TorrentItem>()
     private val pendingSequential = ConcurrentHashMap.newKeySet<String>()
     private val titleHints = ConcurrentHashMap<String, String>()
@@ -130,36 +132,37 @@ object TorrentEngine {
                             val th = a.handle() ?: return
                             if (!th.isValid) return
                             val hash = th.infoHash().toHex().lowercase()
-                            handles[hash] = th
+                            trackedHashes[hash] = Sha1Hash(hash)
                             if (pendingSequential.remove(hash) || TorrentPrefs.load(app).sequentialDefault) {
                                 runCatching { th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) }
                             }
-                            refreshSnapshot()
                         }
                         AlertType.METADATA_RECEIVED -> {
                             val a = alert as? MetadataReceivedAlert ?: return
                             val th = a.handle() ?: return
                             if (th.isValid) {
-                                handles[th.infoHash().toHex().lowercase()] = th
-                                refreshSnapshot()
+                                val hash = th.infoHash().toHex().lowercase()
+                                trackedHashes[hash] = Sha1Hash(hash)
                             }
                         }
                         AlertType.TORRENT_FINISHED -> {
                             val a = alert as? TorrentFinishedAlert ?: return
                             val th = a.handle()
                             if (th != null && th.isValid) {
-                                handles[th.infoHash().toHex().lowercase()] = th
+                                val hash = th.infoHash().toHex().lowercase()
+                                trackedHashes[hash] = Sha1Hash(hash)
                             }
-                            refreshSnapshot()
-                            checkAutoShutdown()
+                            scope.launch {
+                                refreshSnapshot()
+                                checkAutoShutdown()
+                            }
                         }
                         AlertType.TORRENT_REMOVED -> {
                             val a = alert as? TorrentAlert<*> ?: return
                             val th = a.handle()
                             if (th != null) {
-                                runCatching { handles.remove(th.infoHash().toHex().lowercase()) }
+                                runCatching { trackedHashes.remove(th.infoHash().toHex().lowercase()) }
                             }
-                            refreshSnapshot()
                         }
                         AlertType.TORRENT_ERROR -> {
                             val a = alert as? TorrentErrorAlert ?: return
@@ -168,7 +171,6 @@ object TorrentEngine {
                                 val hash = th.infoHash().toHex().lowercase()
                                 errorsByHash[hash] = a.message() ?: "Torrent error"
                             }
-                            refreshSnapshot()
                         }
                         else -> Unit
                     }
@@ -272,14 +274,19 @@ object TorrentEngine {
         val cacheDir = File(app.filesDir, "torrent_files").apply { mkdirs() }
         val cachedFile = File(cacheDir, "$hash.torrent")
         cachedFile.writeBytes(bytes)
+        trackedHashes[hash] = Sha1Hash(hash)
         sm.download(ti, saveDir)
         persistEntry(app, kind = "file", value = cachedFile.absolutePath, title = ti.name().ifBlank { titleHint }, hash = hash)
         return "Added ${ti.name().ifBlank { titleHint.ifBlank { "torrent" } }}"
     }
 
+    private fun findHandle(hash: String): TorrentHandle? {
+        val sha1 = trackedHashes[hash.lowercase()] ?: return null
+        return runCatching { session?.find(sha1)?.takeIf { it.isValid } }.getOrNull()
+    }
+
     fun togglePause(hash: String) {
-        val th = handles[hash.lowercase()] ?: return
-        if (!th.isValid) return
+        val th = findHandle(hash) ?: return
         runCatching {
             val paused = th.status().flags().and_(TorrentFlags.PAUSED).non_zero()
             if (paused) {
@@ -294,27 +301,28 @@ object TorrentEngine {
     }
 
     fun pauseAll() {
-        handles.values.forEach { th ->
-            if (th.isValid) runCatching {
-                th.unsetFlags(TorrentFlags.AUTO_MANAGED)
-                th.pause()
+        trackedHashes.keys.forEach { hash ->
+            findHandle(hash)?.let { th ->
+                runCatching {
+                    th.unsetFlags(TorrentFlags.AUTO_MANAGED)
+                    th.pause()
+                }
             }
         }
         refreshSnapshot()
     }
 
     fun resumeAll() {
-        handles.values.forEach { th ->
-            if (th.isValid) runCatching {
-                th.resume()
+        trackedHashes.keys.forEach { hash ->
+            findHandle(hash)?.let { th ->
+                runCatching { th.resume() }
             }
         }
         refreshSnapshot()
     }
 
     fun toggleSequential(hash: String) {
-        val th = handles[hash.lowercase()] ?: return
-        if (!th.isValid) return
+        val th = findHandle(hash) ?: return
         runCatching {
             val isSeq = th.status().flags().and_(TorrentFlags.SEQUENTIAL_DOWNLOAD).non_zero()
             if (isSeq) th.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
@@ -333,9 +341,10 @@ object TorrentEngine {
             refreshSnapshot()
             return
         }
-        val th = handles.remove(key)
-        val name: String? = runCatching { th?.takeIf { it.isValid }?.name }.getOrNull()
-        val savePath: String? = runCatching { th?.takeIf { it.isValid }?.savePath() }.getOrNull()
+        val th = findHandle(key)
+        trackedHashes.remove(key)
+        val name: String? = runCatching { th?.name }.getOrNull()
+        val savePath: String? = runCatching { th?.savePath() }.getOrNull()
         if (th != null && th.isValid) {
             runCatching { session?.remove(th) }
         }
@@ -354,7 +363,7 @@ object TorrentEngine {
         val sm = session
         session = null
         started = false
-        handles.clear()
+        trackedHashes.clear()
         runCatching { sm?.stop() }
         _status.value = _status.value.copy(running = false, totalDownloadBps = 0L, totalUploadBps = 0L, activeCount = 0)
     }
@@ -415,58 +424,57 @@ object TorrentEngine {
     }
 
     private fun refreshSnapshot() {
-        val list = ArrayList<TorrentItem>(handles.size)
+        val sm = session
+        val list = ArrayList<TorrentItem>(trackedHashes.size + directItems.size)
         var totalDl = 0L
         var totalUl = 0L
         var active = 0
-        val dead = ArrayList<String>()
 
-        for ((hash, th) in handles) {
-            if (!th.isValid) {
-                dead += hash
-                continue
-            }
-            runCatching {
-                val st: TorrentStatus = th.status()
-                val dl = st.downloadPayloadRate().toLong().coerceAtLeast(0L)
-                val ul = st.uploadPayloadRate().toLong().coerceAtLeast(0L)
-                val paused = st.flags().and_(TorrentFlags.PAUSED).non_zero() || sessionPausedByGuard
-                val seq = st.flags().and_(TorrentFlags.SEQUENTIAL_DOWNLOAD).non_zero()
-                val finished = st.isFinished || st.isSeeding || st.progress() >= 0.9999f
-                val name = th.name?.takeIf { it.isNotBlank() } ?: titleHints[hash] ?: "Fetching metadata…"
-                if (!paused && !finished) active++
-                totalDl += dl
-                totalUl += ul
+        if (sm != null) {
+            for ((hash, sha1) in trackedHashes) {
+                val th = runCatching { sm.find(sha1) }.getOrNull()
+                if (th == null || !th.isValid) continue
+                runCatching {
+                    val st: TorrentStatus = th.status()
+                    val dl = st.downloadPayloadRate().toLong().coerceAtLeast(0L)
+                    val ul = st.uploadPayloadRate().toLong().coerceAtLeast(0L)
+                    val paused = st.flags().and_(TorrentFlags.PAUSED).non_zero() || sessionPausedByGuard
+                    val seq = st.flags().and_(TorrentFlags.SEQUENTIAL_DOWNLOAD).non_zero()
+                    val finished = st.isFinished || st.isSeeding || st.progress() >= 0.9999f
+                    val name = th.name?.takeIf { it.isNotBlank() } ?: titleHints[hash] ?: "Fetching metadata…"
+                    if (!paused && !finished) active++
+                    totalDl += dl
+                    totalUl += ul
 
-                val label = when {
-                    sessionPausedByGuard -> "Paused"
-                    paused -> "Paused"
-                    finished -> if (ul > 0) "Seeding" else "Completed"
-                    st.state() == TorrentStatus.State.DOWNLOADING_METADATA -> "Fetching metadata"
-                    st.state() == TorrentStatus.State.CHECKING_FILES -> "Checking files"
-                    else -> "Downloading"
+                    val label = when {
+                        sessionPausedByGuard -> "Paused"
+                        paused -> "Paused"
+                        finished -> if (ul > 0) "Seeding" else "Completed"
+                        st.state() == TorrentStatus.State.DOWNLOADING_METADATA -> "Fetching metadata"
+                        st.state() == TorrentStatus.State.CHECKING_FILES -> "Checking files"
+                        else -> "Downloading"
+                    }
+
+                    list += TorrentItem(
+                        hash = hash,
+                        name = name,
+                        savePath = th.savePath(),
+                        progress = st.progress().coerceIn(0f, 1f),
+                        downloadRateBps = dl,
+                        uploadRateBps = ul,
+                        totalDoneBytes = st.totalDone(),
+                        totalWantedBytes = st.totalWanted(),
+                        seeds = st.numSeeds(),
+                        peers = st.numPeers(),
+                        stateLabel = label,
+                        isPaused = paused,
+                        isFinished = finished,
+                        isSequential = seq,
+                        error = errorsByHash[hash].orEmpty(),
+                    )
                 }
-
-                list += TorrentItem(
-                    hash = hash,
-                    name = name,
-                    savePath = th.savePath(),
-                    progress = st.progress().coerceIn(0f, 1f),
-                    downloadRateBps = dl,
-                    uploadRateBps = ul,
-                    totalDoneBytes = st.totalDone(),
-                    totalWantedBytes = st.totalWanted(),
-                    seeds = st.numSeeds(),
-                    peers = st.numPeers(),
-                    stateLabel = label,
-                    isPaused = paused,
-                    isFinished = finished,
-                    isSequential = seq,
-                    error = errorsByHash[hash].orEmpty(),
-                )
             }
         }
-        dead.forEach { handles.remove(it) }
         for (d in directItems.values) {
             list += d
             if (!d.isFinished && !d.isPaused) active++
