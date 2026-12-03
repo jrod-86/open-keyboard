@@ -151,27 +151,23 @@ class BookReaderActivity : ComponentActivity() {
     override fun onDestroy() {
         speaker.stop()
         ReaderPlaybackService.stop(this)
-        if (isFinishing) ZonosTts.stop()
         super.onDestroy()
     }
 }
 
-/** Voice selection descriptor uniting Kokoro, Zonos, and user-cloned Zonos voices. */
+/** Voice selection descriptor for Open Reader (all 28 English Kokoro voices, graded best to worst). */
 private data class ReaderVoice(
-    val engine: String, // "kokoro" or "zonos"
     val id: String,
     val name: String,
     val flag: String,
     val female: Boolean,
     val rankLabel: String,
     val about: String,
-    val kokoro: KokoroTts.Voice? = null,
-    val zonos: ZonosTts.Voice? = null,
+    val kokoro: KokoroTts.Voice,
 )
 
 private fun allKokoroVoices(): List<ReaderVoice> = KokoroTts.VOICES.map { v ->
     ReaderVoice(
-        engine = TextToSpeechActivity.KOKORO,
         id = v.id,
         name = v.name,
         flag = if (v.british) "🇬🇧" else "🇺🇸",
@@ -180,16 +176,6 @@ private fun allKokoroVoices(): List<ReaderVoice> = KokoroTts.VOICES.map { v ->
         about = v.about,
         kokoro = v,
     )
-}
-
-private fun allZonosVoices(ctx: Context): List<ReaderVoice> {
-    val cloned = VoiceClones.list(ctx).map { v ->
-        ReaderVoice(TextToSpeechActivity.ZONOS, "z_${v.id}", v.name, v.flag, v.female, "Yours", v.about, zonos = v)
-    }
-    val builtIn = ZonosTts.VOICES.mapIndexed { idx, v ->
-        ReaderVoice(TextToSpeechActivity.ZONOS, "z_${v.id}", v.name, v.flag, v.female, "#${idx + 1}", v.about, zonos = v)
-    }
-    return cloned + builtIn
 }
 
 /**
@@ -245,31 +231,15 @@ private class ReaderSpeaker {
         pool?.shutdownNow(); pool = null
     }
 
-    /** Splits a paragraph's words into natural sentence-sized chunks (first Zonos chunk kept short for fast startup). */
-    private fun splitSentenceChunks(words: List<String>, forZonos: Boolean = false, firstChunkShort: Boolean = false): List<Pair<Int, List<String>>> {
+    /** Splits a paragraph's words into natural sentence-sized chunks (10..28 words) so Kokoro avoids per-call overhead on tiny fragments. */
+    private fun splitSentenceChunks(words: List<String>): List<Pair<Int, List<String>>> {
         if (words.isEmpty()) return emptyList()
         val out = ArrayList<Pair<Int, List<String>>>()
         var start = 0
         for (i in words.indices) {
             val len = i - start + 1
-            val isFirstShort = forZonos && firstChunkShort && out.isEmpty()
-            val minW = when {
-                isFirstShort -> 6
-                forZonos -> 14
-                else -> 10
-            }
-            val softMax = when {
-                isFirstShort -> 12
-                forZonos -> 24
-                else -> 24
-            }
-            val hardMax = when {
-                isFirstShort -> 15
-                forZonos -> 28
-                else -> 28
-            }
-            val endOfSent = isSentenceEnd(words[i]) && len >= minW
-            val tooLong = len >= softMax && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || len >= hardMax)
+            val endOfSent = isSentenceEnd(words[i]) && len >= 10
+            val tooLong = len >= 24 && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || len >= 28)
             if (endOfSent || tooLong || i == words.lastIndex) {
                 out += start to words.subList(start, i + 1)
                 start = i + 1
@@ -372,9 +342,8 @@ private class ReaderSpeaker {
             runCatching { am.requestAudioFocus(req) }
         }
 
-        // Ordered 12-chunk queue of Futures: for Kokoro, 2 parallel 2-thread workers synthesize chunks k and k+1
-        // simultaneously on 4 big cores (~1.9x throughput speedup, dropping RTF from ~1.15 -> ~0.60!)
-        val useDualKokoro = voice.engine == TextToSpeechActivity.KOKORO
+        // Ordered 12-chunk queue of Futures: 2 parallel 2-thread Kokoro workers synthesize chunks k and k+1
+        // simultaneously on 4 big cores (~1.9x throughput speedup, dropping RTF well below 1.0!)
         val pending = ArrayBlockingQueue<Future<ReadyChunk>>(12)
         val endMarker = ReadyChunk(-1, 0, FloatArray(0), FloatArray(0), true)
         val producerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
@@ -383,31 +352,19 @@ private class ReaderSpeaker {
         val chunkCounter = AtomicInteger(0)
 
         val slotCounter = AtomicInteger(0)
-        val synthPool = if (useDualKokoro) {
-            Executors.newFixedThreadPool(2) { r ->
-                val s = slotCounter.getAndIncrement() % 2
-                Thread({
-                    runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE) }
-                    r.run()
-                }, "open-reader-kokoro-$s").apply { isDaemon = true }
-            }
-        } else {
-            Executors.newSingleThreadExecutor { r ->
-                Thread({
-                    runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE) }
-                    r.run()
-                }, "open-reader-zonos").apply { isDaemon = true }
-            }
+        val synthPool = Executors.newFixedThreadPool(2) { r ->
+            val s = slotCounter.getAndIncrement() % 2
+            Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE) }
+                r.run()
+            }, "open-reader-kokoro-$s").apply { isDaemon = true }
         }
         pool = synthPool
 
         val pThread = Thread({
             try {
                 // Pre-load known words once before fanning out to the 2 Kokoro workers
-                val knownWords = if (useDualKokoro) {
-                    val kv = voice.kokoro ?: throw IllegalStateException("Voice not found")
-                    KokoroTts.knownWords(app, kv)
-                } else emptySet()
+                val knownWords = KokoroTts.knownWords(app, voice.kokoro)
 
                 val pm = app.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
                 var idx = start
@@ -416,7 +373,7 @@ private class ReaderSpeaker {
                     val text = paragraphs[idx].trim()
                     if (text.isEmpty()) { idx++; continue }
                     val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                    val chunks = splitSentenceChunks(words, forZonos = !useDualKokoro, firstChunkShort = seq == 0)
+                    val chunks = splitSentenceChunks(words)
                     for (ci in chunks.indices) {
                         if (gen.get() != myGen) return@Thread
                         // Thermal protection (test 418, Jarrod): if phone gets hot, pace pre-generation to <=2 chunks ahead so it cools down
@@ -436,30 +393,13 @@ private class ReaderSpeaker {
                             if (gen.get() != myGen) return@Callable endMarker
                             try {
                                 val t0 = System.currentTimeMillis()
-                                val samples = if (useDualKokoro) {
-                                    val kv = voice.kokoro ?: throw IllegalStateException("Voice not found")
-                                    val eng = KokoroTts.engineAt(app, kv, slot = slot, maxThreads = 2)
-                                    val prepared = Pronounce.prepare(speakText, knownWords)
-                                    if (gen.get() != myGen) return@Callable endMarker
-                                    eng.generate(prepared, sid = kv.sid, speed = speed).samples
-                                } else {
-                                    val zv = voice.zonos ?: throw IllegalStateException("Voice not found")
-                                    val zRate = if (kotlin.math.abs(speed - 1.0f) < 0.01f) null else (15.0 * speed).coerceIn(7.5, 30.0)
-                                    val parts = ArrayList<FloatArray>()
-                                    var totalLen = 0
-                                    ZonosTts.speak(app, speakText, zv, zRate, { gen.get() != myGen }, highPriority = true) { chunk ->
-                                        parts += chunk; totalLen += chunk.size
-                                    }
-                                    if (gen.get() != myGen) return@Callable endMarker
-                                    FloatArray(totalLen).also { out ->
-                                        var p = 0
-                                        for (arr in parts) { System.arraycopy(arr, 0, out, p, arr.size); p += arr.size }
-                                    }
-                                }
+                                val eng = KokoroTts.engineAt(app, voice.kokoro, slot = slot, maxThreads = 2)
+                                val prepared = Pronounce.prepare(speakText, knownWords)
+                                if (gen.get() != myGen) return@Callable endMarker
+                                val samples = eng.generate(prepared, sid = voice.kokoro.sid, speed = speed).samples
                                 if (gen.get() != myGen) return@Callable endMarker
                                 val genMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                                val sr = if (useDualKokoro) KokoroTts.RATE else ZonosTts.RATE
-                                val audioMs = (samples.size * 1000L / sr).coerceAtLeast(1L)
+                                val audioMs = (samples.size * 1000L / KokoroTts.RATE).coerceAtLeast(1L)
                                 lastGenMs.set(genMs)
                                 lastAudioMs.set(audioMs)
                                 val n = chunkCounter.incrementAndGet()
@@ -494,7 +434,7 @@ private class ReaderSpeaker {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             var sThread: Thread? = null
             try {
-                val rate = if (voice.engine == TextToSpeechActivity.ZONOS) ZonosTts.RATE else KokoroTts.RATE
+                val rate = KokoroTts.RATE
                 val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
                 // Generous 1.0 s ring buffer keeps audio silky smooth with zero underruns
                 val at = AudioTrack.Builder()
@@ -563,7 +503,7 @@ private class ReaderSpeaker {
                 while (gen.get() == myGen) {
                     val fut = pending.take()
                     if (!started && !fut.isDone) {
-                        onBusy(if (voice.engine == TextToSpeechActivity.ZONOS) "Buffering Zonos…" else "Buffering audio…")
+                        onBusy("Buffering audio…")
                     } else if (started && !fut.isDone) {
                         val g = lastGenMs.get(); val a = lastAudioMs.get().coerceAtLeast(1L)
                         android.util.Log.w("OpenReader", "Waiting on next chunk mid-play! lastGen=${g}ms lastAudio=${a}ms rtf=${"%.2f".format(g.toFloat() / a)}")
@@ -709,17 +649,11 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     var bookmarks by remember { mutableStateOf<List<ReaderBookmark>>(emptyList()) }
 
     var kokoroReady by remember { mutableStateOf(KokoroTts.installed(ctx)) }
-    var zonosReady by remember { mutableStateOf(ZonosTts.installed(ctx) && ZonosTts.supported(ctx)) }
-    val zonosSupported = remember { ZonosTts.supported(ctx) }
-    var kokoroList by remember { mutableStateOf(allKokoroVoices()) }
-    var zonosList by remember { mutableStateOf(allZonosVoices(ctx)) }
+    val kokoroList = remember { allKokoroVoices() }
 
     var selectedVoice by remember {
         val savedId = prefs.getString("voice_id", "") ?: ""
-        val all = allKokoroVoices() + allZonosVoices(ctx)
-        val initial = all.firstOrNull { it.id == savedId }
-            ?: if (ZonosTts.installed(ctx) && ZonosTts.supported(ctx) && !KokoroTts.installed(ctx)) allZonosVoices(ctx).first()
-            else allKokoroVoices().first()
+        val initial = kokoroList.firstOrNull { it.id == savedId } ?: kokoroList.first()
         mutableStateOf(initial)
     }
 
@@ -759,10 +693,9 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     fun startReadingFrom(chI: Int, pI: Int, voice: ReaderVoice = selectedVoice, spd: Float = speed) {
         val ch = chapters.getOrNull(chI) ?: return
         if (ch.paragraphs.isEmpty()) return
-        val ready = if (voice.engine == TextToSpeechActivity.ZONOS) zonosReady else kokoroReady
-        if (!ready) {
+        if (!kokoroReady) {
             showVoicePicker = true
-            Toast.makeText(ctx, "Download ${if (voice.engine == TextToSpeechActivity.ZONOS) "Zonos" else "Kokoro"} voices first", Toast.LENGTH_SHORT).show()
+            Toast.makeText(ctx, "Download Kokoro voices first", Toast.LENGTH_SHORT).show()
             return
         }
         chapterIdx = chI
@@ -1348,83 +1281,41 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
         )
     }
 
-    // ---- VOICE PICKER DIALOG (ALL KOKORO + ALL ZONOS, BEST -> WORST) ----
+    // ---- VOICE PICKER DIALOG (ALL 28 KOKORO VOICES, BEST -> WORST) ----
     if (showVoicePicker) {
-        var tab by remember { mutableStateOf(selectedVoice.engine) }
-        val list = if (tab == TextToSpeechActivity.ZONOS) zonosList else kokoroList
-        val installed = if (tab == TextToSpeechActivity.ZONOS) zonosReady else kokoroReady
         AlertDialog(
             onDismissRequest = { if (downloadingEngine == null) showVoicePicker = false },
             title = {
                 Column {
                     Text("Voices (best → worst)", fontWeight = FontWeight.Bold, fontSize = 19.sp)
-                    Spacer(Modifier.height(10.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        EnginePill(
-                            label = "⚡ Kokoro (${kokoroList.size})",
-                            selected = tab == TextToSpeechActivity.KOKORO,
-                            accent = accent,
-                            modifier = Modifier.weight(1f),
-                        ) { tab = TextToSpeechActivity.KOKORO }
-                        EnginePill(
-                            label = "✨ Zonos (${zonosList.size})",
-                            selected = tab == TextToSpeechActivity.ZONOS,
-                            accent = accent,
-                            modifier = Modifier.weight(1f),
-                        ) { tab = TextToSpeechActivity.ZONOS }
-                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text("⚡ ${kokoroList.size} offline Kokoro voices · fast, cool & low battery", fontSize = 12.sp, color = accent)
                 }
             },
             text = {
                 Column(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
-                    // Battery & heat guidance banner (test 418, Jarrod)
-                    val isZonosTab = tab == TextToSpeechActivity.ZONOS
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isZonosTab) Color(0xFFFFB020).copy(alpha = 0.14f) else accent.copy(alpha = 0.10f))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            if (isZonosTab) "🔋 High battery & heat — Zonos is a huge model best for short texts & cloned voices. Use Kokoro for long books."
-                            else "⚡ Recommended for books — fast, cool & low battery",
-                            fontSize = 11.5.sp,
-                            lineHeight = 15.sp,
-                            color = if (isZonosTab) Color(0xFFFFCA5C) else accent,
-                        )
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    if (!installed) {
-                        val sizeMb = ((if (tab == TextToSpeechActivity.ZONOS) ZonosTts.TOTAL_BYTES else KokoroTts.TOTAL_BYTES) / 1_048_576L)
+                    if (!kokoroReady) {
+                        val sizeMb = KokoroTts.TOTAL_BYTES / 1_048_576L
                         Column(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                                 .background(accent.copy(alpha = 0.10f)).padding(12.dp)
                         ) {
-                            if (tab == TextToSpeechActivity.ZONOS && !zonosSupported) {
-                                Text("Zonos needs a newer phone chip (ARMv8.6). Use Kokoro on this device.", fontSize = 13.sp)
-                            } else if (downloadingEngine == tab) {
-                                Text("Downloading ${if (tab == TextToSpeechActivity.ZONOS) "Zonos" else "Kokoro"}… ${(downloadProgress * 100).toInt()}%", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            if (downloadingEngine != null) {
+                                Text("Downloading Kokoro voices… ${(downloadProgress * 100).toInt()}%", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                                 Spacer(Modifier.height(6.dp))
                                 LinearProgressIndicator(progress = { downloadProgress }, Modifier.fillMaxWidth(), color = accent)
                             } else {
-                                Text("${if (tab == TextToSpeechActivity.ZONOS) "Zonos" else "Kokoro"} voices aren't downloaded yet (~$sizeMb MB, one-time, 100% offline).", fontSize = 13.sp)
+                                Text("Kokoro voices aren't downloaded yet (~$sizeMb MB, one-time, 100% offline).", fontSize = 13.sp)
                                 Spacer(Modifier.height(8.dp))
                                 Button(
                                     onClick = {
-                                        val eng = tab
-                                        downloadingEngine = eng; downloadProgress = 0f
+                                        downloadingEngine = TextToSpeechActivity.KOKORO; downloadProgress = 0f
                                         scope.launch {
                                             val err = withContext(Dispatchers.IO) {
-                                                runCatching {
-                                                    if (eng == TextToSpeechActivity.ZONOS) ZonosTts.download(ctx, { false }) { p -> downloadProgress = p }
-                                                    else KokoroTts.download(ctx, { false }) { p -> downloadProgress = p }
-                                                }.exceptionOrNull()
+                                                runCatching { KokoroTts.download(ctx, { false }) { p -> downloadProgress = p } }.exceptionOrNull()
                                             }
                                             downloadingEngine = null
                                             kokoroReady = KokoroTts.installed(ctx)
-                                            zonosReady = ZonosTts.installed(ctx) && ZonosTts.supported(ctx)
-                                            zonosList = allZonosVoices(ctx)
                                             if (err != null) Toast.makeText(ctx, err.message ?: "Download failed", Toast.LENGTH_LONG).show()
                                         }
                                     },
@@ -1435,7 +1326,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                         Spacer(Modifier.height(8.dp))
                     }
                     LazyColumn(Modifier.weight(1f, fill = false)) {
-                        itemsIndexed(list) { _, v ->
+                        itemsIndexed(kokoroList) { _, v ->
                             val isSel = v.id == selectedVoice.id
                             Row(
                                 Modifier.fillMaxWidth()
