@@ -106,6 +106,15 @@ object TorrentEngine {
     private val _status = MutableStateFlow(EngineStatus())
     val status: StateFlow<EngineStatus> = _status.asStateFlow()
 
+    private fun sha1FromHex(hex: String): Sha1Hash {
+        val clean = hex.trim()
+        val out = ByteArray(20)
+        for (i in 0 until 20) {
+            out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return Sha1Hash.fromBytes(out)
+    }
+
     @Synchronized
     fun ensureStarted(ctx: Context) {
         if (started) return
@@ -132,7 +141,7 @@ object TorrentEngine {
                             val th = a.handle() ?: return
                             if (!th.isValid) return
                             val hash = th.infoHash().toHex().lowercase()
-                            trackedHashes[hash] = Sha1Hash(hash)
+                            trackedHashes[hash] = sha1FromHex(hash)
                             if (pendingSequential.remove(hash) || TorrentPrefs.load(app).sequentialDefault) {
                                 runCatching { th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) }
                             }
@@ -142,7 +151,7 @@ object TorrentEngine {
                             val th = a.handle() ?: return
                             if (th.isValid) {
                                 val hash = th.infoHash().toHex().lowercase()
-                                trackedHashes[hash] = Sha1Hash(hash)
+                                trackedHashes[hash] = sha1FromHex(hash)
                             }
                         }
                         AlertType.TORRENT_FINISHED -> {
@@ -150,7 +159,7 @@ object TorrentEngine {
                             val th = a.handle()
                             if (th != null && th.isValid) {
                                 val hash = th.infoHash().toHex().lowercase()
-                                trackedHashes[hash] = Sha1Hash(hash)
+                                trackedHashes[hash] = sha1FromHex(hash)
                             }
                             scope.launch {
                                 refreshSnapshot()
@@ -274,7 +283,7 @@ object TorrentEngine {
         val cacheDir = File(app.filesDir, "torrent_files").apply { mkdirs() }
         val cachedFile = File(cacheDir, "$hash.torrent")
         cachedFile.writeBytes(bytes)
-        trackedHashes[hash] = Sha1Hash(hash)
+        trackedHashes[hash] = sha1FromHex(hash)
         sm.download(ti, saveDir)
         persistEntry(app, kind = "file", value = cachedFile.absolutePath, title = ti.name().ifBlank { titleHint }, hash = hash)
         return "Added ${ti.name().ifBlank { titleHint.ifBlank { "torrent" } }}"
