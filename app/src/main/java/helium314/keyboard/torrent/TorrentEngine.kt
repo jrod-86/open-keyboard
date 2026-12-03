@@ -258,12 +258,25 @@ object TorrentEngine {
                     persistEntry(app, kind = "magnet", value = trimmed, title = titleHint)
                     "Added magnet download"
                 } else if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
-                    val isTorrentUrl = trimmed.substringBefore("?").endsWith(".torrent", ignoreCase = true)
-                    if (isTorrentUrl) {
-                        val bytes = downloadBytes(trimmed) ?: error("Could not download .torrent file")
-                        addTorrentBytesInternal(app, bytes, titleHint)
+                    // For Internet Archive items, fetch metadata first and grab the clean direct EPUB/PDF/MP3/MP4
+                    // (archive.org torrents often have 0 BT seeders + 50MB of extra XML/DjVu metadata).
+                    val iaId = extractInternetArchiveId(trimmed)
+                    if (iaId != null) {
+                        val directUrl = resolveInternetArchiveBestFile(iaId)
+                        if (directUrl != null) {
+                            downloadDirectFile(app, directUrl, titleHint)
+                        } else {
+                            val bytes = downloadBytes(trimmed) ?: error("Could not download .torrent file")
+                            addTorrentBytesInternal(app, bytes, titleHint)
+                        }
                     } else {
-                        downloadDirectFile(app, trimmed, titleHint)
+                        val isTorrentUrl = trimmed.substringBefore("?").endsWith(".torrent", ignoreCase = true)
+                        if (isTorrentUrl) {
+                            val bytes = downloadBytes(trimmed) ?: error("Could not download .torrent file")
+                            addTorrentBytesInternal(app, bytes, titleHint)
+                        } else {
+                            downloadDirectFile(app, trimmed, titleHint)
+                        }
                     }
                 } else {
                     error("Unsupported link — paste a magnet: link or .torrent URL")
@@ -602,13 +615,67 @@ object TorrentEngine {
         return m?.groupValues?.getOrNull(1)?.lowercase()
     }
 
+    private fun extractInternetArchiveId(url: String): String? {
+        val m = Regex("https?://archive\\.org/download/([^/]+)/[^/]+_archive\\.torrent", RegexOption.IGNORE_CASE).find(url)
+        return m?.groupValues?.getOrNull(1)
+    }
+
+    /**
+     * Queries archive.org/metadata/<id> to pick the cleanest direct file (EPUB -> PDF -> M4B -> MP3 -> MP4 -> TXT)
+     * so books/audiobooks download in seconds over HTTPS instead of stalling on 0-seeder archive.org trackers.
+     */
+    private fun resolveInternetArchiveBestFile(id: String): String? {
+        return runCatching {
+            val conn = (URL("https://archive.org/metadata/$id").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 9000
+                readTimeout = 12000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", UA)
+            }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@runCatching null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val files = JSONObject(body).optJSONArray("files") ?: return@runCatching null
+            val candidates = ArrayList<Pair<String, Int>>()
+            for (i in 0 until files.length()) {
+                val f = files.optJSONObject(i) ?: continue
+                val name = f.optString("name").trim()
+                if (name.isEmpty()) continue
+                val lower = name.lowercase()
+                val prio = when {
+                    lower.endsWith(".epub") -> 1
+                    lower.endsWith(".pdf") && !lower.endsWith("_text.pdf") -> 2
+                    lower.endsWith(".pdf") -> 3
+                    lower.endsWith(".m4b") -> 4
+                    lower.endsWith(".mp3") -> 5
+                    lower.endsWith(".mp4") -> 6
+                    lower.endsWith("_djvu.txt") || lower.endsWith(".txt") -> 7
+                    else -> continue
+                }
+                candidates += name to prio
+            }
+            val best = candidates.minByOrNull { it.second }?.first ?: return@runCatching null
+            val encodedPath = best.split("/").joinToString("/") { seg ->
+                java.net.URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+            }
+            "https://archive.org/download/$id/$encodedPath"
+        }.onFailure { Log.w(TAG, "resolveInternetArchiveBestFile($id) failed: ${it.message}") }.getOrNull()
+    }
+
     private fun downloadDirectFile(app: Context, urlStr: String, titleHint: String): String {
         val saveDir = TorrentPrefs.downloadDir(app)
         val hash = "direct_${urlStr.hashCode().toUInt().toString(16)}"
+        val urlPath = urlStr.substringBefore("?").lowercase()
         val ext = when {
-            ".epub" in urlStr.lowercase() -> "epub"
-            ".pdf" in urlStr.lowercase() -> "pdf"
-            ".txt" in urlStr.lowercase() -> "txt"
+            ".epub" in urlPath -> "epub"
+            ".pdf" in urlPath -> "pdf"
+            ".m4b" in urlPath -> "m4b"
+            ".mp3" in urlPath -> "mp3"
+            ".mp4" in urlPath -> "mp4"
+            ".txt" in urlPath -> "txt"
             else -> "epub"
         }
         val safeBase = (titleHint.ifBlank { "book" })
