@@ -277,13 +277,18 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
                             cardBg = cardBg,
                             dim = dim,
                             onDownload = { result ->
+                                activeTab = 1
+                                onTabChanged(1)
+                                Toast.makeText(ctx, "Starting: ${result.title}", Toast.LENGTH_SHORT).show()
                                 TorrentEngine.addLink(ctx, result.downloadUrl, result.title) { res ->
                                     scope.launch(Dispatchers.Main) {
-                                        Toast.makeText(
-                                            ctx,
-                                            res.getOrElse { it.message ?: "Download failed" },
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
+                                        if (res.isFailure) {
+                                            Toast.makeText(
+                                                ctx,
+                                                res.exceptionOrNull()?.message ?: "Download failed",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
                                     }
                                 }
                             },

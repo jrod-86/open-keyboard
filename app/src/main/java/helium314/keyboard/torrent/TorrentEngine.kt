@@ -145,6 +145,11 @@ object TorrentEngine {
                             if (pendingSequential.remove(hash) || TorrentPrefs.load(app).sequentialDefault) {
                                 runCatching { th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) }
                             }
+                            if (!sessionPausedByGuard) {
+                                runCatching { th.resume() }
+                                runCatching { th.forceReannounce() }
+                            }
+                            Log.w(TAG, "ADD_TORRENT active: hash=$hash name=${th.name}")
                         }
                         AlertType.METADATA_RECEIVED -> {
                             val a = alert as? MetadataReceivedAlert ?: return
@@ -213,6 +218,13 @@ object TorrentEngine {
         return SettingsPack().apply {
             anonymousMode(s.hideIdentity)
             setBoolean(settings_pack.bool_types.enable_dht.swigValue(), s.dhtEnabled)
+            setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), !s.hideIdentity)
+            setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), !s.hideIdentity)
+            setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), !s.hideIdentity)
+            setString(
+                settings_pack.string_types.dht_bootstrap_nodes.swigValue(),
+                "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.aelitis.com:6881",
+            )
             downloadRateLimit(if (s.maxDownloadKbps > 0) s.maxDownloadKbps * 1024 else 0)
             uploadRateLimit(if (s.maxUploadKbps > 0) s.maxUploadKbps * 1024 else 0)
             activeDownloads(s.maxActiveDownloads)
@@ -224,6 +236,7 @@ object TorrentEngine {
         val app = ctx.applicationContext
         ensureStarted(app)
         TorrentService.start(app)
+        Log.w(TAG, "addLink: url=$link title=$titleHint")
         scope.launch {
             val res = runCatching {
                 val trimmed = link.trim()
@@ -255,7 +268,7 @@ object TorrentEngine {
                 } else {
                     error("Unsupported link — paste a magnet: link or .torrent URL")
                 }
-            }
+            }.onFailure { Log.w(TAG, "addLink failed ($link): ${it.message}", it) }
             refreshSnapshot()
             onResult(res)
         }

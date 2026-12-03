@@ -420,6 +420,17 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/open_waves_icon_widget" />
         </receiver>
+        <!-- Open Read home screen icon (test 435): 1x1 Samsung squircle widget, zero shortcut badge; survives APK updates -->
+        <receiver android:name="helium314.keyboard.tts.OpenReadIconWidget"
+            android:label="Open Read"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/open_read_icon_widget" />
+        </receiver>
         <receiver android:name="SystemBroadcastReceiver"
                 android:exported="true">
             <intent-filter>
