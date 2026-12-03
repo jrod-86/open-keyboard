@@ -74,6 +74,21 @@ object TorrentSearchEngine {
                     } else emptyList()
                 },
                 async {
+                    if (settings.enableGutenberg && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
+                        runCatching { searchGutenberg(q) }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
+                    if (settings.enableStandardEbooks && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
+                        runCatching { searchStandardEbooks(q) }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
+                    if (settings.enableDoab && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
+                        runCatching { searchDoab(q) }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
                     if (settings.enableAcademicTorrents && (category == SearchCategory.ALL || category == SearchCategory.BOOKS || category == SearchCategory.SOFTWARE)) {
                         runCatching { searchAcademicTorrents(q) }.getOrDefault(emptyList())
                     } else emptyList()
@@ -201,7 +216,127 @@ object TorrentSearchEngine {
         return out
     }
 
-    // ---- 3. Academic Torrents (open datasets & research papers) ----
+    // ---- 3. Project Gutenberg (75,000+ free public-domain eBooks via Gutendex) ----
+    private fun searchGutenberg(query: String): List<TorrentSearchResult> {
+        val enc = URLEncoder.encode(query, "UTF-8")
+        val body = httpGet("https://gutendex.com/books/?search=$enc") ?: return emptyList()
+        val results = JSONObject(body).optJSONArray("results") ?: return emptyList()
+        val out = ArrayList<TorrentSearchResult>(results.length())
+        for (i in 0 until minOf(results.length(), 20)) {
+            val b = results.optJSONObject(i) ?: continue
+            val id = b.optInt("id", 0)
+            val title = b.optString("title").trim()
+            val formats = b.optJSONObject("formats") ?: continue
+            val dl = formats.optString("application/epub+zip").takeIf { it.isNotBlank() }
+                ?: formats.optString("text/plain; charset=utf-8").takeIf { it.isNotBlank() }
+                ?: formats.optString("text/plain").takeIf { it.isNotBlank() }
+                ?: continue
+            if (title.isEmpty()) continue
+            val authors = b.optJSONArray("authors")?.let { arr ->
+                (0 until arr.length()).mapNotNull { idx ->
+                    arr.optJSONObject(idx)?.optString("name")?.trim()?.takeIf { it.isNotEmpty() }
+                }.take(2).joinToString(", ")
+            }.orEmpty()
+            out += TorrentSearchResult(
+                id = "pg:$id",
+                title = title,
+                source = "Project Gutenberg",
+                category = SearchCategory.BOOKS,
+                downloadUrl = dl,
+                infoUrl = "https://www.gutenberg.org/ebooks/$id",
+                downloads = b.optLong("download_count", 0L),
+                creator = authors,
+            )
+        }
+        return out
+    }
+
+    // ---- 4. Standard Ebooks (proofread, beautifully formatted public-domain EPUBs) ----
+    private fun searchStandardEbooks(query: String): List<TorrentSearchResult> {
+        val enc = URLEncoder.encode(query, "UTF-8")
+        val html = httpGet("https://standardebooks.org/ebooks?query=$enc") ?: return emptyList()
+        val doc = Jsoup.parse(html, "https://standardebooks.org")
+        val items = doc.select("ol.ebooks-list > li, li[typeof=schema:Book]")
+        val out = ArrayList<TorrentSearchResult>()
+        for (li in items.take(15)) {
+            val titleEl = li.selectFirst("p a[property=schema:url], a[href^=/ebooks/]") ?: continue
+            val href = titleEl.attr("href").trim().trimEnd('/')
+            val title = li.selectFirst("[property=schema:name]")?.text()?.trim()
+                ?: titleEl.text().trim()
+            if (href.isEmpty() || title.isEmpty() || !href.startsWith("/ebooks/")) continue
+            val author = li.selectFirst("p.author, [property=schema:author]")?.text()?.trim().orEmpty()
+            val slug = href.removePrefix("/ebooks/").replace("/", "_")
+            val epubUrl = "https://standardebooks.org$href/downloads/$slug.epub?source=download"
+            out += TorrentSearchResult(
+                id = "se:$href",
+                title = title,
+                source = "Standard Ebooks",
+                category = SearchCategory.BOOKS,
+                downloadUrl = epubUrl,
+                infoUrl = "https://standardebooks.org$href",
+                creator = author,
+            )
+        }
+        return out
+    }
+
+    // ---- 5. DOAB (Directory of Open Access Books — free open-license textbooks & non-fiction) ----
+    private fun searchDoab(query: String): List<TorrentSearchResult> {
+        val enc = URLEncoder.encode(query, "UTF-8")
+        val body = httpGet("https://directory.doabooks.org/rest/search?query=$enc&expand=metadata,bitstreams&limit=15")
+            ?: return emptyList()
+        val arr = org.json.JSONArray(body)
+        val out = ArrayList<TorrentSearchResult>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val handle = item.optString("handle").trim()
+            val name = item.optString("name").trim()
+            if (name.isEmpty()) continue
+            var dl = ""
+            var size = 0L
+            val bitstreams = item.optJSONArray("bitstreams")
+            if (bitstreams != null) {
+                for (j in 0 until bitstreams.length()) {
+                    val bs = bitstreams.optJSONObject(j) ?: continue
+                    val mime = bs.optString("mimeType").lowercase()
+                    val link = bs.optString("retrieveLink").trim()
+                    if (link.isNotEmpty() && ("pdf" in mime || "epub" in mime)) {
+                        dl = if (link.startsWith("http")) link else "https://directory.doabooks.org$link"
+                        size = bs.optLong("sizeBytes", 0L)
+                        break
+                    }
+                }
+            }
+            var creator = ""
+            var date = ""
+            val meta = item.optJSONArray("metadata")
+            if (meta != null) {
+                for (j in 0 until meta.length()) {
+                    val m = meta.optJSONObject(j) ?: continue
+                    val key = m.optString("key")
+                    val value = m.optString("value").trim()
+                    if (key == "dc.contributor.author" && creator.isEmpty()) creator = value
+                    if (key == "dc.date.issued" && date.isEmpty()) date = value.take(10)
+                    if (dl.isEmpty() && key == "oapen.relation.isbn" && value.isNotEmpty()) Unit
+                }
+            }
+            if (dl.isEmpty()) continue
+            out += TorrentSearchResult(
+                id = "doab:${handle.ifBlank { name.hashCode().toString() }}",
+                title = name,
+                source = "DOAB Books",
+                category = SearchCategory.BOOKS,
+                downloadUrl = dl,
+                infoUrl = if (handle.isNotEmpty()) "https://directory.doabooks.org/handle/$handle" else "",
+                sizeBytes = size,
+                dateLabel = date,
+                creator = creator,
+            )
+        }
+        return out
+    }
+
+    // ---- 6. Academic Torrents (open datasets & research papers) ----
     private fun searchAcademicTorrents(query: String): List<TorrentSearchResult> {
         val enc = URLEncoder.encode(query, "UTF-8")
         val url = "https://academictorrents.com/database.php?search=$enc"

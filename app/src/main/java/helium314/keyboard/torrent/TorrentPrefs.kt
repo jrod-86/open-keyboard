@@ -47,6 +47,9 @@ data class TorrentSettings(
     // Built-in open catalogs
     val enableInternetArchive: Boolean = true,
     val enableLibriVox: Boolean = true,
+    val enableGutenberg: Boolean = true,
+    val enableStandardEbooks: Boolean = true,
+    val enableDoab: Boolean = true,
     val enableAcademicTorrents: Boolean = true,
     val enableLinuxTracker: Boolean = true,
     // User-added Torznab / RSS sources
@@ -88,6 +91,9 @@ object TorrentPrefs {
             autostart = p.getBoolean("autostart", false),
             enableInternetArchive = p.getBoolean("src_archive", true),
             enableLibriVox = p.getBoolean("src_librivox", true),
+            enableGutenberg = p.getBoolean("src_gutenberg", true),
+            enableStandardEbooks = p.getBoolean("src_standard_ebooks", true),
+            enableDoab = p.getBoolean("src_doab", true),
             enableAcademicTorrents = p.getBoolean("src_academic", true),
             enableLinuxTracker = p.getBoolean("src_linuxtracker", true),
             customSources = decodeSources(p.getString("custom_sources", null)),
@@ -112,6 +118,9 @@ object TorrentPrefs {
             .putBoolean("autostart", s.autostart)
             .putBoolean("src_archive", s.enableInternetArchive)
             .putBoolean("src_librivox", s.enableLibriVox)
+            .putBoolean("src_gutenberg", s.enableGutenberg)
+            .putBoolean("src_standard_ebooks", s.enableStandardEbooks)
+            .putBoolean("src_doab", s.enableDoab)
             .putBoolean("src_academic", s.enableAcademicTorrents)
             .putBoolean("src_linuxtracker", s.enableLinuxTracker)
             .putString("custom_sources", encodeSources(s.customSources))

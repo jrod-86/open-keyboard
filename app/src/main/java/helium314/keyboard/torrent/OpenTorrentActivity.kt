@@ -646,7 +646,7 @@ private fun SearchTab(
                     Spacer(Modifier.height(6.dp))
                     Text(
                         if (!hasSearched) {
-                            "Search Internet Archive, LibriVox, Academic Torrents, LinuxTracker, or your own custom Torznab / RSS sources in Settings."
+                            "Search Internet Archive, Project Gutenberg, Standard Ebooks, DOAB, LibriVox, Academic Torrents, LinuxTracker, or your own custom Torznab / RSS sources in Settings."
                         } else {
                             "Try another keyword, switch category to All, or add custom Torznab / RSS sources in Settings."
                         },
@@ -1264,6 +1264,30 @@ private fun SettingsSheetContent(
                 accent = accent,
                 dim = dim,
                 onCheckedChange = { onUpdate(settings.copy(enableLibriVox = it)) },
+            )
+            SettingsToggleRow(
+                title = "Project Gutenberg",
+                subtitle = "75,000+ free public-domain EPUB & TXT books",
+                checked = settings.enableGutenberg,
+                accent = accent,
+                dim = dim,
+                onCheckedChange = { onUpdate(settings.copy(enableGutenberg = it)) },
+            )
+            SettingsToggleRow(
+                title = "Standard Ebooks",
+                subtitle = "Proofread, cleanly formatted public-domain EPUBs",
+                checked = settings.enableStandardEbooks,
+                accent = accent,
+                dim = dim,
+                onCheckedChange = { onUpdate(settings.copy(enableStandardEbooks = it)) },
+            )
+            SettingsToggleRow(
+                title = "DOAB Books",
+                subtitle = "Directory of Open Access Books — free textbooks & non-fiction",
+                checked = settings.enableDoab,
+                accent = accent,
+                dim = dim,
+                onCheckedChange = { onUpdate(settings.copy(enableDoab = it)) },
             )
             SettingsToggleRow(
                 title = "Academic Torrents",

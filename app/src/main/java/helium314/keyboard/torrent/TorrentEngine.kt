@@ -90,6 +90,7 @@ object TorrentEngine {
     private var appCtx: Context? = null
     private var session: SessionManager? = null
     private val handles = ConcurrentHashMap<String, TorrentHandle>()
+    private val directItems = ConcurrentHashMap<String, TorrentItem>()
     private val pendingSequential = ConcurrentHashMap.newKeySet<String>()
     private val titleHints = ConcurrentHashMap<String, String>()
     private val errorsByHash = ConcurrentHashMap<String, String>()
@@ -233,8 +234,13 @@ object TorrentEngine {
                     persistEntry(app, kind = "magnet", value = trimmed, title = titleHint)
                     "Added magnet download"
                 } else if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
-                    val bytes = downloadBytes(trimmed) ?: error("Could not download .torrent file")
-                    addTorrentBytesInternal(app, bytes, titleHint)
+                    val isTorrentUrl = trimmed.substringBefore("?").endsWith(".torrent", ignoreCase = true)
+                    if (isTorrentUrl) {
+                        val bytes = downloadBytes(trimmed) ?: error("Could not download .torrent file")
+                        addTorrentBytesInternal(app, bytes, titleHint)
+                    } else {
+                        downloadDirectFile(app, trimmed, titleHint)
+                    }
                 } else {
                     error("Unsupported link — paste a magnet: link or .torrent URL")
                 }
@@ -319,6 +325,14 @@ object TorrentEngine {
 
     fun remove(ctx: Context, hash: String, deleteFiles: Boolean) {
         val key = hash.lowercase()
+        val direct = directItems.remove(key)
+        if (direct != null) {
+            if (deleteFiles) {
+                scope.launch { runCatching { File(direct.savePath, direct.name).delete() } }
+            }
+            refreshSnapshot()
+            return
+        }
         val th = handles.remove(key)
         val name: String? = runCatching { th?.takeIf { it.isValid }?.name }.getOrNull()
         val savePath: String? = runCatching { th?.takeIf { it.isValid }?.savePath() }.getOrNull()
@@ -453,6 +467,11 @@ object TorrentEngine {
             }
         }
         dead.forEach { handles.remove(it) }
+        for (d in directItems.values) {
+            list += d
+            if (!d.isFinished && !d.isPaused) active++
+            totalDl += d.downloadRateBps
+        }
         list.sortWith(compareBy<TorrentItem> { it.isFinished }.thenBy { it.name.lowercase() })
         _torrents.value = list
         _status.value = _status.value.copy(
@@ -551,6 +570,98 @@ object TorrentEngine {
     private fun extractMagnetHash(uri: String): String? {
         val m = Regex("xt=urn:btih:([A-Fa-f0-9]{40})", RegexOption.IGNORE_CASE).find(uri)
         return m?.groupValues?.getOrNull(1)?.lowercase()
+    }
+
+    private fun downloadDirectFile(app: Context, urlStr: String, titleHint: String): String {
+        val saveDir = TorrentPrefs.downloadDir(app)
+        val hash = "direct_${urlStr.hashCode().toUInt().toString(16)}"
+        val ext = when {
+            ".epub" in urlStr.lowercase() -> "epub"
+            ".pdf" in urlStr.lowercase() -> "pdf"
+            ".txt" in urlStr.lowercase() -> "txt"
+            else -> "epub"
+        }
+        val safeBase = (titleHint.ifBlank { "book" })
+            .replace(Regex("[^A-Za-z0-9 ._-]"), "")
+            .trim()
+            .take(64)
+            .ifBlank { "book" }
+        val fileName = if (safeBase.endsWith(".$ext", true)) safeBase else "$safeBase.$ext"
+        val outFile = File(saveDir, fileName)
+
+        directItems[hash] = TorrentItem(
+            hash = hash,
+            name = fileName,
+            savePath = saveDir.absolutePath,
+            progress = 0f,
+            downloadRateBps = 0L,
+            uploadRateBps = 0L,
+            totalDoneBytes = 0L,
+            totalWantedBytes = 0L,
+            seeds = 1,
+            peers = 1,
+            stateLabel = "Downloading",
+            isPaused = false,
+            isFinished = false,
+            isSequential = true,
+        )
+        refreshSnapshot()
+
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 12000
+            readTimeout = 30000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", UA)
+        }
+        try {
+            if (conn.responseCode !in 200..299) {
+                directItems[hash] = directItems[hash]!!.copy(stateLabel = "Failed", error = "HTTP ${conn.responseCode}")
+                refreshSnapshot()
+                error("Download failed (HTTP ${conn.responseCode})")
+            }
+            val total = conn.contentLengthLong.coerceAtLeast(0L)
+            var done = 0L
+            var lastTick = System.currentTimeMillis()
+            var lastBytes = 0L
+            conn.inputStream.use { inp ->
+                outFile.outputStream().use { out ->
+                    val buf = ByteArray(16384)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        val now = System.currentTimeMillis()
+                        val dt = now - lastTick
+                        if (dt >= 400L) {
+                            val bps = ((done - lastBytes) * 1000L / dt.coerceAtLeast(1L)).coerceAtLeast(0L)
+                            lastTick = now
+                            lastBytes = done
+                            val prog = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 0.99f) else 0.5f
+                            directItems[hash] = directItems[hash]!!.copy(
+                                progress = prog,
+                                downloadRateBps = bps,
+                                totalDoneBytes = done,
+                                totalWantedBytes = if (total > 0L) total else done,
+                            )
+                            refreshSnapshot()
+                        }
+                    }
+                }
+            }
+            directItems[hash] = directItems[hash]!!.copy(
+                progress = 1f,
+                downloadRateBps = 0L,
+                totalDoneBytes = done,
+                totalWantedBytes = done,
+                stateLabel = "Completed",
+                isFinished = true,
+            )
+            refreshSnapshot()
+            return "Downloaded $fileName"
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun downloadBytes(urlStr: String): ByteArray? {
