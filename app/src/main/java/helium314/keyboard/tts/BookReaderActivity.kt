@@ -25,17 +25,21 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -84,7 +88,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.Lifecycle
@@ -97,6 +103,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -2149,73 +2156,188 @@ private fun ReaderScreen(
         }
         HorizontalDivider(color = dividerColor)
 
-        // Continuous scrolling book with distinct visual Page Cards (so you clearly see every page boundary)
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth().background(theme.canvas),
-            // Generous bottom padding lets even the last line glide cleanly into the middle of the screen
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 300.dp),
-        ) {
-            itemsIndexed(paragraphs) { idx, text ->
-                val pNum = (paraToPage[idx] ?: 0) + 1
-                val isFirst = idx in pageStarts
-                val isLast = idx in pageEnds
-                val shape = RoundedCornerShape(
-                    topStart = if (isFirst) 16.dp else 0.dp,
-                    topEnd = if (isFirst) 16.dp else 0.dp,
-                    bottomStart = if (isLast) 16.dp else 0.dp,
-                    bottomEnd = if (isLast) 16.dp else 0.dp,
-                )
-                Column(
-                    Modifier.fillMaxWidth()
-                        .padding(top = if (isFirst && idx > 0) 18.dp else 0.dp)
-                        .clip(shape)
-                        .background(theme.page)
-                        .padding(
-                            start = 8.dp, end = 8.dp,
-                            top = if (isFirst) 14.dp else 4.dp,
-                            bottom = if (isLast) 12.dp else 4.dp,
-                        ),
-                ) {
-                    ParagraphCard(
-                        idx = idx,
-                        text = text,
-                        active = idx == currentPara,
-                        activeWordIdx = if (idx == currentPara) currentWord else -1,
-                        highlightBlock = highlightBlock,
-                        wordHighlightMode = wordHighlightMode,
-                        bookmarked = idx in bookmarkedSet,
-                        playing = playing,
-                        fontSize = fontSize,
-                        fontFamily = fontFamily,
-                        lineSpacingMult = lineSpacingMult,
-                        theme = theme,
-                        onActiveLineCenterY = if (idx == currentPara && centerFollow) { y -> activeLineY = y } else null,
-                        onClick = { onTapParagraph(idx) },
+        // Continuous scrolling book with distinct visual Page Cards + right-edge fast-scroll rail (test 425, Jarrod)
+        val scrollScope = rememberCoroutineScope()
+        var scrubbing by remember { mutableStateOf(false) }
+        var scrubFrac by remember { mutableFloatStateOf(0f) }
+        var trackHeightPx by remember { mutableIntStateOf(1) }
+        val maxIdx = (paragraphs.size - 1).coerceAtLeast(1)
+        val currentFrac = if (scrubbing) scrubFrac else (listState.firstVisibleItemIndex.toFloat() / maxIdx).coerceIn(0f, 1f)
+        val scrubParaIdx = (currentFrac * maxIdx).toInt().coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
+        val scrubPage = (paraToPage[scrubParaIdx] ?: 0) + 1
+
+        Box(Modifier.weight(1f).fillMaxWidth().background(theme.canvas)) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                // Right padding leaves clean room for the fast-scroll scrubber; bottom padding lets last line center cleanly
+                contentPadding = PaddingValues(start = 12.dp, end = if (paragraphs.size > 6) 28.dp else 12.dp, top = 14.dp, bottom = 300.dp),
+            ) {
+                itemsIndexed(paragraphs) { idx, text ->
+                    val pNum = (paraToPage[idx] ?: 0) + 1
+                    val isFirst = idx in pageStarts
+                    val isLast = idx in pageEnds
+                    val shape = RoundedCornerShape(
+                        topStart = if (isFirst) 16.dp else 0.dp,
+                        topEnd = if (isFirst) 16.dp else 0.dp,
+                        bottomStart = if (isLast) 16.dp else 0.dp,
+                        bottomEnd = if (isLast) 16.dp else 0.dp,
                     )
-                    if (isLast) {
-                        Spacer(Modifier.height(10.dp))
-                        HorizontalDivider(color = dividerColor)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "Page $pNum of $totalPages",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = dim,
-                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .padding(top = if (isFirst && idx > 0) 18.dp else 0.dp)
+                            .clip(shape)
+                            .background(theme.page)
+                            .padding(
+                                start = 8.dp, end = 8.dp,
+                                top = if (isFirst) 14.dp else 4.dp,
+                                bottom = if (isLast) 12.dp else 4.dp,
+                            ),
+                    ) {
+                        ParagraphCard(
+                            idx = idx,
+                            text = text,
+                            active = idx == currentPara,
+                            activeWordIdx = if (idx == currentPara) currentWord else -1,
+                            highlightBlock = highlightBlock,
+                            wordHighlightMode = wordHighlightMode,
+                            bookmarked = idx in bookmarkedSet,
+                            playing = playing,
+                            fontSize = fontSize,
+                            fontFamily = fontFamily,
+                            lineSpacingMult = lineSpacingMult,
+                            theme = theme,
+                            onActiveLineCenterY = if (idx == currentPara && centerFollow) { y -> activeLineY = y } else null,
+                            onClick = { onTapParagraph(idx) },
                         )
+                        if (isLast) {
+                            Spacer(Modifier.height(10.dp))
+                            HorizontalDivider(color = dividerColor)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Page $pNum of $totalPages",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = dim,
+                                modifier = Modifier.align(Alignment.CenterHorizontally),
+                            )
+                        }
+                    }
+                }
+                if (chapterIdx + 1 < chapterCount) {
+                    item {
+                        Spacer(Modifier.height(20.dp))
+                        Button(
+                            onClick = onNextChapter,
+                            colors = ButtonDefaults.buttonColors(containerColor = accent),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        ) {
+                            Text("Next chapter (${chapterIdx + 2}/$chapterCount) →", fontWeight = FontWeight.SemiBold, color = Color.White)
+                        }
                     }
                 }
             }
-            if (chapterIdx + 1 < chapterCount) {
-                item {
-                    Spacer(Modifier.height(20.dp))
-                    Button(
-                        onClick = onNextChapter,
-                        colors = ButtonDefaults.buttonColors(containerColor = accent),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+
+            // Right-edge Fast-Scroll Rail: Top button + draggable/tappable scrubber + End button
+            if (paragraphs.size > 6) {
+                Column(
+                    Modifier.align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .width(26.dp)
+                        .padding(vertical = 8.dp, horizontal = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    // Jump to beginning
+                    Box(
+                        Modifier.size(22.dp).clip(CircleShape)
+                            .background(theme.chrome.copy(alpha = 0.88f))
+                            .border(1.dp, dividerColor, CircleShape)
+                            .clickable {
+                                scrollScope.launch { listState.scrollToItem(0) }
+                            },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text("Next chapter (${chapterIdx + 2}/$chapterCount) →", fontWeight = FontWeight.SemiBold, color = Color.White)
+                        Text("⤒", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = accent)
+                    }
+
+                    // Draggable & tappable fast-scroll track
+                    Box(
+                        Modifier.weight(1f).fillMaxWidth()
+                            .padding(vertical = 6.dp)
+                            .onSizeChanged { trackHeightPx = it.height.coerceAtLeast(1) }
+                            .pointerInput(paragraphs.size) {
+                                detectTapGestures { offset ->
+                                    val f = (offset.y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
+                                    val target = (f * maxIdx).toInt().coerceIn(0, paragraphs.lastIndex)
+                                    scrollScope.launch { listState.scrollToItem(target) }
+                                }
+                            }
+                            .pointerInput(paragraphs.size) {
+                                detectVerticalDragGestures(
+                                    onDragStart = { offset ->
+                                        scrubbing = true
+                                        val f = (offset.y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
+                                        scrubFrac = f
+                                        val target = (f * maxIdx).toInt().coerceIn(0, paragraphs.lastIndex)
+                                        scrollScope.launch { listState.scrollToItem(target) }
+                                    },
+                                    onVerticalDrag = { change, _ ->
+                                        change.consume()
+                                        val f = (change.position.y / trackHeightPx.toFloat()).coerceIn(0f, 1f)
+                                        scrubFrac = f
+                                        val target = (f * maxIdx).toInt().coerceIn(0, paragraphs.lastIndex)
+                                        scrollScope.launch { listState.scrollToItem(target) }
+                                    },
+                                    onDragEnd = { scrubbing = false },
+                                    onDragCancel = { scrubbing = false },
+                                )
+                            },
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                        // Subtle track line
+                        Box(
+                            Modifier.width(3.dp).fillMaxHeight()
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(theme.ink.copy(alpha = 0.14f))
+                        )
+                        // Draggable thumb pill
+                        val thumbH = with(density) { 42.dp.toPx() }
+                        val maxY = (trackHeightPx - thumbH).coerceAtLeast(0f)
+                        val thumbY = (currentFrac * maxY).toInt()
+                        Box(
+                            Modifier.offset { IntOffset(0, thumbY) }
+                                .width(if (scrubbing) 10.dp else 6.dp)
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(if (scrubbing) accent else accent.copy(alpha = 0.72f))
+                        )
+                    }
+
+                    // Jump to end
+                    Box(
+                        Modifier.size(22.dp).clip(CircleShape)
+                            .background(theme.chrome.copy(alpha = 0.88f))
+                            .border(1.dp, dividerColor, CircleShape)
+                            .clickable {
+                                scrollScope.launch { listState.scrollToItem(paragraphs.lastIndex) }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("⤓", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = accent)
+                    }
+                }
+
+                // Floating page-number bubble beside thumb while fast-scrubbing
+                if (scrubbing) {
+                    val bubbleY = (currentFrac * (trackHeightPx - with(density) { 36.dp.toPx() }).coerceAtLeast(0f)).toInt() + with(density) { 24.dp.toPx() }.toInt()
+                    Box(
+                        Modifier.align(Alignment.TopEnd)
+                            .offset { IntOffset(-with(density) { 36.dp.toPx() }.toInt(), bubbleY) }
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(accent)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text("Page $scrubPage / $totalPages", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     }
                 }
             }
