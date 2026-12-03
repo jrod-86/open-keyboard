@@ -25,6 +25,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.graphics.ColorUtils
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import helium314.keyboard.latin.KeyboardMenu
 import helium314.keyboard.latin.common.ColorType
 import helium314.keyboard.latin.settings.Settings
@@ -39,6 +41,9 @@ object MediaPanel {
     private val gifBytes = object : LruCache<String, ByteArray>(12 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ByteArray) = value.size
     }
+    /** Cached pack icons and decoded sticker drawables so reopening the sticker panel is instant (test 422, Jarrod). */
+    private val packIconCache = LruCache<String, Drawable>(24)
+    private val stickerCache = LruCache<String, Drawable>(36)
     private var showingGifs = false
     private var showingRecent = false
     private var generation = 0
@@ -74,6 +79,10 @@ object MediaPanel {
                 setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), 0)
             else super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
+    }
+
+    private class StickerVH(val iv: ImageView) : RecyclerView.ViewHolder(iv) {
+        var boundKey: String? = null
     }
 
     private fun show(context: Context, gifs: Boolean, recent: Boolean = false) {
@@ -117,15 +126,21 @@ object MediaPanel {
             val size = dp(context, if (packDir != null) 32f else 24f)
             addView(iv, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
             if (packDir != null) {
-                val first = StickerPacks.stickers(packDir).firstOrNull()
-                if (first != null) loader.execute {
-                    val d = runCatching {
-                        ImageDecoder.decodeDrawable(ImageDecoder.createSource(first)) { decoder, info, _ ->
-                            val s = maxOf(info.size.width, info.size.height)
-                            if (s > 128) decoder.setTargetSampleSize(s / 128)
-                        }
-                    }.getOrNull()
-                    main.post { if (gen == generation && d != null) iv.setImageDrawable(d) }
+                val cached = packIconCache.get(packDir.path)
+                if (cached != null) {
+                    iv.setImageDrawable(cached)
+                } else {
+                    loader.execute {
+                        val first = StickerPacks.stickers(packDir).firstOrNull() ?: return@execute
+                        val d = runCatching {
+                            ImageDecoder.decodeDrawable(ImageDecoder.createSource(first)) { decoder, info, _ ->
+                                val s = maxOf(info.size.width, info.size.height)
+                                if (s > 128) decoder.setTargetSampleSize(s / 128)
+                            }
+                        }.getOrNull() ?: return@execute
+                        packIconCache.put(packDir.path, d)
+                        main.post { if (gen == generation) iv.setImageDrawable(d) }
+                    }
                 }
             }
             background = GradientDrawable().apply {
@@ -182,35 +197,72 @@ object MediaPanel {
             val ime = ime(context)
             val ordered = StickerPacks.byUse(context, pack)
             if (ime != null) MediaSender.prefetchAlts(ime, ordered)
-            ordered.forEach { file ->
-                val view = ImageView(context).apply {
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                    val p = dp(context, 4f); setPadding(p, p, p, p)
-                    setOnClickListener { v ->
-                        // a quick dip so the tap shows straight away
-                        v.animate().cancel(); v.alpha = 0.4f; v.animate().alpha(1f).setDuration(250).start()
-                        if (ime != null) MediaSender.sendPackSticker(ime, file)
-                        // stay open to send another, like Gboard
-                    }
-                }
-                val m = dp(context, 3f)
-                grid.addView(view, GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f))
-                    .apply { width = 0; height = dp(context, 96f); setMargins(m, m, m, m) })
-                loader.execute {
-                    val d = runCatching {
-                        ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) { decoder, info, _ ->
-                            val size = maxOf(info.size.width, info.size.height)
-                            if (size > 256) decoder.setTargetSampleSize(size / 256)
+            // RecyclerView only decodes & animates the ~12-16 visible stickers on screen (fixes 100-sticker lag in test 422!)
+            val cellH = dp(context, 96f)
+            val cellPad = dp(context, 4f)
+            val cellMargin = dp(context, 3f)
+            val rv = RecyclerView(context).apply {
+                layoutManager = GridLayoutManager(context, 4)
+                setPadding(dp(context, 4f), 0, dp(context, 4f), dp(context, 4f))
+                clipToPadding = false
+                setHasFixedSize(true)
+                setItemViewCacheSize(8)
+                adapter = object : RecyclerView.Adapter<StickerVH>() {
+                    override fun getItemCount() = ordered.size
+                    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): StickerVH {
+                        val iv = ImageView(parent.context).apply {
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            setPadding(cellPad, cellPad, cellPad, cellPad)
+                            layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, cellH).apply {
+                                setMargins(cellMargin, cellMargin, cellMargin, cellMargin)
+                            }
                         }
-                    }.getOrNull()
-                    main.post {
-                        if (gen != generation || d == null) return@post
-                        view.setImageDrawable(d)
-                        (d as? AnimatedImageDrawable)?.start()
+                        return StickerVH(iv)
+                    }
+                    override fun onBindViewHolder(holder: StickerVH, position: Int) {
+                        val file = ordered[position]
+                        val key = file.path
+                        holder.boundKey = key
+                        holder.iv.setOnClickListener { v ->
+                            v.animate().cancel(); v.alpha = 0.4f; v.animate().alpha(1f).setDuration(200).start()
+                            if (ime != null) MediaSender.sendPackSticker(ime, file)
+                        }
+                        val cached = stickerCache.get(key)
+                        if (cached != null) {
+                            holder.iv.setImageDrawable(cached)
+                            (cached as? AnimatedImageDrawable)?.start()
+                            return
+                        }
+                        holder.iv.setImageDrawable(null)
+                        loader.execute {
+                            val d = runCatching {
+                                ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                                    val size = maxOf(info.size.width, info.size.height)
+                                    if (size > 256) decoder.setTargetSampleSize(size / 256)
+                                }
+                            }.getOrNull() ?: return@execute
+                            stickerCache.put(key, d)
+                            main.post {
+                                if (gen != generation || holder.boundKey != key) return@post
+                                holder.iv.setImageDrawable(d)
+                                if (holder.iv.isAttachedToWindow) (d as? AnimatedImageDrawable)?.start()
+                            }
+                        }
+                    }
+                    override fun onViewAttachedToWindow(holder: StickerVH) {
+                        (holder.iv.drawable as? AnimatedImageDrawable)?.start()
+                    }
+                    override fun onViewDetachedFromWindow(holder: StickerVH) {
+                        (holder.iv.drawable as? AnimatedImageDrawable)?.stop()
+                    }
+                    override fun onViewRecycled(holder: StickerVH) {
+                        (holder.iv.drawable as? AnimatedImageDrawable)?.stop()
+                        holder.boundKey = null
+                        holder.iv.setImageDrawable(null)
                     }
                 }
             }
-            column.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            column.addView(rv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         } else if (!MediaPrefs.gifsReady(context)) {
             val box = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
