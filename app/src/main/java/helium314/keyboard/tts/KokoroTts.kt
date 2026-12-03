@@ -178,6 +178,19 @@ object KokoroTts {
         }
     }
 
+    /**
+     * Thread-safe synthesis on [slot] (0 or 1): holds [slotLocks][slot] across BOTH engine load/release
+     * and native `generate()`, making use-after-free crashes impossible during rapid US/UK voice switching (test 426, Jarrod)
+     * while keeping slot 0 and slot 1 running 100% in parallel.
+     */
+    fun generateAt(ctx: Context, voice: Voice, slot: Int, text: String, speed: Float, maxThreads: Int = 2): FloatArray {
+        val s = slot.coerceIn(0, slotLocks.lastIndex)
+        synchronized(slotLocks[s]) {
+            val eng = engineAt(ctx, voice, s, maxThreads)
+            return eng.generate(text, sid = voice.sid, speed = speed).samples
+        }
+    }
+
     /** The words the voice's word list knows, for spotting names it would otherwise skip. */
     @Synchronized
     fun knownWords(ctx: Context, voice: Voice): Set<String> {

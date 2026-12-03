@@ -444,10 +444,10 @@ private class ReaderSpeaker {
                             if (gen.get() != myGen) return@Callable endMarker
                             try {
                                 val t0 = System.currentTimeMillis()
-                                val eng = KokoroTts.engineAt(app, voice.kokoro, slot = slot, maxThreads = 2)
                                 val prepared = Pronounce.prepare(speakText, knownWords)
                                 if (gen.get() != myGen) return@Callable endMarker
-                                val rawSamples = eng.generate(prepared, sid = voice.kokoro.sid, speed = speed).samples
+                                // Thread-safe slot synthesis: prevents native crash if user rapidly switches US <-> UK voices (test 426)
+                                val rawSamples = KokoroTts.generateAt(app, voice.kokoro, slot = slot, text = prepared, speed = speed, maxThreads = 2)
                                 val samples = smoothChunkEdges(rawSamples, KokoroTts.RATE)
                                 if (gen.get() != myGen) return@Callable endMarker
                                 val genMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
