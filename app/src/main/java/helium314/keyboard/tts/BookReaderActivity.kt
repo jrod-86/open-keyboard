@@ -93,6 +93,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -153,6 +154,43 @@ class BookReaderActivity : ComponentActivity() {
         ReaderPlaybackService.stop(this)
         super.onDestroy()
     }
+}
+
+/** Eye-friendly reading theme (test 420, Jarrod): soft contrast, zero harsh pure-white glare or OLED halation. */
+private data class ReaderTheme(
+    val id: String,
+    val name: String,
+    val isLight: Boolean,
+    val canvas: Color,
+    val page: Color,
+    val chrome: Color,
+    val ink: Color,
+    val dim: Color,
+    val accent: Color,
+)
+
+private val READER_THEMES = listOf(
+    // 5 Daytime / Tinted Paper themes (BDA, Kindle/Kobo, CMU readability & Irlen research)
+    ReaderTheme("cream", "Cream", true, Color(0xFFE9E4D8), Color(0xFFFAF7F0), Color(0xFFF3EFE6), Color(0xFF262422), Color(0xFF6E6A63), Color(0xFF2563EB)),
+    ReaderTheme("sepia", "Sepia", true, Color(0xFFE5D9BE), Color(0xFFF7EED7), Color(0xFFEFE4C9), Color(0xFF4A3B2C), Color(0xFF7D6953), Color(0xFFB45309)),
+    ReaderTheme("peach", "Peach", true, Color(0xFFE6CEB4), Color(0xFFF5E1CC), Color(0xFFEED6BC), Color(0xFF3B281E), Color(0xFF785B4B), Color(0xFFC2410C)),
+    ReaderTheme("sage", "Sage", true, Color(0xFFC9D8CC), Color(0xFFDFEAE1), Color(0xFFD5E2D8), Color(0xFF222E27), Color(0xFF52665A), Color(0xFF15803D)),
+    ReaderTheme("mist", "Mist", true, Color(0xFFD2E0EE), Color(0xFFE8F1FA), Color(0xFFDCE8F4), Color(0xFF1E293B), Color(0xFF5A6D82), Color(0xFF1D4ED8)),
+    // 5 Evening / Night / OLED themes (soft contrast to eliminate halation & eye strain)
+    ReaderTheme("charcoal", "Charcoal", false, Color(0xFF1F2023), Color(0xFF2D2F34), Color(0xFF282A2E), Color(0xFFE8EAED), Color(0xFF9EA3AA), Color(0xFF3B9EFF)),
+    ReaderTheme("midnight", "Midnight", false, Color(0xFF111824), Color(0xFF1B2537), Color(0xFF151E2E), Color(0xFFD8E2F0), Color(0xFF8294AC), Color(0xFF60A5FA)),
+    ReaderTheme("forest", "Forest", false, Color(0xFF111A15), Color(0xFF1B2922), Color(0xFF15211B), Color(0xFFD4E4DA), Color(0xFF7E9A8A), Color(0xFF4ADE80)),
+    ReaderTheme("amber_night", "Warm Night", false, Color(0xFF18130E), Color(0xFF241D16), Color(0xFF1E1711), Color(0xFFDFC7A7), Color(0xFF9B8469), Color(0xFFF59E0B)),
+    ReaderTheme("oled_red", "OLED Red", false, Color(0xFF080808), Color(0xFF140F0F), Color(0xFF0E0A0A), Color(0xFFD47A6C), Color(0xFF8C544B), Color(0xFFEF4444)),
+)
+
+private fun readerThemeById(id: String): ReaderTheme =
+    READER_THEMES.firstOrNull { it.id == id } ?: READER_THEMES.first { it.id == "charcoal" }
+
+private fun readerFontFamily(key: String): FontFamily = when (key) {
+    "serif" -> FontFamily.Serif
+    "mono" -> FontFamily.Monospace
+    else -> FontFamily.SansSerif
 }
 
 /** Voice selection descriptor for Open Reader (all 28 English Kokoro voices, graded best to worst). */
@@ -396,7 +434,8 @@ private class ReaderSpeaker {
                                 val eng = KokoroTts.engineAt(app, voice.kokoro, slot = slot, maxThreads = 2)
                                 val prepared = Pronounce.prepare(speakText, knownWords)
                                 if (gen.get() != myGen) return@Callable endMarker
-                                val samples = eng.generate(prepared, sid = voice.kokoro.sid, speed = speed).samples
+                                val rawSamples = eng.generate(prepared, sid = voice.kokoro.sid, speed = speed).samples
+                                val samples = smoothChunkEdges(rawSamples, KokoroTts.RATE)
                                 if (gen.get() != myGen) return@Callable endMarker
                                 val genMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                                 val audioMs = (samples.size * 1000L / KokoroTts.RATE).coerceAtLeast(1L)
@@ -582,6 +621,41 @@ private class ReaderSpeaker {
         worker = cThread
     }
 
+    /**
+     * Removes faint ISTFTNet vocoder edge clicks/beeps at the start & end of each Kokoro chunk (test 420, Jarrod):
+     * strips DC offset, mutes the 6 ms ISTFT boundary ring, and applies a silky 15 ms cosine fade-in / 20 ms fade-out.
+     */
+    private fun smoothChunkEdges(samples: FloatArray, rate: Int): FloatArray {
+        if (samples.size < rate / 20) return samples
+        // Remove any tiny DC offset across the chunk
+        var sum = 0.0
+        for (v in samples) sum += v
+        val dc = (sum / samples.size).toFloat()
+        if (kotlin.math.abs(dc) > 0.0005f) {
+            for (i in samples.indices) samples[i] -= dc
+        }
+        val trimEdge = (rate * 0.006f).toInt().coerceAtMost(samples.size / 10) // 6 ms ISTFT edge mute
+        val fadeIn = (rate * 0.015f).toInt().coerceAtMost(samples.size / 4)    // 15 ms cosine fade-in
+        val fadeOut = (rate * 0.020f).toInt().coerceAtMost(samples.size / 4)   // 20 ms cosine fade-out
+        for (i in 0 until trimEdge) {
+            samples[i] = 0f
+            samples[samples.lastIndex - i] = 0f
+        }
+        for (i in 0 until fadeIn) {
+            val idx = trimEdge + i
+            if (idx >= samples.size) break
+            val g = 0.5f * (1f - kotlin.math.cos(Math.PI * i / fadeIn).toFloat())
+            samples[idx] *= g
+        }
+        for (i in 0 until fadeOut) {
+            val idx = samples.lastIndex - trimEdge - i
+            if (idx < 0) break
+            val g = 0.5f * (1f - kotlin.math.cos(Math.PI * i / fadeOut).toFloat())
+            samples[idx] *= g
+        }
+        return samples
+    }
+
     /** Finds the actual non-silent speech window [start, end] so leading/trailing TTS padding doesn't skew word timing. */
     private fun speechBounds(samples: FloatArray): Pair<Int, Int> {
         val threshold = 0.012f
@@ -638,6 +712,12 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     var busyText by remember { mutableStateOf<String?>(null) }
     var speed by remember { mutableFloatStateOf(prefs.getFloat("speed", 1.0f)) }
     var fontSize by remember { mutableFloatStateOf(prefs.getFloat("font_size", 18f)) }
+    // test 420 (Jarrod): 10 eye-friendly reading themes + font style, line spacing & warm blue-light tint
+    var themeId by remember { mutableStateOf(prefs.getString("theme_id", "charcoal") ?: "charcoal") }
+    var fontFamilyKey by remember { mutableStateOf(prefs.getString("font_family", "sans") ?: "sans") }
+    var lineSpacingMult by remember { mutableFloatStateOf(prefs.getFloat("line_spacing", 1.55f)) }
+    var warmFilter by remember { mutableFloatStateOf(prefs.getFloat("warm_filter", 0f)) }
+    val readerTheme = remember(themeId) { readerThemeById(themeId) }
     // test 409 (Jarrod): highlight block ("paragraph", "sentence", "none") + independent word-by-word switch
     var highlightBlock by remember { mutableStateOf(prefs.getString("highlight_block", "paragraph") ?: "paragraph") }
     var wordHighlightMode by remember { mutableStateOf(prefs.getBoolean("word_highlight_mode", false)) }
@@ -660,6 +740,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
     var showVoicePicker by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showHighlightDialog by remember { mutableStateOf(false) }
+    var showAppearanceSheet by remember { mutableStateOf(false) }
     var showBookmarksDialog by remember { mutableStateOf(false) }
     var showAddSheet by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
@@ -833,12 +914,15 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             busyText = busyText,
             speed = speed,
             fontSize = fontSize,
+            theme = readerTheme,
+            fontFamily = readerFontFamily(fontFamilyKey),
+            lineSpacingMult = lineSpacingMult,
+            warmFilter = warmFilter,
             highlightBlock = highlightBlock,
             wordHighlightMode = wordHighlightMode,
             backgroundPlay = backgroundPlay,
             centerFollow = centerFollow,
             bookmarks = bookmarks,
-            accent = accent,
             voice = selectedVoice,
             onBack = { pauseReading(); books = BookReaderStore.list(ctx); activeBook = null },
             onChapters = { if (chapters.size > 1) showChaptersDialog = true },
@@ -851,6 +935,7 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                 }
             },
             onOpenHighlightOptions = { showHighlightDialog = true },
+            onOpenAppearance = { showAppearanceSheet = true },
             onToggleCenterFollow = {
                 centerFollow = !centerFollow
                 prefs.edit().putBoolean("center_follow", centerFollow).apply()
@@ -878,10 +963,6 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
                 Toast.makeText(ctx, if (added) "Bookmarked!" else "Bookmark removed", Toast.LENGTH_SHORT).show()
             },
             onOpenBookmarks = { showBookmarksDialog = true },
-            onFontDelta = { d ->
-                fontSize = (fontSize + d).coerceIn(14f, 28f)
-                prefs.edit().putFloat("font_size", fontSize).apply()
-            },
             onVoiceClick = { showVoicePicker = true },
             onTapParagraph = { idx ->
                 paraIdx = idx
@@ -1186,6 +1267,130 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             },
             confirmButton = { TextButton({ showHighlightDialog = false }) { Text("Done", color = accent) } },
         )
+    }
+
+    // ---- READING APPEARANCE & 10 EYE-FRIENDLY THEMES SHEET (Aa) ----
+    if (showAppearanceSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showAppearanceSheet = false },
+            sheetState = sheetState,
+            containerColor = Color(0xFF2B2D32),
+            contentColor = Color(0xFFF3F4F6),
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(bottom = 26.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Reading comfort", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text(readerTheme.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = readerTheme.accent)
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("Eye-friendly themes (5 day · 5 night)", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                Spacer(Modifier.height(8.dp))
+                // 2 rows x 5 live mini-page swatches
+                for (rowIdx in 0..1) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (colIdx in 0..4) {
+                            val th = READER_THEMES[rowIdx * 5 + colIdx]
+                            val sel = th.id == themeId
+                            Column(
+                                Modifier.weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        themeId = th.id
+                                        prefs.edit().putString("theme_id", th.id).apply()
+                                    }
+                                    .padding(vertical = 2.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Box(
+                                    Modifier.fillMaxWidth().height(42.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(th.page)
+                                        .border(
+                                            width = if (sel) 2.5.dp else 1.dp,
+                                            color = if (sel) accent else Color.White.copy(alpha = 0.16f),
+                                            shape = RoundedCornerShape(10.dp),
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("Aa", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = th.ink)
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    th.name,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (sel) accent else Color(0xFFBCC1C8),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    if (rowIdx == 0) Spacer(Modifier.height(8.dp))
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text("Font style", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    EnginePill("Sans", fontFamilyKey == "sans", accent, Modifier.weight(1f)) {
+                        fontFamilyKey = "sans"; prefs.edit().putString("font_family", "sans").apply()
+                    }
+                    EnginePill("Serif", fontFamilyKey == "serif", accent, Modifier.weight(1f)) {
+                        fontFamilyKey = "serif"; prefs.edit().putString("font_family", "serif").apply()
+                    }
+                    EnginePill("Mono", fontFamilyKey == "mono", accent, Modifier.weight(1f)) {
+                        fontFamilyKey = "mono"; prefs.edit().putString("font_family", "mono").apply()
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Text size", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                    Text("${fontSize.toInt()} sp", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = accent)
+                }
+                Slider(
+                    value = fontSize,
+                    onValueChange = { v ->
+                        fontSize = kotlin.math.round(v).coerceIn(14f, 28f)
+                        prefs.edit().putFloat("font_size", fontSize).apply()
+                    },
+                    valueRange = 14f..28f,
+                    steps = 13,
+                    colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
+                )
+
+                Text("Line spacing", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    EnginePill("Compact", lineSpacingMult < 1.45f, accent, Modifier.weight(1f)) {
+                        lineSpacingMult = 1.35f; prefs.edit().putFloat("line_spacing", 1.35f).apply()
+                    }
+                    EnginePill("Normal", lineSpacingMult in 1.45f..1.68f, accent, Modifier.weight(1f)) {
+                        lineSpacingMult = 1.55f; prefs.edit().putFloat("line_spacing", 1.55f).apply()
+                    }
+                    EnginePill("Relaxed", lineSpacingMult > 1.68f, accent, Modifier.weight(1f)) {
+                        lineSpacingMult = 1.82f; prefs.edit().putFloat("line_spacing", 1.82f).apply()
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Warm blue-light filter", fontSize = 12.sp, color = Color(0xFF9EA3AA))
+                    Text("${(warmFilter * 100).toInt()}%", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFFFB74D))
+                }
+                Slider(
+                    value = warmFilter,
+                    onValueChange = { v ->
+                        warmFilter = (kotlin.math.round(v * 20f) / 20f).coerceIn(0f, 0.40f)
+                        prefs.edit().putFloat("warm_filter", warmFilter).apply()
+                    },
+                    valueRange = 0f..0.40f,
+                    colors = SliderDefaults.colors(thumbColor = Color(0xFFFFB74D), activeTrackColor = Color(0xFFFFB74D)),
+                )
+            }
+        }
     }
 
     // ---- BOOKMARKS DIALOG ----
@@ -1638,17 +1843,22 @@ private fun ParagraphCard(
     bookmarked: Boolean,
     playing: Boolean,
     fontSize: Float,
-    accent: Color,
+    fontFamily: FontFamily,
+    lineSpacingMult: Float,
+    theme: ReaderTheme,
     onActiveLineCenterY: ((Float) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
-    val bg = if (active && highlightBlock == "paragraph") accent.copy(alpha = 0.16f) else Color.Transparent
+    val accent = theme.accent
+    val bg = if (active && highlightBlock == "paragraph") accent.copy(alpha = if (theme.isLight) 0.14f else 0.18f) else Color.Transparent
     val textColor = when {
-        active -> MaterialTheme.colorScheme.onBackground
-        playing -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f)
-        else -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.88f)
+        active -> theme.ink
+        playing -> theme.ink.copy(alpha = if (theme.isLight) 0.62f else 0.58f)
+        else -> theme.ink.copy(alpha = 0.92f)
     }
-    var textLayout by remember(text, fontSize, active) { mutableStateOf<TextLayoutResult?>(null) }
+    val wordInk = if (theme.isLight) Color.White else Color.White
+    val sentInk = theme.ink
+    var textLayout by remember(text, fontSize, fontFamily, lineSpacingMult, active) { mutableStateOf<TextLayoutResult?>(null) }
     val words = remember(text) { text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() } }
 
     // Report exact vertical center (px) of the currently spoken word's line for smooth teleprompter center-follow
@@ -1690,21 +1900,23 @@ private fun ParagraphCard(
                 val sentSpan = remember(words, wiTarget, highlightBlock) {
                     if (highlightBlock == "sentence") sentenceRange(words, wiTarget) else IntRange.EMPTY
                 }
-                val annotated = remember(words, activeWordIdx, sentSpan, highlightBlock, wordHighlightMode, accent) {
+                val sentBgAlpha = if (theme.isLight) 0.18f else 0.24f
+                val wordBgAlpha = if (theme.isLight) 0.78f else 0.55f
+                val annotated = remember(words, activeWordIdx, sentSpan, highlightBlock, wordHighlightMode, accent, theme.id) {
                     buildAnnotatedString {
                         for (wi in words.indices) {
                             val inSent = wi in sentSpan
                             val isWord = wordHighlightMode && activeWordIdx >= 0 && wi == activeWordIdx
                             if (wi > 0) {
                                 if (inSent && (wi - 1) in sentSpan) {
-                                    withStyle(SpanStyle(background = accent.copy(alpha = 0.22f))) { append(' ') }
+                                    withStyle(SpanStyle(background = accent.copy(alpha = sentBgAlpha))) { append(' ') }
                                 } else append(' ')
                             }
                             when {
-                                isWord -> withStyle(SpanStyle(background = accent.copy(alpha = 0.55f), color = Color.White, fontWeight = FontWeight.Bold)) {
+                                isWord -> withStyle(SpanStyle(background = accent.copy(alpha = wordBgAlpha), color = wordInk, fontWeight = FontWeight.Bold)) {
                                     append(words[wi])
                                 }
-                                inSent -> withStyle(SpanStyle(background = accent.copy(alpha = 0.22f), color = Color.White)) {
+                                inSent -> withStyle(SpanStyle(background = accent.copy(alpha = sentBgAlpha), color = sentInk)) {
                                     append(words[wi])
                                 }
                                 else -> append(words[wi])
@@ -1715,7 +1927,8 @@ private fun ParagraphCard(
                 Text(
                     text = annotated,
                     fontSize = fontSize.sp,
-                    lineHeight = (fontSize * 1.52f).sp,
+                    fontFamily = fontFamily,
+                    lineHeight = (fontSize * lineSpacingMult).sp,
                     color = textColor,
                     onTextLayout = { textLayout = it },
                 )
@@ -1723,7 +1936,8 @@ private fun ParagraphCard(
                 Text(
                     text = text,
                     fontSize = fontSize.sp,
-                    lineHeight = (fontSize * 1.52f).sp,
+                    fontFamily = fontFamily,
+                    lineHeight = (fontSize * lineSpacingMult).sp,
                     fontWeight = if (active && highlightBlock == "paragraph") FontWeight.Medium else FontWeight.Normal,
                     color = textColor,
                     onTextLayout = { textLayout = it },
@@ -1746,22 +1960,25 @@ private fun ReaderScreen(
     busyText: String?,
     speed: Float,
     fontSize: Float,
+    theme: ReaderTheme,
+    fontFamily: FontFamily,
+    lineSpacingMult: Float,
+    warmFilter: Float,
     highlightBlock: String,
     wordHighlightMode: Boolean,
     backgroundPlay: Boolean,
     centerFollow: Boolean,
     bookmarks: List<ReaderBookmark>,
-    accent: Color,
     voice: ReaderVoice,
     onBack: () -> Unit,
     onChapters: () -> Unit,
     onNextChapter: () -> Unit,
     onOpenHighlightOptions: () -> Unit,
+    onOpenAppearance: () -> Unit,
     onToggleCenterFollow: () -> Unit,
     onToggleBackgroundPlay: () -> Unit,
     onToggleBookmark: () -> Unit,
     onOpenBookmarks: () -> Unit,
-    onFontDelta: (Float) -> Unit,
     onVoiceClick: () -> Unit,
     onTapParagraph: (Int) -> Unit,
     onTogglePlay: () -> Unit,
@@ -1769,7 +1986,10 @@ private fun ReaderScreen(
     onNext: () -> Unit,
     onCycleSpeed: () -> Unit,
 ) {
-    val dim = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+    val accent = theme.accent
+    val dim = theme.dim
+    val dividerColor = theme.ink.copy(alpha = 0.09f)
+    val chipBg = theme.ink.copy(alpha = 0.08f)
     val density = LocalDensity.current
     val listState = rememberLazyListState()
     val pages = remember(paragraphs, fontSize) { paginateParagraphs(paragraphs, fontSize) }
@@ -1822,19 +2042,22 @@ private fun ReaderScreen(
         }
     }
 
+    Box(Modifier.fillMaxSize().background(theme.chrome)) {
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         // Top bar
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
+            Modifier.fillMaxWidth().background(theme.chrome).padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("←", fontSize = 22.sp, fontWeight = FontWeight.Bold) }
+            TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                Text("←", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = theme.ink)
+            }
             Column(
                 Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = chapterCount > 1, onClick = onChapters)
                     .padding(horizontal = 4.dp, vertical = 2.dp),
             ) {
-                Text(book.title, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(book.title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = theme.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (chapterCount > 1 && chapter != null) {
                     Text("Ch ${chapterIdx + 1}/$chapterCount · ${chapter.title} ▾", fontSize = 11.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -1859,15 +2082,20 @@ private fun ReaderScreen(
                     .clickable(onClick = onOpenBookmarks)
                     .padding(horizontal = 6.dp, vertical = 5.dp),
             ) { Text(if (bookmarks.isNotEmpty()) "📑${bookmarks.size}" else "📑", fontSize = 13.sp, color = if (bookmarks.isNotEmpty()) accent else dim) }
-            TextButton(onClick = { onFontDelta(-2f) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("A-", fontSize = 13.sp, fontWeight = FontWeight.Bold) }
-            TextButton(onClick = { onFontDelta(2f) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("A+", fontSize = 15.sp, fontWeight = FontWeight.Bold) }
+            // Open Reading Comfort sheet (10 tinted themes, font style, text size, line spacing, blue-light filter)
+            Box(
+                Modifier.clip(RoundedCornerShape(8.dp))
+                    .background(accent.copy(alpha = 0.16f))
+                    .clickable(onClick = onOpenAppearance)
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
+            ) { Text("Aa", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = accent) }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+        HorizontalDivider(color = dividerColor)
 
         // Continuous scrolling book with distinct visual Page Cards (so you clearly see every page boundary)
         LazyColumn(
             state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF1F2023)),
+            modifier = Modifier.weight(1f).fillMaxWidth().background(theme.canvas),
             // Generous bottom padding lets even the last line glide cleanly into the middle of the screen
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 300.dp),
         ) {
@@ -1885,7 +2113,7 @@ private fun ReaderScreen(
                     Modifier.fillMaxWidth()
                         .padding(top = if (isFirst && idx > 0) 18.dp else 0.dp)
                         .clip(shape)
-                        .background(Color(0xFF2D2F34))
+                        .background(theme.page)
                         .padding(
                             start = 8.dp, end = 8.dp,
                             top = if (isFirst) 14.dp else 4.dp,
@@ -1902,13 +2130,15 @@ private fun ReaderScreen(
                         bookmarked = idx in bookmarkedSet,
                         playing = playing,
                         fontSize = fontSize,
-                        accent = accent,
+                        fontFamily = fontFamily,
+                        lineSpacingMult = lineSpacingMult,
+                        theme = theme,
                         onActiveLineCenterY = if (idx == currentPara && centerFollow) { y -> activeLineY = y } else null,
                         onClick = { onTapParagraph(idx) },
                     )
                     if (isLast) {
                         Spacer(Modifier.height(10.dp))
-                        HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
+                        HorizontalDivider(color = dividerColor)
                         Spacer(Modifier.height(6.dp))
                         Text(
                             "Page $pNum of $totalPages",
@@ -1928,7 +2158,7 @@ private fun ReaderScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = accent),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                     ) {
-                        Text("Next chapter (${chapterIdx + 2}/$chapterCount) →", fontWeight = FontWeight.SemiBold)
+                        Text("Next chapter (${chapterIdx + 2}/$chapterCount) →", fontWeight = FontWeight.SemiBold, color = Color.White)
                     }
                 }
             }
@@ -1937,12 +2167,17 @@ private fun ReaderScreen(
         // Bottom player dock
         Column(
             Modifier.fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                .background(theme.chrome)
+                .border(1.dp, dividerColor)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             val progress = if (paragraphs.isEmpty()) 0f else (currentPara + 1).toFloat() / paragraphs.size
-            LinearProgressIndicator(progress = { progress }, Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)), color = accent)
+            LinearProgressIndicator(
+                progress = { progress },
+                Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                color = accent,
+                trackColor = chipBg,
+            )
             Spacer(Modifier.height(6.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -1960,7 +2195,7 @@ private fun ReaderScreen(
                 }
                 Box(
                     Modifier.clip(RoundedCornerShape(6.dp))
-                        .background(if (backgroundPlay) accent.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant)
+                        .background(if (backgroundPlay) accent.copy(alpha = 0.18f) else chipBg)
                         .clickable(onClick = onToggleBackgroundPlay)
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                 ) {
@@ -1994,22 +2229,22 @@ private fun ReaderScreen(
                 // Speed button (shows percentage in 5% steps, tap for slider)
                 Box(
                     Modifier.clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .background(chipBg)
                         .clickable(onClick = onCycleSpeed)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                 ) {
                     val pct = (kotlin.math.round(speed * 100f / 5f).toInt() * 5).coerceIn(50, 200)
-                    Text("$pct%", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("$pct%", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = theme.ink)
                 }
 
-                // Prev / Play-Pause / Next (crisp pure-white vector icons — no Samsung emoji boxes!)
+                // Prev / Play-Pause / Next (crisp vector icons adapting to light/dark theme)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(onClick = onPrev, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp), shape = CircleShape) {
                         Canvas(Modifier.size(16.dp)) {
                             val w = size.width; val h = size.height
-                            drawRect(Color.White, topLeft = androidx.compose.ui.geometry.Offset(w * 0.12f, h * 0.18f), size = androidx.compose.ui.geometry.Size(w * 0.14f, h * 0.64f))
+                            drawRect(theme.ink, topLeft = androidx.compose.ui.geometry.Offset(w * 0.12f, h * 0.18f), size = androidx.compose.ui.geometry.Size(w * 0.14f, h * 0.64f))
                             val tri = Path().apply { moveTo(w * 0.88f, h * 0.18f); lineTo(w * 0.34f, h * 0.5f); lineTo(w * 0.88f, h * 0.82f); close() }
-                            drawPath(tri, Color.White)
+                            drawPath(tri, theme.ink)
                         }
                     }
                     Box(
@@ -2032,8 +2267,8 @@ private fun ReaderScreen(
                         Canvas(Modifier.size(16.dp)) {
                             val w = size.width; val h = size.height
                             val tri = Path().apply { moveTo(w * 0.12f, h * 0.18f); lineTo(w * 0.66f, h * 0.5f); lineTo(w * 0.12f, h * 0.82f); close() }
-                            drawPath(tri, Color.White)
-                            drawRect(Color.White, topLeft = androidx.compose.ui.geometry.Offset(w * 0.74f, h * 0.18f), size = androidx.compose.ui.geometry.Size(w * 0.14f, h * 0.64f))
+                            drawPath(tri, theme.ink)
+                            drawRect(theme.ink, topLeft = androidx.compose.ui.geometry.Offset(w * 0.74f, h * 0.18f), size = androidx.compose.ui.geometry.Size(w * 0.14f, h * 0.64f))
                         }
                     }
                 }
@@ -2049,5 +2284,12 @@ private fun ReaderScreen(
                 }
             }
         }
+    }
+    // Warm blue-light comfort tint overlay (non-interactive, 0%..40%)
+    if (warmFilter > 0.005f) {
+        Box(
+            Modifier.fillMaxSize().background(Color(0xFFFF9800).copy(alpha = warmFilter * 0.45f))
+        )
+    }
     }
 }
