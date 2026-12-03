@@ -130,11 +130,13 @@ import java.util.concurrent.atomic.AtomicInteger
 class BookReaderActivity : ComponentActivity() {
     companion object {
         const val EXTRA_TEXT = "text"
+        const val EXTRA_FILE_PATH = "file_path"
         private const val PREFS = "open_reader"
         private val SPEEDS = listOf(0.75f, 0.9f, 1.0f, 1.15f, 1.3f, 1.5f, 1.75f, 2.0f)
     }
 
     private val speaker = ReaderSpeaker()
+    private var incomingFilePath by mutableStateOf("")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -146,6 +148,7 @@ class BookReaderActivity : ComponentActivity() {
             runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 421) }
         }
         val incomingText = intent.getStringExtra(EXTRA_TEXT)?.trim().orEmpty()
+        incomingFilePath = intent.getStringExtra(EXTRA_FILE_PATH)?.trim().orEmpty()
         setContent {
             // NaturalReader-inspired dark charcoal & sky-blue theme (test 406, Jarrod)
             val accent = Color(0xFF3B9EFF)
@@ -159,10 +162,22 @@ class BookReaderActivity : ComponentActivity() {
             )
             MaterialTheme(colorScheme = scheme) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    OpenReaderApp(speaker, accent, incomingText)
+                    OpenReaderApp(
+                        speaker = speaker,
+                        accent = accent,
+                        incomingText = incomingText,
+                        incomingFilePath = incomingFilePath,
+                        onConsumedIncomingFile = { incomingFilePath = "" },
+                    )
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        val fp = intent.getStringExtra(EXTRA_FILE_PATH)?.trim().orEmpty()
+        if (fp.isNotEmpty()) incomingFilePath = fp
     }
 
     override fun onDestroy() {
@@ -713,7 +728,13 @@ private class ReaderSpeaker {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: String) {
+private fun OpenReaderApp(
+    speaker: ReaderSpeaker,
+    accent: Color,
+    incomingText: String,
+    incomingFilePath: String = "",
+    onConsumedIncomingFile: () -> Unit = {},
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { ctx.getSharedPreferences("open_reader", Context.MODE_PRIVATE) }
@@ -919,6 +940,27 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
             ReaderPlaybackService.onNextRequested = null
             speaker.stop()
             ReaderPlaybackService.stop(ctx)
+        }
+    }
+
+    // Auto-import books sent from Open Torrent (test 437, Jarrod)
+    LaunchedEffect(incomingFilePath) {
+        if (incomingFilePath.isNotBlank()) {
+            val file = File(incomingFilePath)
+            onConsumedIncomingFile()
+            if (file.exists()) {
+                importing = true
+                val res = withContext(Dispatchers.IO) {
+                    runCatching { BookReaderStore.importUri(ctx, android.net.Uri.fromFile(file)) }
+                }
+                importing = false
+                res.onSuccess { b ->
+                    books = BookReaderStore.list(ctx)
+                    openBook(b)
+                }.onFailure { e ->
+                    Toast.makeText(ctx, e.message ?: "Couldn't open that book", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 

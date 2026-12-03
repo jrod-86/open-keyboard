@@ -35,6 +35,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -177,6 +179,41 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
     var showAddDialog by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<TorrentItem?>(null) }
 
+    // Hoisted Search tab state so switching between Search <-> Downloads never resets your search (test 437, Jarrod)
+    var searchQuery by remember { mutableStateOf("") }
+    var searchCategory by remember { mutableStateOf(SearchCategory.ALL) }
+    var searchSort by remember { mutableStateOf(SearchSort.POPULAR) }
+    var searchResultsByCat by remember { mutableStateOf<Map<SearchCategory, List<TorrentSearchResult>>>(emptyMap()) }
+    var searchingCats by remember { mutableStateOf<Set<SearchCategory>>(emptySet()) }
+    var searchedCats by remember { mutableStateOf<Set<SearchCategory>>(emptySet()) }
+    var lastRunQuery by remember { mutableStateOf("") }
+
+    fun runSearchFor(cat: SearchCategory, force: Boolean = false) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) return
+        val queryChanged = q != lastRunQuery
+        if (queryChanged || force) {
+            lastRunQuery = q
+            if (queryChanged) {
+                searchResultsByCat = emptyMap()
+                searchedCats = emptySet()
+            }
+        } else if (cat in searchedCats || cat in searchingCats) {
+            return
+        }
+        searchingCats = searchingCats + cat
+        searchedCats = searchedCats + cat
+        val curSort = searchSort
+        val curSettings = settings
+        scope.launch {
+            val found = TorrentSearchEngine.search(q, cat, curSort, curSettings)
+            if (lastRunQuery == q && searchSort == curSort) {
+                searchResultsByCat = searchResultsByCat + (cat to found)
+            }
+            searchingCats = searchingCats - cat
+        }
+    }
+
     // Request POST_NOTIFICATIONS on Android 13+ so the foreground download progress card is visible
     val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     LaunchedEffect(Unit) {
@@ -272,7 +309,24 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     if (activeTab == 0) {
                         SearchTab(
-                            settings = settings,
+                            query = searchQuery,
+                            onQueryChange = { searchQuery = it },
+                            category = searchCategory,
+                            onCategoryChange = { cat ->
+                                searchCategory = cat
+                                if (searchQuery.isNotBlank()) runSearchFor(cat)
+                            },
+                            sort = searchSort,
+                            onSortChange = { s ->
+                                searchSort = s
+                                searchResultsByCat = emptyMap()
+                                searchedCats = emptySet()
+                                if (searchQuery.isNotBlank()) runSearchFor(searchCategory, force = true)
+                            },
+                            resultsByCat = searchResultsByCat,
+                            searchingCats = searchingCats,
+                            searchedCats = searchedCats,
+                            onSearch = { runSearchFor(searchCategory, force = true) },
                             accent = accent,
                             cardBg = cardBg,
                             dim = dim,
@@ -490,11 +544,20 @@ private fun BottomTabPill(
 }
 
 // =========================================================================
-// TAB 1: SEARCH
+// TAB 1: SEARCH (preserves state across tab switches + swipeable category pager)
 // =========================================================================
 @Composable
 private fun SearchTab(
-    settings: TorrentSettings,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    category: SearchCategory,
+    onCategoryChange: (SearchCategory) -> Unit,
+    sort: SearchSort,
+    onSortChange: (SearchSort) -> Unit,
+    resultsByCat: Map<SearchCategory, List<TorrentSearchResult>>,
+    searchingCats: Set<SearchCategory>,
+    searchedCats: Set<SearchCategory>,
+    onSearch: () -> Unit,
     accent: Color,
     cardBg: Color,
     dim: Color,
@@ -503,24 +566,24 @@ private fun SearchTab(
 ) {
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
+    val categories = SearchCategory.entries
+    val pagerState = rememberPagerState(
+        initialPage = categories.indexOf(category).coerceAtLeast(0),
+        pageCount = { categories.size },
+    )
 
-    var query by remember { mutableStateOf("") }
-    var category by remember { mutableStateOf(SearchCategory.ALL) }
-    var sort by remember { mutableStateOf(SearchSort.POPULAR) }
-    var results by remember { mutableStateOf<List<TorrentSearchResult>>(emptyList()) }
-    var searching by remember { mutableStateOf(false) }
-    var hasSearched by remember { mutableStateOf(false) }
-
-    fun runSearch() {
-        val q = query.trim()
-        if (q.isEmpty()) return
-        keyboard?.hide()
-        searching = true
-        hasSearched = true
-        scope.launch {
-            results = TorrentSearchEngine.search(q, category, sort, settings)
-            searching = false
+    // Sync swipe gestures in HorizontalPager -> active category chip & search
+    LaunchedEffect(pagerState.currentPage) {
+        val swipedCat = categories[pagerState.currentPage]
+        if (swipedCat != category) {
+            onCategoryChange(swipedCat)
         }
+    }
+
+    fun triggerSearch() {
+        if (query.trim().isEmpty()) return
+        keyboard?.hide()
+        onSearch()
     }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
@@ -530,25 +593,25 @@ private fun SearchTab(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = query,
-                onValueChange = { query = it },
+                onValueChange = onQueryChange,
                 placeholder = { Text("Search books, audiobooks, music, software…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { runSearch() }),
+                keyboardActions = KeyboardActions(onSearch = { triggerSearch() }),
                 trailingIcon = {
                     if (query.isNotEmpty()) {
                         Text(
                             "✕",
                             color = dim,
-                            modifier = Modifier.clickable { query = "" }.padding(8.dp),
+                            modifier = Modifier.clickable { onQueryChange("") }.padding(8.dp),
                         )
                     }
                 },
                 modifier = Modifier.weight(1f),
             )
             Button(
-                onClick = { runSearch() },
+                onClick = { triggerSearch() },
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = accent),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
@@ -559,20 +622,20 @@ private fun SearchTab(
 
         Spacer(Modifier.height(10.dp))
 
-        // Category chips
+        // Category chips (tap OR swipe left/right below to switch)
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            for (cat in SearchCategory.entries) {
-                val sel = cat == category
+            categories.forEachIndexed { idx, cat ->
+                val sel = idx == pagerState.currentPage
                 Box(
                     Modifier
                         .clip(RoundedCornerShape(18.dp))
                         .background(if (sel) accent else cardBg)
                         .clickable {
-                            category = cat
-                            if (query.isNotBlank()) runSearch()
+                            scope.launch { pagerState.animateScrollToPage(idx) }
+                            if (cat != category) onCategoryChange(cat)
                         }
                         .padding(horizontal = 13.dp, vertical = 7.dp),
                 ) {
@@ -602,10 +665,7 @@ private fun SearchTab(
                         Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (sel) accent.copy(alpha = 0.22f) else Color.Transparent)
-                            .clickable {
-                                sort = s
-                                if (query.isNotBlank()) runSearch()
-                            }
+                            .clickable { onSortChange(s) }
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     ) {
                         Text(
@@ -628,107 +688,118 @@ private fun SearchTab(
 
         Spacer(Modifier.height(8.dp))
 
-        if (searching) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = accent)
-                    Spacer(Modifier.height(10.dp))
-                    Text("Searching catalogs…", color = dim, fontSize = 13.sp)
-                }
-            }
-        } else if (results.isEmpty()) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(24.dp),
-                ) {
-                    Text(
-                        if (!hasSearched) "Search Open Catalogs" else "No results found",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        if (!hasSearched) {
-                            "Search 11 built-in open catalogs (Internet Archive, Gutenberg, Standard Ebooks, DOAB, OpenStax, arXiv, LibriVox, Live Music, FOSS Torrents, Academic Torrents, LinuxTracker) plus your custom Torznab / RSS sources."
-                        } else {
-                            "Try another keyword, switch category to All, or add custom Torznab / RSS sources in Settings."
-                        },
-                        fontSize = 13.sp,
-                        color = dim,
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    OutlinedButton(onClick = onOpenSources) {
-                        Text("Manage Search Sources", color = accent)
+        // Swipeable pager across categories (test 437, Jarrod)
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) { pageIdx ->
+            val pageCat = categories[pageIdx]
+            val pageResults = resultsByCat[pageCat].orEmpty()
+            val isSearching = pageCat in searchingCats
+            val hasSearched = pageCat in searchedCats
+
+            if (isSearching) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = accent)
+                        Spacer(Modifier.height(10.dp))
+                        Text("Searching ${pageCat.label}…", color = dim, fontSize = 13.sp)
                     }
                 }
-            }
-        } else {
-            LazyColumn(
-                Modifier.weight(1f).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 12.dp),
-            ) {
-                items(results, key = { it.id }) { item ->
+            } else if (pageResults.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(cardBg)
-                            .padding(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(24.dp),
                     ) {
                         Text(
-                            item.title,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            if (!hasSearched) "Search ${pageCat.label}" else "No ${pageCat.label.lowercase()} found",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
                             color = Color.White,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
                         )
-                        if (item.creator.isNotBlank()) {
-                            Spacer(Modifier.height(2.dp))
-                            Text(item.creator, fontSize = 12.sp, color = dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            if (!hasSearched) {
+                                "Swipe left/right between categories anytime. Searches 11 built-in open catalogs plus your custom Torznab / RSS sources."
+                            } else {
+                                "Swipe to another category, try another keyword, or add custom Torznab / RSS sources in Settings."
+                            },
+                            fontSize = 13.sp,
+                            color = dim,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        OutlinedButton(onClick = onOpenSources) {
+                            Text("Manage Search Sources", color = accent)
                         }
-                        Spacer(Modifier.height(8.dp))
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                    }
+                }
+            } else {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 12.dp),
+                ) {
+                    items(pageResults, key = { "${pageCat.name}:${it.id}" }) { item ->
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(cardBg)
+                                .padding(12.dp),
                         ) {
-                            Row(
-                                Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Box(
-                                    Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(accent.copy(alpha = 0.16f))
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                ) {
-                                    Text(item.source, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent)
-                                }
-                                if (item.sizeBytes > 0L) {
-                                    Text(TorrentEngine.formatBytes(item.sizeBytes), fontSize = 11.5.sp, color = dim)
-                                }
-                                if (item.seeders >= 0) {
-                                    Text("↑${item.seeders}", fontSize = 11.5.sp, color = Color(0xFF4ADE80), fontWeight = FontWeight.SemiBold)
-                                } else if (item.downloads > 0L) {
-                                    Text("⬇${item.downloads}", fontSize = 11.5.sp, color = dim)
-                                }
-                                if (item.dateLabel.isNotBlank()) {
-                                    Text(item.dateLabel, fontSize = 11.sp, color = dim)
-                                }
+                            Text(
+                                item.title,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (item.creator.isNotBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(item.creator, fontSize = 12.sp, color = dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            Spacer(Modifier.width(8.dp))
-                            Button(
-                                onClick = { onDownload(item) },
-                                colors = ButtonDefaults.buttonColors(containerColor = accent),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text("⬇ Get", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                                Row(
+                                    Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(accent.copy(alpha = 0.16f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(item.source, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent)
+                                    }
+                                    if (item.sizeBytes > 0L) {
+                                        Text(TorrentEngine.formatBytes(item.sizeBytes), fontSize = 11.5.sp, color = dim)
+                                    }
+                                    if (item.seeders >= 0) {
+                                        Text("↑${item.seeders}", fontSize = 11.5.sp, color = Color(0xFF4ADE80), fontWeight = FontWeight.SemiBold)
+                                    } else if (item.downloads > 0L) {
+                                        Text("⬇${item.downloads}", fontSize = 11.5.sp, color = dim)
+                                    }
+                                    if (item.dateLabel.isNotBlank()) {
+                                        Text(item.dateLabel, fontSize = 11.sp, color = dim)
+                                    }
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Button(
+                                    onClick = { onDownload(item) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = accent),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("⬇ Get", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                                }
                             }
                         }
                     }
@@ -860,6 +931,7 @@ private fun DownloadsTab(
                         cardBg = cardBg,
                         dim = dim,
                         onOpen = { openDownloadedItem(ctx, item) },
+                        onSendToOpenRead = { sendToOpenRead(ctx, item) },
                         onDelete = { onRequestDelete(item) },
                     )
                 }
@@ -876,6 +948,7 @@ private fun TorrentDownloadCard(
     cardBg: Color,
     dim: Color,
     onOpen: () -> Unit,
+    onSendToOpenRead: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val pct = (item.progress * 100f).toInt().coerceIn(0, 100)
@@ -956,24 +1029,37 @@ private fun TorrentDownloadCard(
         }
 
         Spacer(Modifier.height(10.dp))
+        val isBookDownload = remember(item.savePath, item.name, item.isFinished) {
+            item.isFinished && findReadableBookFile(item) != null
+        }
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallChipButton(
-                    label = if (item.isPaused) "▶ Resume" else "⏸ Pause",
-                    active = false,
-                    accent = accent,
-                    onClick = { TorrentEngine.togglePause(item.hash) },
-                )
-                SmallChipButton(
-                    label = "Seq",
-                    active = item.isSequential,
-                    accent = accent,
-                    onClick = { TorrentEngine.toggleSequential(item.hash) },
-                )
+                if (!item.isFinished) {
+                    SmallChipButton(
+                        label = if (item.isPaused) "▶ Resume" else "⏸ Pause",
+                        active = false,
+                        accent = accent,
+                        onClick = { TorrentEngine.togglePause(item.hash) },
+                    )
+                    SmallChipButton(
+                        label = "Seq",
+                        active = item.isSequential,
+                        accent = accent,
+                        onClick = { TorrentEngine.toggleSequential(item.hash) },
+                    )
+                }
+                if (isBookDownload) {
+                    SmallChipButton(
+                        label = "📖 Open Read",
+                        active = true,
+                        accent = accent,
+                        onClick = onSendToOpenRead,
+                    )
+                }
                 if (item.isFinished) {
                     SmallChipButton(
                         label = "📂 Open",
@@ -1008,6 +1094,45 @@ private fun SmallChipButton(label: String, active: Boolean, accent: Color, onCli
             fontWeight = FontWeight.SemiBold,
             color = if (active) accent else Color.White.copy(alpha = 0.85f),
         )
+    }
+}
+
+private val BOOK_EXTENSIONS = setOf("epub", "pdf", "txt", "docx", "md", "html", "htm", "rtf")
+
+private fun findReadableBookFile(item: TorrentItem): File? {
+    val root = File(item.savePath, item.name)
+    return when {
+        root.isFile && root.extension.lowercase() in BOOK_EXTENSIONS -> root
+        root.isDirectory -> root.walkTopDown()
+            .filter { it.isFile && it.extension.lowercase() in BOOK_EXTENSIONS }
+            .sortedBy {
+                when (it.extension.lowercase()) {
+                    "epub" -> 0
+                    "pdf" -> 1
+                    "docx" -> 2
+                    "txt" -> 3
+                    else -> 4
+                }
+            }
+            .firstOrNull()
+        else -> null
+    }
+}
+
+private fun sendToOpenRead(ctx: Context, item: TorrentItem) {
+    val bookFile = findReadableBookFile(item)
+    if (bookFile == null) {
+        Toast.makeText(ctx, "No EPUB / PDF / TXT book file found in this download", Toast.LENGTH_SHORT).show()
+        return
+    }
+    runCatching {
+        ctx.startActivity(
+            Intent(ctx, helium314.keyboard.tts.BookReaderActivity::class.java)
+                .putExtra(helium314.keyboard.tts.BookReaderActivity.EXTRA_FILE_PATH, bookFile.absolutePath)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }.onFailure {
+        Toast.makeText(ctx, "Couldn't open in Open Read: ${it.message}", Toast.LENGTH_SHORT).show()
     }
 }
 
