@@ -37,3 +37,6 @@
 -keep class org.jaudiotagger.** { *; }
 # pdfbox-android optional JPEG2000 image filter (unused for text extraction)
 -dontwarn com.gemalto.jp2.**
+# Open Torrent (test 430): libtorrent4j SWIG JNI bindings
+-keep class org.libtorrent4j.** { *; }
+-dontwarn org.libtorrent4j.**

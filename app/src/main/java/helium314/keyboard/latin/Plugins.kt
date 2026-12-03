@@ -49,6 +49,7 @@ object Plugins {
         Plugin("app_fancy_text", "𝓕 Fancy text", "Type in 50 fancy letter styles"),
         Plugin("app_music", "🎵 Open Waves", "Music player for the songs on your phone"),
         Plugin("app_converter", "🔄 Converter", "Change documents into other types, like Word to PDF (offline)"),
+        Plugin("app_torrent", "🧲 Open Torrent", "BitTorrent search & downloader with VPN-only, power saver & custom sources"),
     )
 
     private var prefs: SharedPreferences? = null

@@ -565,6 +565,13 @@ object KeyboardMenu {
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
             },
+            Item("Open Torrent", ownIcon(R.drawable.ic_menu_torrent), plugin = "app_torrent", idOverride = "open torrent") {
+                hide()
+                runCatching {
+                    context.startActivity(android.content.Intent(context, helium314.keyboard.torrent.OpenTorrentActivity::class.java)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                }.onFailure { android.widget.Toast.makeText(context, "Open Torrent couldn't open", android.widget.Toast.LENGTH_SHORT).show() }
+            },
             Item(tr("Chat", R.string.ok_tile_chat), ownIcon(R.drawable.ic_menu_chat), plugin = "app_chat", idOverride = "chat") {
                 hide()
                 runCatching {

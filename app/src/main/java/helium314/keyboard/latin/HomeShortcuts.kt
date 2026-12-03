@@ -30,6 +30,7 @@ object HomeShortcuts {
         "Scan text" to ("helium314.keyboard.latin.ScanTextActivity" to "scan"),
         "music" to ("helium314.keyboard.music.MusicActivity" to "app_music"),
         "converter" to ("helium314.keyboard.convert.ConverterActivity" to "app_converter"),
+        "open torrent" to ("helium314.keyboard.torrent.OpenTorrentActivity" to "app_torrent"),
     )
 
     fun canPin(id: String) = id in targets

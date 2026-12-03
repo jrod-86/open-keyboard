@@ -15,6 +15,7 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
     <!-- Open Keyboard voice typing: microphone, and internet only to download speech models -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -159,6 +160,33 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             android:process=":tts"
             android:foregroundServiceType="mediaPlayback"
             android:exported="false" />
+        <activity android:name="helium314.keyboard.torrent.OpenTorrentActivity"
+            android:label="Open Torrent"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:taskAffinity="io.github.jrod86.openkeyboard.torrent"
+            android:process=":torrent"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="magnet" />
+            </intent-filter>
+        </activity>
+        <service android:name="helium314.keyboard.torrent.TorrentService"
+            android:process=":torrent"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
+        <receiver android:name="helium314.keyboard.torrent.TorrentBootReceiver"
+            android:process=":torrent"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
         <activity android:name="helium314.keyboard.media.StickerMakerActivity"
             android:label="Make a sticker"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
