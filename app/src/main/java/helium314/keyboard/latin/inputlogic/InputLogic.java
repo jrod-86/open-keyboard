@@ -127,6 +127,10 @@ public final class InputLogic {
     // Find a way to remove it for readability.
     private boolean mIsAutoCorrectionIndicatorOn;
     private long mDoubleSpacePeriodCountdownStart;
+    // Open Keyboard (test 423, Jarrod): Gboard-style one-time "hands off" flag after Backspace/revert
+    // so deleting a letter off an auto-corrected word (e.g. "the" -> "th") never re-corrects it on Space,
+    // without saving typos to the permanent dictionary. Cleared when the word commits or composing resets.
+    private boolean mSuppressAutoCorrectForCurrentWord;
 
     private boolean mJustRevertedACommit = false;
 
@@ -1335,8 +1339,10 @@ public final class InputLogic {
                 }
             }
             if (mWordComposer.isComposingWord()) {
+                mSuppressAutoCorrectForCurrentWord = true;
                 setComposingTextInternal(getTextWithUnderline(mWordComposer.getTypedWord()), 1);
             } else {
+                mSuppressAutoCorrectForCurrentWord = false;
                 mConnection.commitText("", 1);
             }
             updateInlineEmojiSearch();
@@ -1352,6 +1358,7 @@ public final class InputLogic {
             // the final corrected word to be learned, as learning only occurs when suggestions
             // are active.
             restartSuggestionsAfterDelete(inputTransaction);
+            mSuppressAutoCorrectForCurrentWord = true;
             return;
         }
         if (SpaceState.DOUBLE == inputTransaction.getSpaceState()) {
@@ -1458,6 +1465,9 @@ public final class InputLogic {
             unlearnWordBeingDeleted(inputTransaction.getSettingsValues());
         }
         restartSuggestionsAfterDelete(inputTransaction);
+        if (mWordComposer.isComposingWord()) {
+            mSuppressAutoCorrectForCurrentWord = true;
+        }
     }
 
     private static final long DELETE_WORDS_AFTER_MS = 2500;
@@ -2195,6 +2205,7 @@ public final class InputLogic {
     private void resetEntireInputState(final int newSelStart, final int newSelEnd,
             final boolean clearSuggestionStrip) {
         final boolean shouldFinishComposition = mWordComposer.isComposingWord();
+        mSuppressAutoCorrectForCurrentWord = false;
         resetComposingState(true /* alsoResetLastComposedWord */);
         if (clearSuggestionStrip) {
             mSuggestionStripViewAccessor.setNeutralSuggestionStrip();
@@ -2427,6 +2438,10 @@ public final class InputLogic {
         }
         SuggestedWordInfo autoCorrectionOrNull = mWordComposer.getAutoCorrectionOrNull();
         String typedWord = mWordComposer.getTypedWord();
+        if (mSuppressAutoCorrectForCurrentWord || shouldSkipAutoCorrectForWord(typedWord)) {
+            autoCorrectionOrNull = null;
+        }
+        mSuppressAutoCorrectForCurrentWord = false;
         String stringToCommit = (autoCorrectionOrNull != null) ? autoCorrectionOrNull.getWord() : typedWord;
         boolean isBatchMode = mWordComposer.isBatchMode();
         commitChosenWord(settingsValues, stringToCommit, autoCorrectionOrNull, LastComposedWord.COMMIT_TYPE_DECIDED_WORD, separator);
@@ -2449,6 +2464,23 @@ public final class InputLogic {
         }
     }
 
+    /** Never auto-correct words containing digits (e.g. "4th", "2nd") or ordinal suffixes right after a digit. */
+    private boolean shouldSkipAutoCorrectForWord(@Nullable final String word) {
+        if (TextUtils.isEmpty(word)) return false;
+        for (int i = 0; i < word.length(); i++) {
+            if (Character.isDigit(word.charAt(i))) return true;
+        }
+        final String lower = word.toLowerCase(java.util.Locale.ROOT);
+        if ("st".equals(lower) || "nd".equals(lower) || "rd".equals(lower) || "th".equals(lower)) {
+            final CharSequence before = mConnection.getTextBeforeCursor(word.length() + 1, 0);
+            if (before != null && before.length() > word.length()) {
+                final char chBefore = before.charAt(before.length() - word.length() - 1);
+                if (Character.isDigit(chBefore)) return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Commits the chosen word to the text field and saves it for later retrieval.
      *
@@ -2461,6 +2493,7 @@ public final class InputLogic {
     private void commitChosenWord(SettingsValues settingsValues, String chosenWord,
                                   @Nullable SuggestedWordInfo chosenWordInfo, int commitType, String separatorString) {
         long startTimeMillis = 0;
+        mSuppressAutoCorrectForCurrentWord = false;
         if (DebugFlags.DEBUG_ENABLED) {
             startTimeMillis = SystemClock.elapsedRealtime();
             Log.d(TAG, "commitChosenWord() : [" + chosenWord + "]");
