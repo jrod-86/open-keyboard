@@ -43,7 +43,7 @@ object Plugins {
     val apps = listOf(
         Plugin("app_chat", "💬 Chat", "Chat for fun with an AI that lives on your phone"),
         Plugin("app_tts", "🔊 TTS", "Read text out loud and make your own voices"),
-        Plugin("app_reader", "📖 Open Reader", "NaturalReader-style offline book & text reader with Kokoro & Zonos voices"),
+        Plugin("app_reader", "📖 O-Read", "Offline book & text reader with 28 Kokoro voices"),
         Plugin("app_image", "🖼️ Local Image", "Make pictures on your phone"),
         Plugin("app_sticker_maker", "✂️ Sticker maker", "Turn a photo into a sticker"),
         Plugin("app_fancy_text", "𝓕 Fancy text", "Type in 50 fancy letter styles"),

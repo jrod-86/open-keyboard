@@ -30,7 +30,7 @@ class ReaderPlaybackService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var mediaSession: MediaSession? = null
-    private var lastTitle: String = "Open Reader"
+    private var lastTitle: String = "O-Read"
     private var lastSubtitle: String = "Reading aloud"
     private var lastThumb: String = ""
     private var lastPlaying: Boolean = true
@@ -75,8 +75,8 @@ class ReaderPlaybackService : Service() {
             }
         }
 
-        lastTitle = intent?.getStringExtra(EXTRA_TITLE)?.ifBlank { "Open Reader" } ?: lastTitle
-        lastSubtitle = intent?.getStringExtra(EXTRA_SUBTITLE)?.ifBlank { "Open Reader" } ?: lastSubtitle
+        lastTitle = intent?.getStringExtra(EXTRA_TITLE)?.ifBlank { "O-Read" } ?: lastTitle
+        lastSubtitle = intent?.getStringExtra(EXTRA_SUBTITLE)?.ifBlank { "O-Read" } ?: lastSubtitle
         lastThumb = intent?.getStringExtra(EXTRA_THUMB).orEmpty()
         lastPlaying = intent?.getBooleanExtra(EXTRA_PLAYING, true) ?: true
 
@@ -122,7 +122,7 @@ class ReaderPlaybackService : Service() {
         val meta = MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, lastTitle)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, lastSubtitle)
-            .putString(MediaMetadata.METADATA_KEY_ALBUM, "Open Reader")
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, "O-Read")
         if (lastThumb.isNotBlank()) {
             val f = File(lastThumb)
             if (f.isFile) {
@@ -242,7 +242,7 @@ class ReaderPlaybackService : Service() {
         fun start(
             ctx: Context,
             bookTitle: String,
-            subtitle: String = "Open Reader",
+            subtitle: String = "O-Read",
             playing: Boolean = true,
             thumbPath: String = "",
         ) {

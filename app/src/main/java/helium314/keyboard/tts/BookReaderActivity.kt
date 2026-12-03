@@ -1736,8 +1736,8 @@ private fun LibraryScreen(
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        // Top header: centered "Library <count>", right search + voice icon
-        Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+        // Top header: O-Read brand top-left + Library <count> on the right (test 424, Jarrod)
+        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
             if (searching) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
@@ -1748,26 +1748,22 @@ private fun LibraryScreen(
                     TextButton({ searching = false; query = "" }) { Text("Cancel", color = accent) }
                 }
             } else {
-                Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.Bottom) {
-                    Text("Library", fontSize = 24.sp, fontWeight = FontWeight.Normal, color = Color.White)
-                    if (books.isNotEmpty()) {
-                        Spacer(Modifier.width(7.dp))
-                        Text("${books.size}", fontSize = 13.sp, color = dim, modifier = Modifier.padding(bottom = 3.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("O-", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = accent)
+                        Text("Read", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     }
-                }
-                Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(
-                        Modifier.size(34.dp).clip(CircleShape)
-                            .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                            .clickable { searching = true },
-                        contentAlignment = Alignment.Center,
-                    ) { Text("🔍", fontSize = 14.sp) }
-                    Box(
-                        Modifier.clip(RoundedCornerShape(8.dp))
-                            .background(accent.copy(alpha = 0.16f))
-                            .clickable(onClick = onVoiceClick)
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
-                    ) { Text(selectedVoice.flag, fontSize = 15.sp) }
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text("Library", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = Color.White.copy(alpha = 0.90f))
+                        if (books.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            Text("${books.size}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = accent, modifier = Modifier.padding(bottom = 2.dp))
+                        }
+                    }
                 }
             }
         }
@@ -1824,7 +1820,7 @@ private fun LibraryScreen(
             }
         }
 
-        // Bottom bar (NaturalReader style: Quick paste | Blue + circle | Voices)
+        // Bottom bar: Search | Quick paste | Blue + circle | Voices (single voice button, test 424)
         HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
         Row(
             Modifier.fillMaxWidth().background(Color(0xFF232323)).padding(vertical = 10.dp),
@@ -1832,9 +1828,13 @@ private fun LibraryScreen(
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
             Box(
-                Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onQuickPasteClick).padding(horizontal = 18.dp, vertical = 6.dp),
+                Modifier.clip(RoundedCornerShape(12.dp)).clickable { searching = !searching; if (!searching) query = "" }.padding(horizontal = 14.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
-            ) { Text("📋", fontSize = 22.sp) }
+            ) { Text("🔍", fontSize = 20.sp) }
+            Box(
+                Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onQuickPasteClick).padding(horizontal = 14.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) { Text("📋", fontSize = 21.sp) }
             Box(
                 Modifier.size(44.dp).clip(CircleShape)
                     .border(2.5.dp, accent, CircleShape)

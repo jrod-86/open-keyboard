@@ -551,7 +551,7 @@ object KeyboardMenu {
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
             },
-            Item("Open Reader", ownIcon(R.drawable.ic_menu_reader), plugin = "app_reader", idOverride = "open reader") {
+            Item("O-Read", ownIcon(R.drawable.ic_menu_reader), plugin = "app_reader", idOverride = "open reader") {
                 var c: Context? = context
                 while (c is android.content.ContextWrapper && c !is LatinIME) c = c.baseContext
                 val ic = (c as? LatinIME)?.currentInputConnection
