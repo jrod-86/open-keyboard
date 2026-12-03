@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -206,7 +207,7 @@ private fun readerFontFamily(key: String): FontFamily = when (key) {
     else -> FontFamily.SansSerif
 }
 
-/** Voice selection descriptor for Open Reader (all 28 English Kokoro voices, graded best to worst). */
+/** Voice selection descriptor for O-Read (all 27 English Kokoro voices, graded highest to lowest). */
 private data class ReaderVoice(
     val id: String,
     val name: String,
@@ -1550,101 +1551,211 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
         )
     }
 
-    // ---- VOICE PICKER DIALOG (ALL 28 KOKORO VOICES, BEST -> WORST) ----
+    // ---- VOICE PICKER SHEET (2 COLUMNS: MALES LEFT, FEMALES RIGHT, A+ -> C-) ----
     if (showVoicePicker) {
-        AlertDialog(
+        val voiceSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val maleVoices = remember(kokoroList) { kokoroList.filter { !it.female } }
+        val femaleVoices = remember(kokoroList) { kokoroList.filter { it.female } }
+        val rowCount = maxOf(maleVoices.size, femaleVoices.size)
+        val selectVoice: (ReaderVoice) -> Unit = { v ->
+            selectedVoice = v
+            prefs.edit().putString("voice_id", v.id).apply()
+            showVoicePicker = false
+            if (playing) startReadingFrom(chapterIdx, paraIdx, v, speed)
+        }
+        ModalBottomSheet(
             onDismissRequest = { if (downloadingEngine == null) showVoicePicker = false },
-            title = {
-                Column {
-                    Text("Voices (best → worst)", fontWeight = FontWeight.Bold, fontSize = 19.sp)
-                    Spacer(Modifier.height(4.dp))
-                    Text("⚡ ${kokoroList.size} offline Kokoro voices · fast, cool & low battery", fontSize = 12.sp, color = accent)
+            sheetState = voiceSheetState,
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp)
+                    .padding(bottom = 14.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Voices (A+ → C-)", fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                        Text(
+                            "⚡ ${kokoroList.size} offline Kokoro voices · highest to lowest",
+                            fontSize = 12.sp,
+                            color = accent,
+                        )
+                    }
+                    TextButton(
+                        onClick = { if (downloadingEngine == null) showVoicePicker = false },
+                        enabled = downloadingEngine == null,
+                    ) { Text("Done") }
                 }
-            },
-            text = {
-                Column(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
-                    if (!kokoroReady) {
-                        val sizeMb = KokoroTts.TOTAL_BYTES / 1_048_576L
-                        Column(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                                .background(accent.copy(alpha = 0.10f)).padding(12.dp)
-                        ) {
-                            if (downloadingEngine != null) {
-                                Text("Downloading Kokoro voices… ${(downloadProgress * 100).toInt()}%", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                Spacer(Modifier.height(6.dp))
-                                LinearProgressIndicator(progress = { downloadProgress }, Modifier.fillMaxWidth(), color = accent)
-                            } else {
-                                Text("Kokoro voices aren't downloaded yet (~$sizeMb MB, one-time, 100% offline).", fontSize = 13.sp)
-                                Spacer(Modifier.height(8.dp))
-                                Button(
-                                    onClick = {
-                                        downloadingEngine = TextToSpeechActivity.KOKORO; downloadProgress = 0f
-                                        scope.launch {
-                                            val err = withContext(Dispatchers.IO) {
-                                                runCatching { KokoroTts.download(ctx, { false }) { p -> downloadProgress = p } }.exceptionOrNull()
-                                            }
-                                            downloadingEngine = null
-                                            kokoroReady = KokoroTts.installed(ctx)
-                                            if (err != null) Toast.makeText(ctx, err.message ?: "Download failed", Toast.LENGTH_LONG).show()
+
+                if (!kokoroReady) {
+                    Spacer(Modifier.height(8.dp))
+                    val sizeMb = KokoroTts.TOTAL_BYTES / 1_048_576L
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            .background(accent.copy(alpha = 0.10f)).padding(12.dp)
+                    ) {
+                        if (downloadingEngine != null) {
+                            Text("Downloading Kokoro voices… ${(downloadProgress * 100).toInt()}%", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Spacer(Modifier.height(6.dp))
+                            LinearProgressIndicator(progress = { downloadProgress }, Modifier.fillMaxWidth(), color = accent)
+                        } else {
+                            Text("Kokoro voices aren't downloaded yet (~$sizeMb MB, one-time, 100% offline).", fontSize = 13.sp)
+                            Spacer(Modifier.height(8.dp))
+                            Button(
+                                onClick = {
+                                    downloadingEngine = TextToSpeechActivity.KOKORO; downloadProgress = 0f
+                                    scope.launch {
+                                        val err = withContext(Dispatchers.IO) {
+                                            runCatching { KokoroTts.download(ctx, { false }) { p -> downloadProgress = p } }.exceptionOrNull()
                                         }
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = accent),
-                                ) { Text("Download (~$sizeMb MB)") }
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    LazyColumn(Modifier.weight(1f, fill = false)) {
-                        itemsIndexed(kokoroList) { _, v ->
-                            val isSel = v.id == selectedVoice.id
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isSel) accent.copy(alpha = 0.16f) else Color.Transparent)
-                                    .clickable {
-                                        selectedVoice = v
-                                        prefs.edit().putString("voice_id", v.id).apply()
-                                        showVoicePicker = false
-                                        if (playing) startReadingFrom(chapterIdx, paraIdx, v, speed)
+                                        downloadingEngine = null
+                                        kokoroReady = KokoroTts.installed(ctx)
+                                        if (err != null) Toast.makeText(ctx, err.message ?: "Download failed", Toast.LENGTH_LONG).show()
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Box(
-                                    Modifier.clip(RoundedCornerShape(6.dp))
-                                        .background(if (isSel) accent else MaterialTheme.colorScheme.surfaceVariant)
-                                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        v.rankLabel,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isSel) Color.White else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
-                                    )
-                                }
-                                Spacer(Modifier.width(10.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        "${v.flag} ${v.name}",
-                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.SemiBold,
-                                        fontSize = 15.sp,
-                                    )
-                                    Text(
-                                        v.about,
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                if (isSel) Text("✓", color = accent, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = accent),
+                            ) { Text("Download (~$sizeMb MB)") }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                // Two-column headers: Male on the left, Female on the right
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "Male (${maleVoices.size})",
+                        Modifier.weight(1f).padding(horizontal = 6.dp),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                    )
+                    Text(
+                        "Female (${femaleVoices.size})",
+                        Modifier.weight(1f).padding(horizontal = 6.dp),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+
+                LazyColumn(
+                    Modifier.fillMaxWidth().heightIn(max = 520.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(rowCount) { idx ->
+                        val male = maleVoices.getOrNull(idx)
+                        val female = femaleVoices.getOrNull(idx)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (male != null) {
+                                VoicePickerCell(
+                                    voice = male,
+                                    selected = male.id == selectedVoice.id,
+                                    accent = accent,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { selectVoice(male) },
+                                )
+                            } else {
+                                Spacer(Modifier.weight(1f))
+                            }
+                            if (female != null) {
+                                VoicePickerCell(
+                                    voice = female,
+                                    selected = female.id == selectedVoice.id,
+                                    accent = accent,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { selectVoice(female) },
+                                )
+                            } else {
+                                Spacer(Modifier.weight(1f))
                             }
                         }
                     }
                 }
-            },
-            confirmButton = { TextButton({ if (downloadingEngine == null) showVoicePicker = false }) { Text("Done") } },
-        )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoicePickerCell(
+    voice: ReaderVoice,
+    selected: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val badgeBg = when {
+        selected -> accent
+        voice.rankLabel.startsWith("A") -> Color(0xFF2E7D32).copy(alpha = 0.20f)
+        voice.rankLabel.startsWith("B") -> Color(0xFF1565C0).copy(alpha = 0.18f)
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val badgeFg = when {
+        selected -> Color.White
+        voice.rankLabel.startsWith("A") -> Color(0xFF2E7D32)
+        voice.rankLabel.startsWith("B") -> Color(0xFF1976D2)
+        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+    }
+    Row(
+        modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                if (selected) accent.copy(alpha = 0.18f)
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .widthIn(min = 28.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(badgeBg)
+                .padding(horizontal = 5.dp, vertical = 3.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                voice.rankLabel,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = badgeFg,
+                maxLines = 1,
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                "${voice.flag} ${voice.name}",
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                fontSize = 13.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                voice.about,
+                fontSize = 10.5.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (selected) {
+            Spacer(Modifier.width(3.dp))
+            Text("✓", color = accent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        }
     }
 }
 
