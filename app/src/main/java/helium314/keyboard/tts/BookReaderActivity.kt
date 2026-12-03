@@ -129,6 +129,12 @@ class BookReaderActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Request notification permission on Android 13+ so the lock-screen media player card shows up (test 421, Jarrod)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 421) }
+        }
         val incomingText = intent.getStringExtra(EXTRA_TEXT)?.trim().orEmpty()
         setContent {
             // NaturalReader-inspired dark charcoal & sky-blue theme (test 406, Jarrod)
@@ -782,8 +788,16 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
         chapterIdx = chI
         paraIdx = pI.coerceIn(0, ch.paragraphs.lastIndex)
         playing = true
-        activeBook?.let { BookReaderStore.updateProgress(ctx, it.id, chI, paraIdx) }
-        if (backgroundPlay) ReaderPlaybackService.start(ctx, activeBook?.title ?: "Open Reader")
+        activeBook?.let { b ->
+            BookReaderStore.updateProgress(ctx, b.id, chI, paraIdx)
+            ReaderPlaybackService.start(
+                ctx = ctx,
+                bookTitle = b.title,
+                subtitle = "${voice.name} · Section ${paraIdx + 1}/${ch.paragraphs.size}",
+                playing = true,
+                thumbPath = b.thumbPath,
+            )
+        }
         speaker.start(
             ctx = ctx,
             paragraphs = ch.paragraphs,
@@ -830,26 +844,69 @@ private fun OpenReaderApp(speaker: ReaderSpeaker, accent: Color, incomingText: S
         )
     }
 
-    fun pauseReading() {
+    fun pauseReading(keepLockScreenCard: Boolean = false) {
         speaker.stop()
-        ReaderPlaybackService.stop(ctx)
         playing = false
         busyText = null
         currentWordIdx = -1
+        val b = activeBook
+        if (keepLockScreenCard && backgroundPlay && b != null) {
+            val total = chapters.getOrNull(chapterIdx)?.paragraphs?.size ?: 1
+            ReaderPlaybackService.start(
+                ctx = ctx,
+                bookTitle = b.title,
+                subtitle = "${selectedVoice.name} · Paused (${paraIdx + 1}/$total)",
+                playing = false,
+                thumbPath = b.thumbPath,
+            )
+        } else {
+            ReaderPlaybackService.stop(ctx)
+        }
     }
 
     DisposableEffect(ctx) {
-        ReaderPlaybackService.onStopRequested = { scope.launch(Dispatchers.Main) { pauseReading() } }
+        ReaderPlaybackService.onStopRequested = { scope.launch(Dispatchers.Main) { pauseReading(keepLockScreenCard = false) } }
+        ReaderPlaybackService.onTogglePlayRequested = { wantPlay ->
+            scope.launch(Dispatchers.Main) {
+                if (wantPlay) {
+                    if (!playing && activeBook != null) startReadingFrom(chapterIdx, paraIdx)
+                } else {
+                    if (playing) pauseReading(keepLockScreenCard = true)
+                }
+            }
+        }
+        ReaderPlaybackService.onPrevRequested = {
+            scope.launch(Dispatchers.Main) {
+                val b = activeBook ?: return@launch
+                val target = (paraIdx - 1).coerceAtLeast(0)
+                paraIdx = target
+                BookReaderStore.updateProgress(ctx, b.id, chapterIdx, target)
+                startReadingFrom(chapterIdx, target)
+            }
+        }
+        ReaderPlaybackService.onNextRequested = {
+            scope.launch(Dispatchers.Main) {
+                val b = activeBook ?: return@launch
+                val ch = chapters.getOrNull(chapterIdx) ?: return@launch
+                val target = (paraIdx + 1).coerceAtMost((ch.paragraphs.size - 1).coerceAtLeast(0))
+                paraIdx = target
+                BookReaderStore.updateProgress(ctx, b.id, chapterIdx, target)
+                startReadingFrom(chapterIdx, target)
+            }
+        }
         val owner = ctx as? LifecycleOwner
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP && playing && !backgroundPlay) {
-                pauseReading()
+                pauseReading(keepLockScreenCard = false)
             }
         }
         owner?.lifecycle?.addObserver(obs)
         onDispose {
             owner?.lifecycle?.removeObserver(obs)
             ReaderPlaybackService.onStopRequested = null
+            ReaderPlaybackService.onTogglePlayRequested = null
+            ReaderPlaybackService.onPrevRequested = null
+            ReaderPlaybackService.onNextRequested = null
             speaker.stop()
             ReaderPlaybackService.stop(ctx)
         }
