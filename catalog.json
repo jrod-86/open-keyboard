@@ -168,6 +168,42 @@
       "version": 1,
       "whatsapp": "little-wizard-pro-wa.zip",
       "preview": "little-wizard-pro-preview.webp"
+    },
+    {
+      "id": "yeti",
+      "name": "Yeti",
+      "author": "jrod",
+      "license": "CC0",
+      "source": "https://github.com/jrod-86/open-keyboard",
+      "credit": "",
+      "count": 50,
+      "featured": true,
+      "tier": "free",
+      "icon": "yeti-icon.png",
+      "zip": "yeti.zip",
+      "alt": "yeti-alt/",
+      "size": 51282786,
+      "version": 1,
+      "whatsapp": "yeti-wa.zip",
+      "preview": "yeti-preview.webp"
+    },
+    {
+      "id": "yeti-pro",
+      "name": "Yeti Pro",
+      "author": "jrod",
+      "license": "CC0",
+      "source": "https://github.com/jrod-86/open-keyboard",
+      "credit": "Top Meme Gags, Swagger, Action & Holiday Specials",
+      "count": 50,
+      "featured": true,
+      "tier": "pro",
+      "icon": "yeti-pro-icon.png",
+      "zip": "yeti-pro.zip",
+      "alt": "yeti-alt/",
+      "size": 51343862,
+      "version": 1,
+      "whatsapp": "yeti-pro-wa.zip",
+      "preview": "yeti-pro-preview.webp"
     }
   ]
 }
