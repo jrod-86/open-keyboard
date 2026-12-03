@@ -181,16 +181,17 @@ internal fun ThemeBackground(id: Int, modifier: Modifier = Modifier, dim: Float 
     // Test 438 (Jarrod battery fix): run animated theme backgrounds at 20 fps (instead of 120 Hz rememberInfiniteTransition)
     // and pause completely when Open Waves is backgrounded or screen is off (~85% less GPU/CPU power!).
     val visible = MusicState.visibleState.value
-    var tsec by remember(id) { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    val tsecState = remember(id) { androidx.compose.runtime.mutableFloatStateOf(0f) }
     androidx.compose.runtime.LaunchedEffect(id, visible, preview) {
         if (!visible && !preview) return@LaunchedEffect
         val t0 = System.nanoTime()
-        val s0 = tsec
+        val s0 = tsecState.floatValue
         while (true) {
-            tsec = (s0 + (System.nanoTime() - t0) / 1e9f) % 3600f
+            tsecState.floatValue = (s0 + (System.nanoTime() - t0) / 1e9f) % 3600f
             kotlinx.coroutines.delay(50) // 20 fps cap
         }
     }
+    val tsec = tsecState.floatValue
     val p = (tsec / 16f) % 1f
     val q = 0.5f + 0.5f * kotlin.math.sin(tsec * (PI.toFloat() / 5f))
     val stars = remember { val r = java.util.Random(11); List(90) { floatArrayOf(r.nextFloat(), r.nextFloat(), 0.6f + r.nextFloat() * 2.2f, r.nextFloat()) } }
