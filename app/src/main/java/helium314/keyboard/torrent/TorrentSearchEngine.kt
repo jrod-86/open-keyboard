@@ -7,6 +7,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
@@ -65,70 +66,75 @@ object TorrentSearchEngine {
         val jobs = coroutineScope {
             val tasks = mutableListOf(
                 async {
-                    if (settings.enableInternetArchive) runCatching { searchInternetArchive(q, category, sort) }.getOrDefault(emptyList())
+                    if (settings.enableInternetArchive) withTimeoutOrNull(6500L) { runCatching { searchInternetArchive(q, category, sort) }.getOrDefault(emptyList()) }.orEmpty()
                     else emptyList()
                 },
                 async {
+                    if (settings.enableInternetArchive && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
+                        withTimeoutOrNull(6500L) { runCatching { searchOpenLibrary(q) }.getOrDefault(emptyList()) }.orEmpty()
+                    } else emptyList()
+                },
+                async {
                     if (settings.enableLibriVox && (category == SearchCategory.ALL || category == SearchCategory.AUDIOBOOKS || category == SearchCategory.BOOKS)) {
-                        runCatching { searchLibriVox(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchLibriVox(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableGutenberg && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
-                        runCatching { searchGutenberg(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchGutenberg(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableStandardEbooks && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
-                        runCatching { searchStandardEbooks(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchStandardEbooks(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableDoab && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
-                        runCatching { searchDoab(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchDoab(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableOpenStax && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
-                        runCatching { searchOpenStax(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchOpenStax(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableArxiv && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
-                        runCatching { searchArxiv(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchArxiv(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableLiveMusicArchive && (category == SearchCategory.ALL || category == SearchCategory.MUSIC)) {
-                        runCatching { searchLiveMusicArchive(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchLiveMusicArchive(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableAcademicTorrents && (category == SearchCategory.ALL || category == SearchCategory.BOOKS || category == SearchCategory.SOFTWARE)) {
-                        runCatching { searchAcademicTorrents(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchAcademicTorrents(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableFossTorrents && (category == SearchCategory.ALL || category == SearchCategory.SOFTWARE)) {
-                        runCatching { searchFossTorrents(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchFossTorrents(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableLinuxTracker && (category == SearchCategory.ALL || category == SearchCategory.SOFTWARE)) {
-                        runCatching { searchLinuxTracker(q) }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { searchLinuxTracker(q) }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
             )
             for (src in settings.customSources.filter { it.enabled }) {
                 tasks += async {
-                    runCatching { searchCustomTorznabOrRss(src, q, category) }.getOrDefault(emptyList())
+                    withTimeoutOrNull(6500L) { runCatching { searchCustomTorznabOrRss(src, q, category) }.getOrDefault(emptyList()) }.orEmpty()
                 }
             }
             tasks.awaitAll().flatten()
         }
 
         val deduped = jobs.distinctBy { it.downloadUrl.lowercase() }
-        sortResults(deduped, sort)
+        sortResults(deduped, sort, q)
     }
 
     /**
@@ -142,32 +148,32 @@ object TorrentSearchEngine {
         val jobs = coroutineScope {
             val tasks = mutableListOf(
                 async {
-                    if (settings.enableInternetArchive) runCatching { trendingInternetArchive(category, sort) }.getOrDefault(emptyList())
+                    if (settings.enableInternetArchive) withTimeoutOrNull(6500L) { runCatching { trendingInternetArchive(category, sort) }.getOrDefault(emptyList()) }.orEmpty()
                     else emptyList()
                 },
                 async {
                     if (settings.enableGutenberg && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
-                        runCatching { trendingGutenberg() }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { trendingGutenberg() }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableStandardEbooks && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
-                        runCatching { trendingStandardEbooks() }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { trendingStandardEbooks() }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableLiveMusicArchive && (category == SearchCategory.ALL || category == SearchCategory.MUSIC)) {
-                        runCatching { trendingLiveMusicArchive() }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { trendingLiveMusicArchive() }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableFossTorrents && (category == SearchCategory.ALL || category == SearchCategory.SOFTWARE)) {
-                        runCatching { trendingFossTorrents() }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { trendingFossTorrents() }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
                 async {
                     if (settings.enableLinuxTracker && (category == SearchCategory.ALL || category == SearchCategory.SOFTWARE)) {
-                        runCatching { trendingLinuxTracker() }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) { runCatching { trendingLinuxTracker() }.getOrDefault(emptyList()) }.orEmpty()
                     } else emptyList()
                 },
             )
@@ -175,10 +181,12 @@ object TorrentSearchEngine {
                 val u = src.url.trim()
                 if ("{query}" !in u && "t=search" !in u && "/api" !in u && "torznab" !in u.lowercase()) {
                     tasks += async {
-                        runCatching {
-                            val xml = httpGet(u) ?: return@runCatching emptyList()
-                            parseRssOrTorznab(xml, src.name, category, "").take(15)
-                        }.getOrDefault(emptyList())
+                        withTimeoutOrNull(6500L) {
+                            runCatching {
+                                val xml = httpGet(u) ?: return@runCatching emptyList()
+                                parseRssOrTorznab(xml, src.name, category, "").take(15)
+                            }.getOrDefault(emptyList())
+                        }.orEmpty()
                     }
                 }
             }
@@ -189,15 +197,32 @@ object TorrentSearchEngine {
         sortResults(deduped, sort)
     }
 
-    private fun sortResults(list: List<TorrentSearchResult>, sort: SearchSort): List<TorrentSearchResult> =
-        when (sort) {
+    private fun sortResults(
+        list: List<TorrentSearchResult>,
+        sort: SearchSort,
+        query: String = "",
+    ): List<TorrentSearchResult> {
+        val qLower = query.trim().lowercase()
+        val qWords = qLower.split(Regex("\\s+")).filter { it.length >= 3 }
+        fun relevanceTier(r: TorrentSearchResult): Int {
+            if (qLower.isEmpty()) return 0
+            val title = r.title.lowercase()
+            if (qLower in title) return 3
+            if (qWords.isNotEmpty() && qWords.all { it in title }) return 2
+            val combined = "$title ${r.creator.lowercase()}"
+            if (qWords.any { it in combined }) return 1
+            return 0
+        }
+        return when (sort) {
             SearchSort.POPULAR -> list.sortedWith(
-                compareByDescending<TorrentSearchResult> { if (it.seeders >= 0) it.seeders.toLong() * 1000L else it.downloads }
+                compareByDescending<TorrentSearchResult> { relevanceTier(it) }
+                    .thenByDescending { if (it.seeders >= 0) it.seeders.toLong() * 1000L else it.downloads }
                     .thenByDescending { it.downloads }
             )
             SearchSort.NEWEST -> list.sortedByDescending { it.dateLabel }
             SearchSort.SIZE -> list.sortedByDescending { it.sizeBytes }
         }
+    }
 
     private fun trendingInternetArchive(
         category: SearchCategory,
@@ -382,16 +407,31 @@ object TorrentSearchEngine {
             SearchCategory.SOFTWARE -> "mediatype:software"
         }
         val escaped = query.replace("\"", "")
-        val fullQuery = "($escaped) AND $mediaClause AND format:\"Archive BitTorrent\""
         val sortParam = when (sort) {
             SearchSort.POPULAR -> "downloads+desc"
             SearchSort.NEWEST -> "publicdate+desc"
             SearchSort.SIZE -> "item_size+desc"
         }
+        // Title/creator match first so exact titles (e.g. "Book of Genesis") surface right at the top
+        val titleQuery = "(title:($escaped) OR creator:($escaped)) AND $mediaClause AND format:\"Archive BitTorrent\""
+        val primary = queryInternetArchiveRaw(titleQuery, category, sortParam, 30)
+        if (primary.size >= 5) return primary
+        // Fallback to full-text search if title/creator returned few results
+        val fallbackQuery = "($escaped) AND $mediaClause AND format:\"Archive BitTorrent\""
+        return (primary + queryInternetArchiveRaw(fallbackQuery, category, sortParam, 25))
+            .distinctBy { it.downloadUrl.lowercase() }
+    }
+
+    private fun queryInternetArchiveRaw(
+        fullQuery: String,
+        category: SearchCategory,
+        sortParam: String,
+        rows: Int,
+    ): List<TorrentSearchResult> {
         val encQ = URLEncoder.encode(fullQuery, "UTF-8")
         val url = "https://archive.org/advancedsearch.php?q=$encQ" +
             "&fl[]=identifier&fl[]=title&fl[]=mediatype&fl[]=creator&fl[]=downloads&fl[]=item_size&fl[]=publicdate" +
-            "&sort[]=$sortParam&rows=30&page=1&output=json"
+            "&sort[]=$sortParam&rows=$rows&page=1&output=json"
         val body = httpGet(url) ?: return emptyList()
         val docs = JSONObject(body).optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
         val out = ArrayList<TorrentSearchResult>(docs.length())
@@ -431,35 +471,71 @@ object TorrentSearchEngine {
         return out
     }
 
-    // ---- 2. LibriVox (free public-domain audiobooks) ----
-    private fun searchLibriVox(query: String): List<TorrentSearchResult> {
-        val enc = URLEncoder.encode("^$query", "UTF-8")
-        val url = "https://librivox.org/api/feed/audiobooks/?title=$enc&format=json&limit=15"
-        val body = httpGet(url) ?: return emptyList()
-        val books = JSONObject(body).optJSONArray("books") ?: return emptyList()
-        val out = ArrayList<TorrentSearchResult>(books.length())
-        for (i in 0 until books.length()) {
-            val b = books.optJSONObject(i) ?: continue
-            val title = b.optString("title").trim()
-            val iarchive = b.optString("url_iarchive").trim()
-            val iaId = iarchive.substringAfter("/details/", "").trimEnd('/').substringBefore("?")
-            if (title.isEmpty() || iaId.isEmpty()) continue
-            val authors = b.optJSONArray("authors")?.let { arr ->
-                (0 until arr.length()).mapNotNull { idx ->
-                    val a = arr.optJSONObject(idx) ?: return@mapNotNull null
-                    "${a.optString("first_name")} ${a.optString("last_name")}".trim().takeIf { it.isNotEmpty() }
-                }.take(2).joinToString(", ")
+    // ---- 1b. Open Library (free readable/downloadable public-domain eBooks backed by Archive.org) ----
+    private fun searchOpenLibrary(query: String): List<TorrentSearchResult> {
+        val enc = URLEncoder.encode(query, "UTF-8")
+        val body = httpGet("https://openlibrary.org/search.json?q=$enc&has_fulltext=true&limit=15&fields=key,title,author_name,first_publish_year,ia,public_scan_b")
+            ?: return emptyList()
+        val docs = JSONObject(body).optJSONArray("docs") ?: return emptyList()
+        val out = ArrayList<TorrentSearchResult>(docs.length())
+        for (i in 0 until docs.length()) {
+            val d = docs.optJSONObject(i) ?: continue
+            if (!d.optBoolean("public_scan_b", false)) continue
+            val title = d.optString("title").trim()
+            val iaArr = d.optJSONArray("ia") ?: continue
+            val iaId = (0 until iaArr.length()).mapNotNull { iaArr.optString(it).trim().takeIf { s -> s.isNotEmpty() } }.firstOrNull()
+                ?: continue
+            if (title.isEmpty()) continue
+            val authors = d.optJSONArray("author_name")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotEmpty() } }.take(2).joinToString(", ")
             }.orEmpty()
-            val totalTime = b.optString("totaltime").trim()
+            val year = d.optInt("first_publish_year", 0).let { if (it > 0) it.toString() else "" }
             out += TorrentSearchResult(
-                id = "lv:$iaId",
-                title = if (totalTime.isNotEmpty()) "$title ($totalTime)" else title,
+                id = "ol:$iaId",
+                title = title,
+                source = "Open Library",
+                category = SearchCategory.BOOKS,
+                downloadUrl = "https://archive.org/download/$iaId/${iaId}_archive.torrent",
+                infoUrl = "https://openlibrary.org${d.optString("key")}",
+                dateLabel = year,
+                creator = authors,
+            )
+        }
+        return out
+    }
+
+    // ---- 2. LibriVox (free public-domain audiobooks — full title/author search via Archive.org mirror) ----
+    private fun searchLibriVox(query: String): List<TorrentSearchResult> {
+        val escaped = query.replace("\"", "")
+        val fullQuery = "(title:($escaped) OR creator:($escaped)) AND collection:librivoxaudio AND format:\"Archive BitTorrent\""
+        val encQ = URLEncoder.encode(fullQuery, "UTF-8")
+        val url = "https://archive.org/advancedsearch.php?q=$encQ" +
+            "&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=downloads&fl[]=item_size&fl[]=publicdate" +
+            "&sort[]=downloads+desc&rows=15&page=1&output=json"
+        val body = httpGet(url) ?: return emptyList()
+        val docs = JSONObject(body).optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
+        val out = ArrayList<TorrentSearchResult>(docs.length())
+        for (i in 0 until docs.length()) {
+            val d = docs.optJSONObject(i) ?: continue
+            val id = d.optString("identifier").trim()
+            val title = d.optString("title").trim()
+            if (id.isEmpty() || title.isEmpty()) continue
+            val creator = when (val c = d.opt("creator")) {
+                is String -> c
+                is org.json.JSONArray -> (0 until c.length()).mapNotNull { c.optString(it).takeIf { s -> s.isNotBlank() } }.take(2).joinToString(", ")
+                else -> ""
+            }
+            out += TorrentSearchResult(
+                id = "lv:$id",
+                title = title,
                 source = "LibriVox",
                 category = SearchCategory.AUDIOBOOKS,
-                downloadUrl = "https://archive.org/download/$iaId/${iaId}_archive.torrent",
-                infoUrl = iarchive,
-                creator = authors,
-                dateLabel = b.optString("copyright_year"),
+                downloadUrl = "https://archive.org/download/$id/${id}_archive.torrent",
+                infoUrl = "https://archive.org/details/$id",
+                sizeBytes = d.optLong("item_size", 0L),
+                downloads = d.optLong("downloads", 0L),
+                dateLabel = d.optString("publicdate").take(10),
+                creator = creator,
             )
         }
         return out
@@ -812,8 +888,8 @@ object TorrentSearchEngine {
     private fun httpGet(urlStr: String): String? {
         return try {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 9000
-                readTimeout = 12000
+                connectTimeout = 4500
+                readTimeout = 6000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", UA)
                 setRequestProperty("Accept", "application/json, application/xml, text/xml, */*")
