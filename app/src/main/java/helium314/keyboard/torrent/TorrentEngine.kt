@@ -195,6 +195,8 @@ object TorrentEngine {
             sm.start(SessionParams(pack))
             session = sm
             restoreSavedTorrents(app)
+            restoreDirectHistory(app)
+            refreshSnapshot()
             startTicker()
             Log.i(TAG, "libtorrent4j session started")
         } catch (t: Throwable) {
@@ -370,8 +372,11 @@ object TorrentEngine {
         val key = hash.lowercase()
         val direct = directItems.remove(key)
         if (direct != null) {
+            persistDirectHistory(ctx.applicationContext)
             if (deleteFiles) {
-                scope.launch { runCatching { File(direct.savePath, direct.name).delete() } }
+                scope.launch { runCatching { File(direct.savePath, direct.name).deleteRecursively() } }
+            } else {
+                markDismissedFile(ctx.applicationContext, direct.name)
             }
             refreshSnapshot()
             return
@@ -536,8 +541,140 @@ object TorrentEngine {
         }
     }
 
-    // ---- Persistence so active torrents survive restarts & Autostart ----
+    // ---- Persistence so active torrents & completed direct downloads survive restarts (test 446, Jarrod) ----
     private fun storeFile(ctx: Context) = File(ctx.filesDir, "open_torrent_queue.json")
+    private fun directHistoryFile(ctx: Context) = File(ctx.filesDir, "open_torrent_direct_history.json")
+    private fun dismissedFilesFile(ctx: Context) = File(ctx.filesDir, "open_torrent_dismissed.json")
+
+    private fun loadDismissedFiles(ctx: Context): MutableSet<String> {
+        val out = HashSet<String>()
+        runCatching {
+            val f = dismissedFilesFile(ctx)
+            if (f.exists()) {
+                val arr = JSONArray(f.readText())
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).takeIf { it.isNotBlank() }?.let { out.add(it.lowercase()) }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun markDismissedFile(ctx: Context, name: String) {
+        if (name.isBlank()) return
+        runCatching {
+            val set = loadDismissedFiles(ctx)
+            set.add(name.lowercase())
+            val arr = JSONArray()
+            set.forEach { arr.put(it) }
+            dismissedFilesFile(ctx).writeText(arr.toString())
+        }
+    }
+
+    private fun unmarkDismissedFile(ctx: Context, name: String) {
+        if (name.isBlank()) return
+        runCatching {
+            val set = loadDismissedFiles(ctx)
+            if (set.remove(name.lowercase())) {
+                val arr = JSONArray()
+                set.forEach { arr.put(it) }
+                dismissedFilesFile(ctx).writeText(arr.toString())
+            }
+        }
+    }
+
+    @Synchronized
+    private fun persistDirectHistory(ctx: Context) {
+        runCatching {
+            val arr = JSONArray()
+            for (item in directItems.values) {
+                if (!item.isFinished) continue
+                arr.put(JSONObject().apply {
+                    put("hash", item.hash)
+                    put("name", item.name)
+                    put("savePath", item.savePath)
+                    put("size", item.totalDoneBytes)
+                })
+            }
+            directHistoryFile(ctx).writeText(arr.toString())
+        }
+    }
+
+    private fun restoreDirectHistory(ctx: Context) {
+        val knownNames = HashSet<String>()
+        // 1. Restore saved direct downloads whose files still exist on disk
+        runCatching {
+            val f = directHistoryFile(ctx)
+            if (f.exists()) {
+                val arr = JSONArray(f.readText())
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val hash = o.optString("hash").lowercase()
+                    val name = o.optString("name")
+                    val savePath = o.optString("savePath")
+                    if (hash.isEmpty() || name.isEmpty() || savePath.isEmpty()) continue
+                    val target = File(savePath, name)
+                    if (!target.exists()) continue
+                    val size = if (target.isFile) target.length() else o.optLong("size", 0L)
+                    directItems[hash] = TorrentItem(
+                        hash = hash,
+                        name = name,
+                        savePath = savePath,
+                        progress = 1f,
+                        downloadRateBps = 0L,
+                        uploadRateBps = 0L,
+                        totalDoneBytes = size,
+                        totalWantedBytes = size,
+                        seeds = 1,
+                        peers = 1,
+                        stateLabel = "Completed",
+                        isPaused = false,
+                        isFinished = true,
+                        isSequential = false,
+                    )
+                    knownNames.add(name.lowercase())
+                }
+            }
+        }
+        // 2. Also surface any previously downloaded files sitting in Downloads/OpenTorrent/ unless user removed them
+        runCatching {
+            val saveDir = TorrentPrefs.downloadDir(ctx)
+            val dismissed = loadDismissedFiles(ctx)
+            val torrentNames = HashSet<String>()
+            val sm = session
+            if (sm != null) {
+                for (sha1 in trackedHashes.values) {
+                    runCatching { sm.find(sha1)?.name?.lowercase() }?.getOrNull()?.let { torrentNames.add(it) }
+                }
+            }
+            saveDir.listFiles()?.forEach { file ->
+                val lname = file.name.lowercase()
+                if (file.name.startsWith(".")) return@forEach
+                if (lname in knownNames || lname in dismissed || lname in torrentNames) return@forEach
+                val size = if (file.isFile) file.length() else file.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                if (size <= 0L) return@forEach
+                val hash = "disk_${file.absolutePath.hashCode().toUInt().toString(16)}"
+                directItems[hash] = TorrentItem(
+                    hash = hash,
+                    name = file.name,
+                    savePath = saveDir.absolutePath,
+                    progress = 1f,
+                    downloadRateBps = 0L,
+                    uploadRateBps = 0L,
+                    totalDoneBytes = size,
+                    totalWantedBytes = size,
+                    seeds = 1,
+                    peers = 1,
+                    stateLabel = "Completed",
+                    isPaused = false,
+                    isFinished = true,
+                    isSequential = false,
+                )
+                knownNames.add(lname)
+            }
+            if (directItems.isNotEmpty()) persistDirectHistory(ctx)
+        }
+    }
 
     private fun persistEntry(ctx: Context, kind: String, value: String, title: String, hash: String = "") {
         runCatching {
@@ -754,6 +891,8 @@ object TorrentEngine {
                 stateLabel = "Completed",
                 isFinished = true,
             )
+            unmarkDismissedFile(app, fileName)
+            persistDirectHistory(app)
             refreshSnapshot()
             return "Downloaded $fileName"
         } finally {
