@@ -1108,6 +1108,9 @@ private fun TorrentDownloadCard(
         val isBookDownload = remember(item.savePath, item.name, item.isFinished) {
             item.isFinished && findReadableBookFile(item) != null
         }
+        val isAudioDownload = remember(item.savePath, item.name, item.isFinished) {
+            item.isFinished && !isBookDownload && findAudiobookPath(item) != null
+        }
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1128,9 +1131,9 @@ private fun TorrentDownloadCard(
                         onClick = { TorrentEngine.toggleSequential(item.hash) },
                     )
                 }
-                if (isBookDownload) {
+                if (isBookDownload || isAudioDownload) {
                     SmallChipButton(
-                        label = "📖 Open Read",
+                        label = if (isAudioDownload) "🎧 Open Read" else "📖 Open Read",
                         active = true,
                         accent = accent,
                         onClick = onSendToOpenRead,
@@ -1174,6 +1177,7 @@ private fun SmallChipButton(label: String, active: Boolean, accent: Color, onCli
 }
 
 private val BOOK_EXTENSIONS = setOf("epub", "pdf", "txt", "docx", "md", "html", "htm", "rtf")
+private val AUDIOBOOK_EXTENSIONS = setOf("m4b", "mp3", "m4a", "ogg", "opus", "wav", "flac", "aac")
 
 private fun findReadableBookFile(item: TorrentItem): File? {
     val root = File(item.savePath, item.name)
@@ -1195,21 +1199,44 @@ private fun findReadableBookFile(item: TorrentItem): File? {
     }
 }
 
+private fun findAudiobookPath(item: TorrentItem): File? {
+    val root = File(item.savePath, item.name)
+    return when {
+        root.isFile && root.extension.lowercase() in AUDIOBOOK_EXTENSIONS -> root
+        root.isDirectory && root.walkTopDown().any { it.isFile && it.extension.lowercase() in AUDIOBOOK_EXTENSIONS } -> root
+        else -> null
+    }
+}
+
 private fun sendToOpenRead(ctx: Context, item: TorrentItem) {
     val bookFile = findReadableBookFile(item)
-    if (bookFile == null) {
-        Toast.makeText(ctx, "No EPUB / PDF / TXT book file found in this download", Toast.LENGTH_SHORT).show()
+    if (bookFile != null) {
+        runCatching {
+            ctx.startActivity(
+                Intent(ctx, helium314.keyboard.tts.BookReaderActivity::class.java)
+                    .putExtra(helium314.keyboard.tts.BookReaderActivity.EXTRA_FILE_PATH, bookFile.absolutePath)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.onFailure {
+            Toast.makeText(ctx, "Couldn't open in Open Read: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
         return
     }
-    runCatching {
-        ctx.startActivity(
-            Intent(ctx, helium314.keyboard.tts.BookReaderActivity::class.java)
-                .putExtra(helium314.keyboard.tts.BookReaderActivity.EXTRA_FILE_PATH, bookFile.absolutePath)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }.onFailure {
-        Toast.makeText(ctx, "Couldn't open in Open Read: ${it.message}", Toast.LENGTH_SHORT).show()
+    val audioPath = findAudiobookPath(item)
+    if (audioPath != null) {
+        runCatching {
+            ctx.startActivity(
+                Intent(ctx, helium314.keyboard.tts.BookReaderActivity::class.java)
+                    .putExtra(helium314.keyboard.tts.BookReaderActivity.EXTRA_AUDIOBOOK_PATH, audioPath.absolutePath)
+                    .putExtra(helium314.keyboard.tts.BookReaderActivity.EXTRA_AUDIOBOOK_TITLE, item.name)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.onFailure {
+            Toast.makeText(ctx, "Couldn't open audiobook in Open Read: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+        return
     }
+    Toast.makeText(ctx, "No eBook or audiobook file found in this download", Toast.LENGTH_SHORT).show()
 }
 
 private fun openDownloadedItem(ctx: Context, item: TorrentItem) {

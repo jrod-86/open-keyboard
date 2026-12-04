@@ -613,3 +613,168 @@ object BookReaderStore {
         return out
     }
 }
+
+// =========================================================================
+// OPEN READ — SAVED AUDIOBOOKS STORE (test 445, Jarrod)
+// =========================================================================
+data class SavedAudiobook(
+    val id: String,
+    val title: String,
+    val author: String = "",
+    val filePaths: List<String>,
+    val trackIndex: Int = 0,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val addedAt: Long = System.currentTimeMillis(),
+)
+
+object AudiobookStore {
+    val AUDIO_EXTENSIONS = setOf("m4b", "mp3", "m4a", "ogg", "opus", "wav", "flac", "aac")
+
+    private fun rootDir(ctx: Context): File = File(ctx.filesDir, "open_audiobooks").apply { mkdirs() }
+    private fun indexFile(ctx: Context): File = File(rootDir(ctx), "index.json")
+
+    @Synchronized
+    fun list(ctx: Context): List<SavedAudiobook> {
+        val f = indexFile(ctx)
+        if (!f.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(f.readText())
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val pathsArr = o.optJSONArray("filePaths") ?: JSONArray()
+                val paths = (0 until pathsArr.length()).mapNotNull { j ->
+                    pathsArr.optString(j).takeIf { it.isNotBlank() && File(it).exists() }
+                }
+                if (paths.isEmpty()) return@mapNotNull null
+                SavedAudiobook(
+                    id = o.optString("id"),
+                    title = o.optString("title", "Audiobook"),
+                    author = o.optString("author", ""),
+                    filePaths = paths,
+                    trackIndex = o.optInt("trackIndex", 0).coerceIn(0, paths.lastIndex),
+                    positionMs = o.optLong("positionMs", 0L).coerceAtLeast(0L),
+                    durationMs = o.optLong("durationMs", 0L).coerceAtLeast(0L),
+                    addedAt = o.optLong("addedAt", System.currentTimeMillis()),
+                )
+            }.sortedByDescending { it.addedAt }
+        }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    private fun writeAll(ctx: Context, items: List<SavedAudiobook>) {
+        val arr = JSONArray()
+        for (b in items) {
+            arr.put(JSONObject().apply {
+                put("id", b.id)
+                put("title", b.title)
+                put("author", b.author)
+                put("filePaths", JSONArray(b.filePaths))
+                put("trackIndex", b.trackIndex)
+                put("positionMs", b.positionMs)
+                put("durationMs", b.durationMs)
+                put("addedAt", b.addedAt)
+            })
+        }
+        indexFile(ctx).writeText(arr.toString())
+    }
+
+    fun importPath(ctx: Context, rawPath: String, titleHint: String = ""): SavedAudiobook {
+        val target = File(rawPath)
+        require(target.exists()) { "Audio file not found" }
+        val files = when {
+            target.isFile && target.extension.lowercase() in AUDIO_EXTENSIONS -> listOf(target)
+            target.isDirectory -> target.walkTopDown()
+                .filter { it.isFile && it.extension.lowercase() in AUDIO_EXTENSIONS }
+                .sortedBy { it.name.lowercase() }
+                .toList()
+            else -> emptyList()
+        }
+        require(files.isNotEmpty()) { "No playable audio files found (M4B, MP3, M4A, OGG, OPUS)" }
+
+        val paths = files.map { it.absolutePath }
+        val existing = list(ctx)
+        existing.firstOrNull { it.filePaths.firstOrNull() == paths.first() }?.let { return it }
+
+        val (metaTitle, metaAuthor, firstDur) = probeAudioMeta(files.first())
+        val fallbackName = (titleHint.ifBlank {
+            if (target.isDirectory) target.name else target.nameWithoutExtension
+        }).replace('_', ' ').trim()
+        val finalTitle = if (files.size > 1) fallbackName.ifBlank { metaTitle } else metaTitle.ifBlank { fallbackName }
+
+        val book = SavedAudiobook(
+            id = "ab_${System.currentTimeMillis()}_${(Math.random() * 10000).toInt()}",
+            title = finalTitle.ifBlank { "Audiobook" },
+            author = metaAuthor,
+            filePaths = paths,
+            durationMs = firstDur,
+        )
+        writeAll(ctx, listOf(book) + existing)
+        return book
+    }
+
+    fun importUri(ctx: Context, uri: Uri): SavedAudiobook {
+        var displayName = "audiobook.mp3"
+        runCatching {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) displayName = c.getString(0) ?: displayName
+            }
+        }
+        val id = "ab_${System.currentTimeMillis()}_${(Math.random() * 10000).toInt()}"
+        val destDir = File(rootDir(ctx), id).apply { mkdirs() }
+        val safeName = displayName.replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { "audiobook.mp3" }
+        val dest = File(destDir, safeName)
+        ctx.contentResolver.openInputStream(uri)?.use { inp ->
+            FileOutputStream(dest).use { out -> inp.copyTo(out) }
+        } ?: error("Could not read selected audio file")
+
+        val (metaTitle, metaAuthor, dur) = probeAudioMeta(dest)
+        val book = SavedAudiobook(
+            id = id,
+            title = metaTitle.ifBlank { dest.nameWithoutExtension.replace('_', ' ').trim() }.ifBlank { "Audiobook" },
+            author = metaAuthor,
+            filePaths = listOf(dest.absolutePath),
+            durationMs = dur,
+        )
+        writeAll(ctx, listOf(book) + list(ctx))
+        return book
+    }
+
+    @Synchronized
+    fun saveProgress(ctx: Context, id: String, trackIndex: Int, positionMs: Long, durationMs: Long) {
+        val all = list(ctx).map { b ->
+            if (b.id == id) b.copy(
+                trackIndex = trackIndex.coerceIn(0, b.filePaths.lastIndex),
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = if (durationMs > 0L) durationMs else b.durationMs,
+            ) else b
+        }
+        writeAll(ctx, all)
+    }
+
+    @Synchronized
+    fun delete(ctx: Context, id: String) {
+        val all = list(ctx)
+        writeAll(ctx, all.filterNot { it.id == id })
+        // Only remove copied app-private folder if we created one
+        val privDir = File(rootDir(ctx), id)
+        if (privDir.exists()) privDir.deleteRecursively()
+    }
+
+    private fun probeAudioMeta(file: File): Triple<String, String, Long> {
+        val mmr = android.media.MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(file.absolutePath)
+            val title = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim().orEmpty()
+            val author = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim().orEmpty()
+            val dur = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            Triple(title, author, dur)
+        } catch (_: Throwable) {
+            Triple("", "", 0L)
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+}

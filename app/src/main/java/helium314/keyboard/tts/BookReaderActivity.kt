@@ -78,6 +78,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -131,12 +132,16 @@ class BookReaderActivity : ComponentActivity() {
     companion object {
         const val EXTRA_TEXT = "text"
         const val EXTRA_FILE_PATH = "file_path"
+        const val EXTRA_AUDIOBOOK_PATH = "audiobook_path"
+        const val EXTRA_AUDIOBOOK_TITLE = "audiobook_title"
         private const val PREFS = "open_reader"
         private val SPEEDS = listOf(0.75f, 0.9f, 1.0f, 1.15f, 1.3f, 1.5f, 1.75f, 2.0f)
     }
 
     private val speaker = ReaderSpeaker()
     private var incomingFilePath by mutableStateOf("")
+    private var incomingAudiobookPath by mutableStateOf("")
+    private var incomingAudiobookTitle by mutableStateOf("")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -149,6 +154,8 @@ class BookReaderActivity : ComponentActivity() {
         }
         val incomingText = intent.getStringExtra(EXTRA_TEXT)?.trim().orEmpty()
         incomingFilePath = intent.getStringExtra(EXTRA_FILE_PATH)?.trim().orEmpty()
+        incomingAudiobookPath = intent.getStringExtra(EXTRA_AUDIOBOOK_PATH)?.trim().orEmpty()
+        incomingAudiobookTitle = intent.getStringExtra(EXTRA_AUDIOBOOK_TITLE)?.trim().orEmpty()
         setContent {
             // NaturalReader-inspired dark charcoal & sky-blue theme (test 406, Jarrod)
             val accent = Color(0xFF3B9EFF)
@@ -168,6 +175,12 @@ class BookReaderActivity : ComponentActivity() {
                         incomingText = incomingText,
                         incomingFilePath = incomingFilePath,
                         onConsumedIncomingFile = { incomingFilePath = "" },
+                        incomingAudiobookPath = incomingAudiobookPath,
+                        incomingAudiobookTitle = incomingAudiobookTitle,
+                        onConsumedIncomingAudiobook = {
+                            incomingAudiobookPath = ""
+                            incomingAudiobookTitle = ""
+                        },
                     )
                 }
             }
@@ -178,6 +191,11 @@ class BookReaderActivity : ComponentActivity() {
         super.onNewIntent(intent)
         val fp = intent.getStringExtra(EXTRA_FILE_PATH)?.trim().orEmpty()
         if (fp.isNotEmpty()) incomingFilePath = fp
+        val ap = intent.getStringExtra(EXTRA_AUDIOBOOK_PATH)?.trim().orEmpty()
+        if (ap.isNotEmpty()) {
+            incomingAudiobookTitle = intent.getStringExtra(EXTRA_AUDIOBOOK_TITLE)?.trim().orEmpty()
+            incomingAudiobookPath = ap
+        }
     }
 
     override fun onDestroy() {
@@ -734,12 +752,17 @@ private fun OpenReaderApp(
     incomingText: String,
     incomingFilePath: String = "",
     onConsumedIncomingFile: () -> Unit = {},
+    incomingAudiobookPath: String = "",
+    incomingAudiobookTitle: String = "",
+    onConsumedIncomingAudiobook: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { ctx.getSharedPreferences("open_reader", Context.MODE_PRIVATE) }
 
     var books by remember { mutableStateOf(BookReaderStore.list(ctx)) }
+    var audiobooks by remember { mutableStateOf(AudiobookStore.list(ctx)) }
+    var libraryTab by remember { mutableIntStateOf(0) } // 0 = Books, 1 = Audiobooks
     var activeBook by remember { mutableStateOf<ReaderBook?>(null) }
     var chapters by remember { mutableStateOf<List<ReaderChapter>>(emptyList()) }
     var chapterIdx by remember { mutableIntStateOf(0) }
@@ -943,22 +966,196 @@ private fun OpenReaderApp(
         }
     }
 
-    // Auto-import books sent from Open Torrent (test 437, Jarrod)
-    LaunchedEffect(incomingFilePath) {
-        if (incomingFilePath.isNotBlank()) {
-            val file = File(incomingFilePath)
-            onConsumedIncomingFile()
-            if (file.exists()) {
-                importing = true
-                val res = withContext(Dispatchers.IO) {
-                    runCatching { BookReaderStore.importUri(ctx, android.net.Uri.fromFile(file)) }
+    // ---- SAVED AUDIOBOOKS PLAYER STATE (test 445, Jarrod) ----
+    var playingAb by remember { mutableStateOf<SavedAudiobook?>(null) }
+    var abPlaying by remember { mutableStateOf(false) }
+    var abTrackIdx by remember { mutableIntStateOf(0) }
+    var abPosMs by remember { mutableLongStateOf(0L) }
+    var abDurMs by remember { mutableLongStateOf(0L) }
+    var abSpeed by remember { mutableFloatStateOf(prefs.getFloat("ab_speed", 1.0f)) }
+    val abPlayerRef = remember { arrayOfNulls<android.media.MediaPlayer>(1) }
+
+    fun saveAbProgressNow() {
+        val cur = playingAb ?: return
+        val mp = abPlayerRef[0]
+        val pos = runCatching { mp?.currentPosition?.toLong() }.getOrNull() ?: abPosMs
+        val dur = runCatching { mp?.duration?.toLong() }.getOrNull() ?: abDurMs
+        AudiobookStore.saveProgress(ctx, cur.id, abTrackIdx, pos, dur)
+        audiobooks = AudiobookStore.list(ctx)
+    }
+
+    fun stopAudiobook() {
+        saveAbProgressNow()
+        runCatching { abPlayerRef[0]?.stop() }
+        runCatching { abPlayerRef[0]?.release() }
+        abPlayerRef[0] = null
+        abPlaying = false
+    }
+
+    fun playAudiobookTrack(ab: SavedAudiobook, trackIdx: Int, seekMs: Long) {
+        val idx = trackIdx.coerceIn(0, ab.filePaths.lastIndex)
+        val path = ab.filePaths[idx]
+        if (!File(path).exists()) {
+            Toast.makeText(ctx, "Audio file missing on device", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // Stop TTS reader if playing so audio doesn't overlap
+        if (playing) {
+            speaker.stop()
+            playing = false
+            ReaderPlaybackService.stop(ctx)
+        }
+        runCatching { abPlayerRef[0]?.stop() }
+        runCatching { abPlayerRef[0]?.release() }
+        abPlayerRef[0] = null
+
+        val mp = android.media.MediaPlayer()
+        try {
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            mp.setDataSource(path)
+            mp.prepare()
+            val dur = mp.duration.toLong().coerceAtLeast(0L)
+            if (seekMs in 1L until dur) mp.seekTo(seekMs.toInt())
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                runCatching { mp.playbackParams = mp.playbackParams.setSpeed(abSpeed) }
+            }
+            mp.setOnCompletionListener {
+                val curAb = playingAb
+                if (curAb != null && abTrackIdx + 1 < curAb.filePaths.size) {
+                    playAudiobookTrack(curAb, abTrackIdx + 1, 0L)
+                } else {
+                    abPlaying = false
+                    saveAbProgressNow()
                 }
-                importing = false
-                res.onSuccess { b ->
-                    books = BookReaderStore.list(ctx)
-                    openBook(b)
-                }.onFailure { e ->
-                    Toast.makeText(ctx, e.message ?: "Couldn't open that book", Toast.LENGTH_LONG).show()
+            }
+            mp.start()
+            abPlayerRef[0] = mp
+            playingAb = ab
+            abTrackIdx = idx
+            abDurMs = dur
+            abPosMs = seekMs.coerceIn(0L, dur)
+            abPlaying = true
+        } catch (t: Throwable) {
+            runCatching { mp.release() }
+            abPlaying = false
+            Toast.makeText(ctx, "Couldn't play audio: ${t.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun toggleAudiobook(ab: SavedAudiobook) {
+        if (playingAb?.id == ab.id && abPlayerRef[0] != null) {
+            val mp = abPlayerRef[0]!!
+            if (abPlaying) {
+                runCatching { mp.pause() }
+                abPlaying = false
+                saveAbProgressNow()
+            } else {
+                runCatching { mp.start() }
+                abPlaying = true
+            }
+        } else {
+            val latest = audiobooks.firstOrNull { it.id == ab.id } ?: ab
+            playAudiobookTrack(latest, latest.trackIndex, latest.positionMs)
+        }
+    }
+
+    LaunchedEffect(abPlaying, playingAb?.id) {
+        var tick = 0
+        while (abPlaying) {
+            val mp = abPlayerRef[0]
+            if (mp != null) {
+                runCatching {
+                    abPosMs = mp.currentPosition.toLong().coerceAtLeast(0L)
+                    if (mp.duration > 0) abDurMs = mp.duration.toLong()
+                }
+            }
+            tick++
+            if (tick % 6 == 0) saveAbProgressNow()
+            kotlinx.coroutines.delay(500L)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { stopAudiobook() }
+    }
+
+    // Auto-import eBooks sent from Open Torrent (fixed test 445: launch on scope so clearing incomingFilePath never cancels import!)
+    LaunchedEffect(incomingFilePath) {
+        val path = incomingFilePath
+        if (path.isNotBlank()) {
+            onConsumedIncomingFile()
+            val file = File(path)
+            if (file.exists()) {
+                scope.launch {
+                    importing = true
+                    try {
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching { BookReaderStore.importUri(ctx, android.net.Uri.fromFile(file)) }
+                        }
+                        res.onSuccess { b ->
+                            books = BookReaderStore.list(ctx)
+                            libraryTab = 0
+                            openBook(b)
+                        }.onFailure { e ->
+                            Toast.makeText(ctx, e.message ?: "Couldn't open that book", Toast.LENGTH_LONG).show()
+                        }
+                    } finally {
+                        importing = false
+                    }
+                }
+            } else {
+                Toast.makeText(ctx, "Book file not found", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // Auto-import Audiobooks sent from Open Torrent (test 445, Jarrod)
+    LaunchedEffect(incomingAudiobookPath) {
+        val path = incomingAudiobookPath
+        val titleHint = incomingAudiobookTitle
+        if (path.isNotBlank()) {
+            onConsumedIncomingAudiobook()
+            scope.launch {
+                importing = true
+                try {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching { AudiobookStore.importPath(ctx, path, titleHint) }
+                    }
+                    res.onSuccess { ab ->
+                        audiobooks = AudiobookStore.list(ctx)
+                        activeBook = null
+                        libraryTab = 1
+                        playAudiobookTrack(ab, ab.trackIndex, ab.positionMs)
+                    }.onFailure { e ->
+                        Toast.makeText(ctx, e.message ?: "Couldn't import audiobook", Toast.LENGTH_LONG).show()
+                    }
+                } finally {
+                    importing = false
+                }
+            }
+        }
+    }
+
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                importing = true
+                try {
+                    val res = withContext(Dispatchers.IO) { runCatching { AudiobookStore.importUri(ctx, uri) } }
+                    res.onSuccess { ab ->
+                        audiobooks = AudiobookStore.list(ctx)
+                        libraryTab = 1
+                        playAudiobookTrack(ab, 0, 0L)
+                    }.onFailure { e ->
+                        Toast.makeText(ctx, e.message ?: "Couldn't add audiobook", Toast.LENGTH_LONG).show()
+                    }
+                } finally {
+                    importing = false
                 }
             }
         }
@@ -966,15 +1163,18 @@ private fun OpenReaderApp(
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            importing = true
             scope.launch {
-                val res = withContext(Dispatchers.IO) { runCatching { BookReaderStore.importUri(ctx, uri) } }
-                importing = false
-                res.onSuccess { b ->
-                    books = BookReaderStore.list(ctx)
-                    openBook(b)
-                }.onFailure { e ->
-                    Toast.makeText(ctx, e.message ?: "Couldn't open that file", Toast.LENGTH_LONG).show()
+                importing = true
+                try {
+                    val res = withContext(Dispatchers.IO) { runCatching { BookReaderStore.importUri(ctx, uri) } }
+                    res.onSuccess { b ->
+                        books = BookReaderStore.list(ctx)
+                        openBook(b)
+                    }.onFailure { e ->
+                        Toast.makeText(ctx, e.message ?: "Couldn't open that file", Toast.LENGTH_LONG).show()
+                    }
+                } finally {
+                    importing = false
                 }
             }
         }
@@ -988,9 +1188,65 @@ private fun OpenReaderApp(
 
     val book = activeBook
     if (book == null) {
-        // ---- NATURALREADER-STYLE LIBRARY SCREEN ----
+        // ---- NATURALREADER-STYLE LIBRARY SCREEN (Books + Audiobooks tabs) ----
         LibraryScreen(
             books = books,
+            audiobooks = audiobooks,
+            libraryTab = libraryTab,
+            onLibraryTabChange = { libraryTab = it },
+            playingAb = playingAb,
+            abPlaying = abPlaying,
+            abTrackIdx = abTrackIdx,
+            abPosMs = abPosMs,
+            abDurMs = abDurMs,
+            abSpeed = abSpeed,
+            onToggleAudiobook = ::toggleAudiobook,
+            onSeekAudiobook = { ms ->
+                val clamped = ms.coerceIn(0L, abDurMs.coerceAtLeast(1L))
+                runCatching { abPlayerRef[0]?.seekTo(clamped.toInt()) }
+                abPosMs = clamped
+            },
+            onSkipAudiobook = { deltaMs ->
+                val next = (abPosMs + deltaMs).coerceIn(0L, abDurMs.coerceAtLeast(1L))
+                runCatching { abPlayerRef[0]?.seekTo(next.toInt()) }
+                abPosMs = next
+            },
+            onPrevAbTrack = {
+                val cur = playingAb ?: return@LibraryScreen
+                if (abTrackIdx > 0) playAudiobookTrack(cur, abTrackIdx - 1, 0L)
+                else {
+                    runCatching { abPlayerRef[0]?.seekTo(0) }
+                    abPosMs = 0L
+                }
+            },
+            onNextAbTrack = {
+                val cur = playingAb ?: return@LibraryScreen
+                if (abTrackIdx + 1 < cur.filePaths.size) playAudiobookTrack(cur, abTrackIdx + 1, 0L)
+            },
+            onCycleAbSpeed = {
+                val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+                val next = speeds[(speeds.indexOfFirst { kotlin.math.abs(it - abSpeed) < 0.05f } + 1) % speeds.size]
+                abSpeed = next
+                prefs.edit().putFloat("ab_speed", next).apply()
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                    runCatching {
+                        abPlayerRef[0]?.let { mp ->
+                            val wasPlaying = mp.isPlaying
+                            mp.playbackParams = mp.playbackParams.setSpeed(next)
+                            if (!wasPlaying) mp.pause()
+                        }
+                    }
+                }
+            },
+            onAddAudiobookClick = { audioPicker.launch(arrayOf("audio/*", "*/*")) },
+            onDeleteAudiobook = { ab ->
+                if (playingAb?.id == ab.id) {
+                    stopAudiobook()
+                    playingAb = null
+                }
+                AudiobookStore.delete(ctx, ab.id)
+                audiobooks = AudiobookStore.list(ctx)
+            },
             accent = accent,
             selectedVoice = selectedVoice,
             onVoiceClick = { showVoicePicker = true },
@@ -1879,6 +2135,23 @@ private fun BookThumbnail(book: ReaderBook, modifier: Modifier = Modifier) {
 @Composable
 private fun LibraryScreen(
     books: List<ReaderBook>,
+    audiobooks: List<SavedAudiobook>,
+    libraryTab: Int,
+    onLibraryTabChange: (Int) -> Unit,
+    playingAb: SavedAudiobook?,
+    abPlaying: Boolean,
+    abTrackIdx: Int,
+    abPosMs: Long,
+    abDurMs: Long,
+    abSpeed: Float,
+    onToggleAudiobook: (SavedAudiobook) -> Unit,
+    onSeekAudiobook: (Long) -> Unit,
+    onSkipAudiobook: (Long) -> Unit,
+    onPrevAbTrack: () -> Unit,
+    onNextAbTrack: () -> Unit,
+    onCycleAbSpeed: () -> Unit,
+    onAddAudiobookClick: () -> Unit,
+    onDeleteAudiobook: (SavedAudiobook) -> Unit,
     accent: Color,
     selectedVoice: ReaderVoice,
     onVoiceClick: () -> Unit,
@@ -1896,6 +2169,10 @@ private fun LibraryScreen(
         val q = query.trim().lowercase()
         if (q.isEmpty()) books else books.filter { q in it.title.lowercase() || q in it.author.lowercase() }
     }
+    val shownAudiobooks = remember(audiobooks, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) audiobooks else audiobooks.filter { q in it.title.lowercase() || q in it.author.lowercase() }
+    }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         // Top header: Open Read logo (left) | Search (middle) | Library <count> (right) (test 429, Jarrod)
@@ -1904,7 +2181,7 @@ private fun LibraryScreen(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = query, onValueChange = { query = it },
-                        placeholder = { Text("Search library…") }, singleLine = true,
+                        placeholder = { Text(if (libraryTab == 1) "Search audiobooks…" else "Search library…") }, singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton({ searching = false; query = "" }) { Text("Cancel", color = accent) }
@@ -1928,62 +2205,184 @@ private fun LibraryScreen(
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         contentAlignment = Alignment.Center,
                     ) { Text("🔍", fontSize = 20.sp) }
+                    val totalCount = books.size + audiobooks.size
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text("Library", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = Color.White.copy(alpha = 0.90f))
-                        if (books.isNotEmpty()) {
+                        if (totalCount > 0) {
                             Spacer(Modifier.width(6.dp))
-                            Text("${books.size}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = accent, modifier = Modifier.padding(bottom = 2.dp))
+                            Text("$totalCount", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = accent, modifier = Modifier.padding(bottom = 2.dp))
                         }
                     }
+                }
+            }
+        }
+
+        // 2-Tab switcher: 📖 Books | 🎧 Audiobooks (test 445, Jarrod)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            listOf(
+                Triple(0, "📖 Books", books.size),
+                Triple(1, "🎧 Audiobooks", audiobooks.size),
+            ).forEach { (idx, label, count) ->
+                val sel = libraryTab == idx
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (sel) accent.copy(alpha = 0.20f) else Color(0xFF33353C))
+                        .border(
+                            width = if (sel) 1.dp else 0.dp,
+                            color = if (sel) accent.copy(alpha = 0.6f) else Color.Transparent,
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .clickable { onLibraryTabChange(idx) }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (count > 0) "$label ($count)" else label,
+                        fontSize = 13.5.sp,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                        color = if (sel) accent else Color.White.copy(alpha = 0.80f),
+                        maxLines = 1,
+                    )
                 }
             }
         }
         HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
 
-        // Library rows
-        if (shown.isEmpty()) {
-            Box(Modifier.weight(1f).fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    if (books.isEmpty()) "Tap + below to add a PDF, EPUB, DOCX, webpage, or pasted text." else "No matching books.",
-                    color = dim, fontSize = 14.sp,
-                )
-            }
-        } else {
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(vertical = 6.dp)) {
-                itemsIndexed(shown, key = { _, b -> b.id }) { _, b ->
-                    var rowMenu by remember(b.id) { mutableStateOf(false) }
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clickable { onOpenBook(b) }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        BookThumbnail(b)
-                        Spacer(Modifier.width(14.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(b.title, fontWeight = FontWeight.Medium, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(6.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(b.sizeLabel(), fontSize = 13.sp, color = accent)
-                                if (b.addedDate.isNotBlank()) {
-                                    Text(" • ${b.addedDate}", fontSize = 13.sp, color = dim)
+        // Main content: Tab 0 = Reader Books, Tab 1 = Saved Audiobooks
+        if (libraryTab == 0) {
+            if (shown.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                    Text(
+                        if (books.isEmpty()) "Tap + below to add a PDF, EPUB, DOCX, webpage, or pasted text." else "No matching books.",
+                        color = dim, fontSize = 14.sp,
+                    )
+                }
+            } else {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(vertical = 6.dp)) {
+                    itemsIndexed(shown, key = { _, b -> b.id }) { _, b ->
+                        var rowMenu by remember(b.id) { mutableStateOf(false) }
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable { onOpenBook(b) }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BookThumbnail(b)
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(b.title, fontWeight = FontWeight.Medium, fontSize = 16.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(6.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(b.sizeLabel(), fontSize = 13.sp, color = accent)
+                                    if (b.addedDate.isNotBlank()) {
+                                        Text(" • ${b.addedDate}", fontSize = 13.sp, color = dim)
+                                    }
+                                    val mins = b.minutesLeft()
+                                    if (mins > 0) {
+                                        Text(" • ", fontSize = 13.sp, color = dim)
+                                        Text("$mins min left", fontSize = 13.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
-                                val mins = b.minutesLeft()
-                                if (mins > 0) {
-                                    Text(" • ", fontSize = 13.sp, color = dim)
-                                    Text("$mins min left", fontSize = 13.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Box {
+                                Text(
+                                    "⋮", fontSize = 20.sp, color = dim,
+                                    modifier = Modifier.clip(CircleShape).clickable { rowMenu = true }.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                                DropdownMenu(rowMenu, { rowMenu = false }) {
+                                    DropdownMenuItem({ Text("Rename") }, { rowMenu = false; onRenameBook(b) })
+                                    DropdownMenuItem({ Text("Reset progress") }, { rowMenu = false; onResetBook(b) })
+                                    DropdownMenuItem({ Text("Delete", color = Color(0xFFFF6B6B)) }, { rowMenu = false; onDeleteBook(b) })
                                 }
                             }
                         }
-                        Box {
-                            Text(
-                                "⋮", fontSize = 20.sp, color = dim,
-                                modifier = Modifier.clip(CircleShape).clickable { rowMenu = true }.padding(horizontal = 10.dp, vertical = 6.dp),
-                            )
-                            DropdownMenu(rowMenu, { rowMenu = false }) {
-                                DropdownMenuItem({ Text("Rename") }, { rowMenu = false; onRenameBook(b) })
-                                DropdownMenuItem({ Text("Reset progress") }, { rowMenu = false; onResetBook(b) })
-                                DropdownMenuItem({ Text("Delete", color = Color(0xFFFF6B6B)) }, { rowMenu = false; onDeleteBook(b) })
+                    }
+                }
+            }
+        } else {
+            if (shownAudiobooks.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("🎧 No saved audiobooks yet", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Download an audiobook in Open Torrent and tap 🎧 Open Read, or tap + below to add an M4B / MP3 file from your phone.",
+                            color = dim, fontSize = 13.5.sp,
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(vertical = 8.dp)) {
+                    itemsIndexed(shownAudiobooks, key = { _, ab -> ab.id }) { _, ab ->
+                        val isCurrent = playingAb?.id == ab.id
+                        val isThisPlaying = isCurrent && abPlaying
+                        var rowMenu by remember(ab.id) { mutableStateOf(false) }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 5.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isCurrent) accent.copy(alpha = 0.14f) else Color(0xFF33353C))
+                                .clickable { onToggleAudiobook(ab) }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(46.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isThisPlaying) accent else accent.copy(alpha = 0.22f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    if (isThisPlaying) "⏸" else "▶",
+                                    fontSize = 20.sp,
+                                    color = if (isThisPlaying) Color.Black else accent,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    ab.title,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.5.sp,
+                                    color = Color.White,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(3.dp))
+                                val chText = if (ab.filePaths.size > 1) {
+                                    "Ch ${(if (isCurrent) abTrackIdx else ab.trackIndex) + 1}/${ab.filePaths.size} · "
+                                } else ""
+                                val pos = if (isCurrent) abPosMs else ab.positionMs
+                                val dur = if (isCurrent) abDurMs else ab.durationMs
+                                val timeText = if (dur > 0L) "${formatAudioTime(pos)} / ${formatAudioTime(dur)}" else "Tap to play"
+                                Text(
+                                    buildString {
+                                        if (ab.author.isNotBlank()) append("${ab.author} · ")
+                                        append(chText)
+                                        append(timeText)
+                                    },
+                                    fontSize = 12.5.sp,
+                                    color = if (isCurrent) accent else dim,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box {
+                                Text(
+                                    "⋮", fontSize = 20.sp, color = dim,
+                                    modifier = Modifier.clip(CircleShape).clickable { rowMenu = true }.padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                                DropdownMenu(rowMenu, { rowMenu = false }) {
+                                    DropdownMenuItem({ Text("Delete", color = Color(0xFFFF6B6B)) }, { rowMenu = false; onDeleteAudiobook(ab) })
+                                }
                             }
                         }
                     }
@@ -1991,7 +2390,71 @@ private fun LibraryScreen(
             }
         }
 
-        // Bottom bar: Quick paste | Blue + circle | Voices (test 429)
+        // Docked Audiobook Player bar whenever an audiobook is loaded (test 445, Jarrod)
+        if (playingAb != null) {
+            HorizontalDivider(color = accent.copy(alpha = 0.25f))
+            Column(
+                Modifier.fillMaxWidth().background(Color(0xFF1F2127)).padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.weight(1f)) {
+                        Text(playingAb.title, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (playingAb.filePaths.size > 1) {
+                            Text("Chapter ${abTrackIdx + 1} of ${playingAb.filePaths.size}", fontSize = 11.5.sp, color = accent)
+                        }
+                    }
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(accent.copy(alpha = 0.18f))
+                            .clickable(onClick = onCycleAbSpeed)
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        val spLabel = if (abSpeed == abSpeed.toInt().toFloat()) "${abSpeed.toInt()}×" else "${"%.2g".format(abSpeed)}×"
+                        Text(spLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = accent)
+                    }
+                }
+                if (abDurMs > 0L) {
+                    Slider(
+                        value = (abPosMs.toFloat() / abDurMs.toFloat()).coerceIn(0f, 1f),
+                        onValueChange = { frac -> onSeekAudiobook((frac * abDurMs).toLong()) },
+                        colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
+                        modifier = Modifier.fillMaxWidth().height(28.dp),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(formatAudioTime(abPosMs), fontSize = 11.sp, color = dim)
+                        Text("-${formatAudioTime((abDurMs - abPosMs).coerceAtLeast(0L))}", fontSize = 11.sp, color = dim)
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    TextButton(onClick = { onSkipAudiobook(-15_000L) }) { Text("⏪ 15s", color = Color.White, fontSize = 13.sp) }
+                    if (playingAb.filePaths.size > 1) {
+                        TextButton(onClick = onPrevAbTrack) { Text("⏮", color = Color.White, fontSize = 18.sp) }
+                    }
+                    Box(
+                        Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(accent)
+                            .clickable { onToggleAudiobook(playingAb) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(if (abPlaying) "⏸" else "▶", fontSize = 22.sp, color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                    if (playingAb.filePaths.size > 1) {
+                        TextButton(onClick = onNextAbTrack) { Text("⏭", color = Color.White, fontSize = 18.sp) }
+                    }
+                    TextButton(onClick = { onSkipAudiobook(30_000L) }) { Text("30s ⏩", color = Color.White, fontSize = 13.sp) }
+                }
+            }
+        }
+
+        // Bottom bar: Quick paste | Blue + circle (adds Book on Books tab, Audiobook on Audiobooks tab) | Voices
         HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
         Row(
             Modifier.fillMaxWidth().background(Color(0xFF232323)).padding(vertical = 10.dp),
@@ -2005,7 +2468,7 @@ private fun LibraryScreen(
             Box(
                 Modifier.size(44.dp).clip(CircleShape)
                     .border(2.5.dp, accent, CircleShape)
-                    .clickable(onClick = onAddClick),
+                    .clickable(onClick = if (libraryTab == 1) onAddAudiobookClick else onAddClick),
                 contentAlignment = Alignment.Center,
             ) { Text("+", color = accent, fontSize = 26.sp, fontWeight = FontWeight.Medium) }
             Box(
@@ -2014,6 +2477,14 @@ private fun LibraryScreen(
             ) { Text("🎙️", fontSize = 21.sp) }
         }
     }
+}
+
+private fun formatAudioTime(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val h = totalSec / 3600L
+    val m = (totalSec % 3600L) / 60L
+    val s = totalSec % 60L
+    return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
 }
 
 /**
