@@ -188,17 +188,19 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
     var searchQuery by remember { mutableStateOf("") }
     var searchCategory by remember { mutableStateOf(SearchCategory.ALL) }
     var searchSort by remember { mutableStateOf(SearchSort.POPULAR) }
+    var trendingMode by remember { mutableStateOf(false) }
     var searchResultsByCat by remember { mutableStateOf<Map<SearchCategory, List<TorrentSearchResult>>>(emptyMap()) }
     var searchingCats by remember { mutableStateOf<Set<SearchCategory>>(emptySet()) }
     var searchedCats by remember { mutableStateOf<Set<SearchCategory>>(emptySet()) }
     var lastRunQuery by remember { mutableStateOf("") }
 
-    fun runSearchFor(cat: SearchCategory, force: Boolean = false) {
+    fun runSearchFor(cat: SearchCategory, force: Boolean = false, trending: Boolean = trendingMode) {
         val q = searchQuery.trim()
-        if (q.isEmpty()) return
-        val queryChanged = q != lastRunQuery
+        val isTrending = trending || q.isEmpty()
+        val effectiveKey = if (isTrending) "__TRENDING__" else q
+        val queryChanged = effectiveKey != lastRunQuery
         if (queryChanged || force) {
-            lastRunQuery = q
+            lastRunQuery = effectiveKey
             if (queryChanged) {
                 searchResultsByCat = emptyMap()
                 searchedCats = emptySet()
@@ -211,8 +213,12 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
         val curSort = searchSort
         val curSettings = settings
         scope.launch {
-            val found = TorrentSearchEngine.search(q, cat, curSort, curSettings)
-            if (lastRunQuery == q && searchSort == curSort) {
+            val found = if (isTrending) {
+                TorrentSearchEngine.trending(cat, curSort, curSettings)
+            } else {
+                TorrentSearchEngine.search(q, cat, curSort, curSettings)
+            }
+            if (lastRunQuery == effectiveKey && searchSort == curSort) {
                 searchResultsByCat = searchResultsByCat + (cat to found)
             }
             searchingCats = searchingCats - cat
@@ -337,23 +343,36 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
                     if (activeTab == 0) {
                         SearchTab(
                             query = searchQuery,
-                            onQueryChange = { searchQuery = it },
+                            onQueryChange = {
+                                searchQuery = it
+                                if (it.isNotBlank()) trendingMode = false
+                            },
                             category = searchCategory,
                             onCategoryChange = { cat ->
                                 searchCategory = cat
-                                if (searchQuery.isNotBlank()) runSearchFor(cat)
+                                if (trendingMode || searchQuery.isNotBlank()) runSearchFor(cat)
                             },
                             sort = searchSort,
                             onSortChange = { s ->
                                 searchSort = s
                                 searchResultsByCat = emptyMap()
                                 searchedCats = emptySet()
-                                if (searchQuery.isNotBlank()) runSearchFor(searchCategory, force = true)
+                                if (trendingMode || searchQuery.isNotBlank()) runSearchFor(searchCategory, force = true)
+                            },
+                            trendingMode = trendingMode,
+                            onTrending = {
+                                trendingMode = true
+                                searchQuery = ""
+                                runSearchFor(searchCategory, force = true, trending = true)
                             },
                             resultsByCat = searchResultsByCat,
                             searchingCats = searchingCats,
                             searchedCats = searchedCats,
-                            onSearch = { runSearchFor(searchCategory, force = true) },
+                            onSearch = {
+                                val empty = searchQuery.trim().isEmpty()
+                                trendingMode = empty
+                                runSearchFor(searchCategory, force = true, trending = empty)
+                            },
                             accent = accent,
                             cardBg = cardBg,
                             dim = dim,
@@ -581,6 +600,8 @@ private fun SearchTab(
     onCategoryChange: (SearchCategory) -> Unit,
     sort: SearchSort,
     onSortChange: (SearchSort) -> Unit,
+    trendingMode: Boolean,
+    onTrending: () -> Unit,
     resultsByCat: Map<SearchCategory, List<TorrentSearchResult>>,
     searchingCats: Set<SearchCategory>,
     searchedCats: Set<SearchCategory>,
@@ -608,7 +629,6 @@ private fun SearchTab(
     }
 
     fun triggerSearch() {
-        if (query.trim().isEmpty()) return
         keyboard?.hide()
         onSearch()
     }
@@ -678,30 +698,44 @@ private fun SearchTab(
 
         Spacer(Modifier.height(8.dp))
 
-        // Sort pills + Custom Sources shortcut
+        // Trending + Sort filter row + Custom Sources shortcut
         Row(
-            Modifier.fillMaxWidth(),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Sort:", fontSize = 12.sp, color = dim)
-                for (s in SearchSort.entries) {
-                    val sel = s == sort
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (sel) accent.copy(alpha = 0.22f) else Color.Transparent)
-                            .clickable { onSortChange(s) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        Text(
-                            s.label,
-                            fontSize = 12.sp,
-                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                            color = if (sel) accent else dim,
-                        )
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (trendingMode) accent else accent.copy(alpha = 0.16f))
+                    .clickable {
+                        keyboard?.hide()
+                        onTrending()
                     }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    "🔥 Trending",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (trendingMode) Color.Black else accent,
+                )
+            }
+            for (s in SearchSort.entries) {
+                val sel = s == sort
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (sel) accent.copy(alpha = 0.22f) else Color.Transparent)
+                        .clickable { onSortChange(s) }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        s.label,
+                        fontSize = 12.sp,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                        color = if (sel) accent else dim,
+                    )
                 }
             }
             Text(
@@ -709,7 +743,7 @@ private fun SearchTab(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = accent,
-                modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onOpenSources).padding(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onOpenSources).padding(horizontal = 8.dp, vertical = 5.dp),
             )
         }
 
@@ -730,7 +764,11 @@ private fun SearchTab(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(color = accent)
                         Spacer(Modifier.height(10.dp))
-                        Text("Searching ${pageCat.label}…", color = dim, fontSize = 13.sp)
+                        Text(
+                            if (trendingMode) "Loading trending ${pageCat.label}…" else "Searching ${pageCat.label}…",
+                            color = dim,
+                            fontSize = 13.sp,
+                        )
                     }
                 }
             } else if (pageResults.isEmpty()) {
@@ -748,7 +786,7 @@ private fun SearchTab(
                         Spacer(Modifier.height(6.dp))
                         Text(
                             if (!hasSearched) {
-                                "Swipe left/right between categories anytime. Searches 11 built-in open catalogs plus your custom Torznab / RSS sources."
+                                "Tap Trending for the most downloaded ${pageCat.label.lowercase()}, or type a keyword above. Swipe left/right between categories anytime."
                             } else {
                                 "Swipe to another category, try another keyword, or add custom Torznab / RSS sources in Settings."
                             },
@@ -756,6 +794,17 @@ private fun SearchTab(
                             color = dim,
                         )
                         Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = {
+                                keyboard?.hide()
+                                onTrending()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = accent),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("🔥 Browse Trending ${pageCat.label}", color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(Modifier.height(8.dp))
                         OutlinedButton(onClick = onOpenSources) {
                             Text("Manage Search Sources", color = accent)
                         }

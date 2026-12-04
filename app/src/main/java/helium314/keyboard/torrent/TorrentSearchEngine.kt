@@ -128,14 +128,243 @@ object TorrentSearchEngine {
         }
 
         val deduped = jobs.distinctBy { it.downloadUrl.lowercase() }
+        sortResults(deduped, sort)
+    }
+
+    /**
+     * Browse what's currently trending / most downloaded for the selected category (test 443, Jarrod).
+     */
+    suspend fun trending(
+        category: SearchCategory,
+        sort: SearchSort,
+        settings: TorrentSettings,
+    ): List<TorrentSearchResult> = withContext(Dispatchers.IO) {
+        val jobs = coroutineScope {
+            val tasks = mutableListOf(
+                async {
+                    if (settings.enableInternetArchive) runCatching { trendingInternetArchive(category, sort) }.getOrDefault(emptyList())
+                    else emptyList()
+                },
+                async {
+                    if (settings.enableGutenberg && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
+                        runCatching { trendingGutenberg() }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
+                    if (settings.enableStandardEbooks && (category == SearchCategory.ALL || category == SearchCategory.BOOKS)) {
+                        runCatching { trendingStandardEbooks() }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
+                    if (settings.enableLiveMusicArchive && (category == SearchCategory.ALL || category == SearchCategory.MUSIC)) {
+                        runCatching { trendingLiveMusicArchive() }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
+                    if (settings.enableFossTorrents && (category == SearchCategory.ALL || category == SearchCategory.SOFTWARE)) {
+                        runCatching { trendingFossTorrents() }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+                async {
+                    if (settings.enableLinuxTracker && (category == SearchCategory.ALL || category == SearchCategory.SOFTWARE)) {
+                        runCatching { trendingLinuxTracker() }.getOrDefault(emptyList())
+                    } else emptyList()
+                },
+            )
+            for (src in settings.customSources.filter { it.enabled }) {
+                val u = src.url.trim()
+                if ("{query}" !in u && "t=search" !in u && "/api" !in u && "torznab" !in u.lowercase()) {
+                    tasks += async {
+                        runCatching {
+                            val xml = httpGet(u) ?: return@runCatching emptyList()
+                            parseRssOrTorznab(xml, src.name, category, "").take(15)
+                        }.getOrDefault(emptyList())
+                    }
+                }
+            }
+            tasks.awaitAll().flatten()
+        }
+
+        val deduped = jobs.distinctBy { it.downloadUrl.lowercase() }
+        sortResults(deduped, sort)
+    }
+
+    private fun sortResults(list: List<TorrentSearchResult>, sort: SearchSort): List<TorrentSearchResult> =
         when (sort) {
-            SearchSort.POPULAR -> deduped.sortedWith(
+            SearchSort.POPULAR -> list.sortedWith(
                 compareByDescending<TorrentSearchResult> { if (it.seeders >= 0) it.seeders.toLong() * 1000L else it.downloads }
                     .thenByDescending { it.downloads }
             )
-            SearchSort.NEWEST -> deduped.sortedByDescending { it.dateLabel }
-            SearchSort.SIZE -> deduped.sortedByDescending { it.sizeBytes }
+            SearchSort.NEWEST -> list.sortedByDescending { it.dateLabel }
+            SearchSort.SIZE -> list.sortedByDescending { it.sizeBytes }
         }
+
+    private fun trendingInternetArchive(
+        category: SearchCategory,
+        sort: SearchSort,
+    ): List<TorrentSearchResult> {
+        val mediaClause = when (category) {
+            SearchCategory.ALL -> "(mediatype:(texts OR audio OR movies OR software))"
+            SearchCategory.BOOKS -> "mediatype:texts"
+            SearchCategory.AUDIOBOOKS -> "(collection:librivoxaudio OR (mediatype:audio AND (audiobook OR librivox)))"
+            SearchCategory.MUSIC -> "(mediatype:audio AND NOT collection:librivoxaudio)"
+            SearchCategory.MOVIES -> "mediatype:movies"
+            SearchCategory.SOFTWARE -> "mediatype:software"
+        }
+        val fullQuery = "$mediaClause AND format:\"Archive BitTorrent\""
+        val sortParam = when (sort) {
+            SearchSort.POPULAR -> "week+desc"
+            SearchSort.NEWEST -> "publicdate+desc"
+            SearchSort.SIZE -> "item_size+desc"
+        }
+        val encQ = URLEncoder.encode(fullQuery, "UTF-8")
+        val url = "https://archive.org/advancedsearch.php?q=$encQ" +
+            "&fl[]=identifier&fl[]=title&fl[]=mediatype&fl[]=creator&fl[]=downloads&fl[]=item_size&fl[]=publicdate" +
+            "&sort[]=$sortParam&rows=30&page=1&output=json"
+        val body = httpGet(url) ?: return emptyList()
+        val docs = JSONObject(body).optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
+        val out = ArrayList<TorrentSearchResult>(docs.length())
+        for (i in 0 until docs.length()) {
+            val d = docs.optJSONObject(i) ?: continue
+            val id = d.optString("identifier").trim()
+            val title = d.optString("title").trim()
+            if (id.isEmpty() || title.isEmpty()) continue
+            val mt = d.optString("mediatype").lowercase()
+            val cat = when {
+                category == SearchCategory.AUDIOBOOKS -> SearchCategory.AUDIOBOOKS
+                mt == "texts" -> SearchCategory.BOOKS
+                mt == "audio" -> SearchCategory.MUSIC
+                mt == "movies" -> SearchCategory.MOVIES
+                mt == "software" -> SearchCategory.SOFTWARE
+                else -> SearchCategory.ALL
+            }
+            val creator = when (val c = d.opt("creator")) {
+                is String -> c
+                is org.json.JSONArray -> (0 until c.length()).mapNotNull { c.optString(it).takeIf { s -> s.isNotBlank() } }.take(2).joinToString(", ")
+                else -> ""
+            }
+            out += TorrentSearchResult(
+                id = "ia:$id",
+                title = title,
+                source = "Internet Archive",
+                category = cat,
+                downloadUrl = "https://archive.org/download/$id/${id}_archive.torrent",
+                infoUrl = "https://archive.org/details/$id",
+                sizeBytes = d.optLong("item_size", 0L),
+                downloads = d.optLong("downloads", 0L),
+                dateLabel = d.optString("publicdate").take(10),
+                creator = creator,
+            )
+        }
+        return out
+    }
+
+    private fun trendingGutenberg(): List<TorrentSearchResult> {
+        val body = httpGet("https://gutendex.com/books/?sort=popular") ?: return emptyList()
+        val results = JSONObject(body).optJSONArray("results") ?: return emptyList()
+        val out = ArrayList<TorrentSearchResult>(results.length())
+        for (i in 0 until minOf(results.length(), 20)) {
+            val b = results.optJSONObject(i) ?: continue
+            val id = b.optInt("id", 0)
+            val title = b.optString("title").trim()
+            val formats = b.optJSONObject("formats") ?: continue
+            val dl = formats.optString("application/epub+zip").takeIf { it.isNotBlank() }
+                ?: formats.optString("text/plain; charset=utf-8").takeIf { it.isNotBlank() }
+                ?: formats.optString("text/plain").takeIf { it.isNotBlank() }
+                ?: continue
+            if (title.isEmpty()) continue
+            val authors = b.optJSONArray("authors")?.let { arr ->
+                (0 until arr.length()).mapNotNull { idx ->
+                    arr.optJSONObject(idx)?.optString("name")?.trim()?.takeIf { it.isNotEmpty() }
+                }.take(2).joinToString(", ")
+            }.orEmpty()
+            out += TorrentSearchResult(
+                id = "pg:$id",
+                title = title,
+                source = "Project Gutenberg",
+                category = SearchCategory.BOOKS,
+                downloadUrl = dl,
+                infoUrl = "https://www.gutenberg.org/ebooks/$id",
+                downloads = b.optLong("download_count", 0L),
+                creator = authors,
+            )
+        }
+        return out
+    }
+
+    private fun trendingStandardEbooks(): List<TorrentSearchResult> {
+        val html = httpGet("https://standardebooks.org/ebooks?sort=newest") ?: return emptyList()
+        val doc = Jsoup.parse(html, "https://standardebooks.org")
+        val items = doc.select("ol.ebooks-list > li, li[typeof=schema:Book]")
+        val out = ArrayList<TorrentSearchResult>()
+        for (li in items.take(12)) {
+            val titleEl = li.selectFirst("p a[property=schema:url], a[href^=/ebooks/]") ?: continue
+            val href = titleEl.attr("href").trim().trimEnd('/')
+            val title = li.selectFirst("[property=schema:name]")?.text()?.trim()
+                ?: titleEl.text().trim()
+            if (href.isEmpty() || title.isEmpty() || !href.startsWith("/ebooks/")) continue
+            val author = li.selectFirst("p.author, [property=schema:author]")?.text()?.trim().orEmpty()
+            val slug = href.removePrefix("/ebooks/").replace("/", "_")
+            out += TorrentSearchResult(
+                id = "se:$href",
+                title = title,
+                source = "Standard Ebooks",
+                category = SearchCategory.BOOKS,
+                downloadUrl = "https://standardebooks.org$href/downloads/$slug.epub?source=download",
+                infoUrl = "https://standardebooks.org$href",
+                creator = author,
+            )
+        }
+        return out
+    }
+
+    private fun trendingLiveMusicArchive(): List<TorrentSearchResult> {
+        val encQ = URLEncoder.encode("collection:etree AND format:\"Archive BitTorrent\"", "UTF-8")
+        val url = "https://archive.org/advancedsearch.php?q=$encQ" +
+            "&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=downloads&fl[]=item_size&fl[]=publicdate" +
+            "&sort[]=week+desc&rows=15&page=1&output=json"
+        val body = httpGet(url) ?: return emptyList()
+        val docs = JSONObject(body).optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
+        val out = ArrayList<TorrentSearchResult>(docs.length())
+        for (i in 0 until docs.length()) {
+            val d = docs.optJSONObject(i) ?: continue
+            val id = d.optString("identifier").trim()
+            val title = d.optString("title").trim()
+            if (id.isEmpty() || title.isEmpty()) continue
+            val creator = when (val c = d.opt("creator")) {
+                is String -> c
+                is org.json.JSONArray -> (0 until c.length()).mapNotNull { c.optString(it).takeIf { s -> s.isNotBlank() } }.take(2).joinToString(", ")
+                else -> ""
+            }
+            out += TorrentSearchResult(
+                id = "etree:$id",
+                title = title,
+                source = "Live Music (etree)",
+                category = SearchCategory.MUSIC,
+                downloadUrl = "https://archive.org/download/$id/${id}_archive.torrent",
+                infoUrl = "https://archive.org/details/$id",
+                sizeBytes = d.optLong("item_size", 0L),
+                downloads = d.optLong("downloads", 0L),
+                dateLabel = d.optString("publicdate").take(10),
+                creator = creator,
+            )
+        }
+        return out
+    }
+
+    private fun trendingFossTorrents(): List<TorrentSearchResult> {
+        val all = fossCache ?: run {
+            val xml = httpGet("https://fosstorrents.com/feed/torrents.xml") ?: return emptyList()
+            val parsed = parseRssOrTorznab(xml, "FOSS Torrents", SearchCategory.SOFTWARE, "")
+            fossCache = parsed
+            parsed
+        }
+        return all.take(15)
+    }
+
+    private fun trendingLinuxTracker(): List<TorrentSearchResult> {
+        val xml = httpGet("https://linuxtracker.org/rss.php") ?: return emptyList()
+        return parseRssOrTorznab(xml, "LinuxTracker", SearchCategory.SOFTWARE, "").take(15)
     }
 
     // ---- 1. Internet Archive (official public-domain & open-license catalog) ----
