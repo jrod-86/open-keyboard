@@ -75,4 +75,5 @@
     <color name="toolbar_scrollbar">#66808080</color>
     <color name="open_waves_icon_bg">#01011A</color>
     <color name="open_read_icon_bg">#18212A</color>
+    <color name="open_torrent_icon_bg">#EEF3F5</color>
 </resources>

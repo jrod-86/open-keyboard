@@ -177,6 +177,8 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             android:exported="false" />
         <activity android:name="helium314.keyboard.torrent.OpenTorrentActivity"
             android:label="Open Torrent"
+            android:icon="@mipmap/ic_open_torrent"
+            android:roundIcon="@mipmap/ic_open_torrent"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:taskAffinity="io.github.jrod86.openkeyboard.torrent"
@@ -191,6 +193,19 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
                 <data android:scheme="magnet" />
             </intent-filter>
         </activity>
+        <!-- Open Torrent's own real launcher icon (test 439, Jarrod): no shortcut badge -->
+        <activity-alias android:name="helium314.keyboard.torrent.OpenTorrentLauncher"
+            android:targetActivity="helium314.keyboard.torrent.OpenTorrentActivity"
+            android:label="Open Torrent"
+            android:icon="@mipmap/ic_open_torrent"
+            android:roundIcon="@mipmap/ic_open_torrent"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <service android:name="helium314.keyboard.torrent.TorrentService"
             android:process=":torrent"
             android:foregroundServiceType="dataSync"
@@ -430,6 +445,17 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/open_read_icon_widget" />
+        </receiver>
+        <!-- Open Torrent home screen icon (test 439): 1x1 Samsung squircle widget, zero shortcut badge; survives APK updates -->
+        <receiver android:name="helium314.keyboard.torrent.OpenTorrentIconWidget"
+            android:label="Open Torrent"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/open_torrent_icon_widget" />
         </receiver>
         <receiver android:name="SystemBroadcastReceiver"
                 android:exported="true">

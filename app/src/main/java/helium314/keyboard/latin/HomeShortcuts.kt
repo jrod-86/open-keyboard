@@ -40,6 +40,8 @@ object HomeShortcuts {
         if (id == "music") { helium314.keyboard.music.OpenWavesIcon.add(ctx); return }
         // Open Read gets a badge-free 1x1 Home screen icon widget + real launcher icon (same as Open Waves), test 435
         if (id == "open reader") { helium314.keyboard.tts.OpenReadIcon.add(ctx); return }
+        // Open Torrent gets a badge-free 1x1 Home screen icon widget + real launcher icon, test 439
+        if (id == "open torrent") { helium314.keyboard.torrent.OpenTorrentIcon.add(ctx); return }
         val sm = ctx.getSystemService(ShortcutManager::class.java)
         if (sm == null || !sm.isRequestPinShortcutSupported) {
             Toast.makeText(ctx, "Your home screen doesn't take shortcuts", Toast.LENGTH_LONG).show(); return

@@ -15,6 +15,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -75,8 +76,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
+import helium314.keyboard.latin.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -102,6 +106,7 @@ class OpenTorrentActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         TorrentEngine.ensureStarted(this)
+        OpenTorrentIconWidget.refreshAll(this)
         handleIncomingIntent(intent)
 
         setContent {
@@ -262,8 +267,31 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Open ", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = accent)
-                        Text("Torrent", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Image(
+                            painter = painterResource(R.drawable.open_torrent_widget_icon),
+                            contentDescription = "Open Torrent",
+                            modifier = Modifier.size(38.dp),
+                            contentScale = ContentScale.Fit,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                "OPEN",
+                                fontSize = 14.sp,
+                                lineHeight = 14.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 1.4.sp,
+                                color = Color(0xFFA6FF00),
+                            )
+                            Text(
+                                "TORRENT",
+                                fontSize = 15.sp,
+                                lineHeight = 15.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.0.sp,
+                                color = Color.White,
+                            )
+                        }
                     }
                     if (engineStatus.totalDownloadBps > 0L || engineStatus.totalUploadBps > 0L) {
                         Box(
