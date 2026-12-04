@@ -268,25 +268,25 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
                 ) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         Image(
-                            painter = painterResource(R.drawable.open_torrent_widget_icon),
+                            painter = painterResource(R.drawable.open_torrent_header_logo),
                             contentDescription = "Open Torrent",
-                            modifier = Modifier.size(36.dp),
-                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.height(38.dp),
+                            contentScale = ContentScale.FillHeight,
                         )
-                        Spacer(Modifier.width(9.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(
                             "OPEN ",
-                            fontSize = 18.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.Black,
-                            letterSpacing = 0.8.sp,
+                            letterSpacing = 0.7.sp,
                             color = Color(0xFFA6FF00),
                             maxLines = 1,
                         )
                         Text(
                             "TORRENT",
-                            fontSize = 18.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 0.6.sp,
+                            letterSpacing = 0.5.sp,
                             color = Color.White,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
