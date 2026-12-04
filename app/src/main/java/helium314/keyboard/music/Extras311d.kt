@@ -520,12 +520,13 @@ object Announcer {
             say(r.audio, r.rate)
             return
         }
-        // 2b. ready and near the end: start at 65% of clip duration (+ fade-out + crossfade offset) before song end
-        // so ~65% plays over the finishing song's outro and ~35% lands over the new song's intro ("hitting the post")
+        // 2b. ready and near the end: start at 65% of clip duration (+ small 20% crossfade lead) before song end
+        // so ~65% plays over the finishing song's outro and ~35% lands clearly over the new song's intro ("hitting the post").
+        // Test 440 (Jarrod): previous 75% blendOffset + FADE_OUT_MS triggered 7.5s too early, finishing 100% before the swap!
         if (r != null && r.forId == next.id) {
             val clipMs = (r.audio.size * 1000L) / r.rate
-            val blendOffset = if (MusicSettings.blendOn) (MusicSettings.blendSec * 750L).toLong() else 0L
-            val startBeforeEndMs = ((clipMs * 65L) / 100L + FADE_OUT_MS + blendOffset).coerceIn(4_000L, 26_000L)
+            val blendOffset = if (MusicSettings.blendOn) (MusicSettings.blendSec * 200L).toLong() else 0L
+            val startBeforeEndMs = ((clipMs * 65L) / 100L + blendOffset).coerceIn(3_000L, 20_000L)
             if (left <= startBeforeEndMs && speaking?.isActive != true) {
                 ready = null; songsSince = 0; spokenFor = next.id
                 android.util.Log.w("OpenWaves", "announcer: talking into ${next.title} (clip=${clipMs}ms, rate=${r.rate}, blendOff=${blendOffset}ms, 65/35 trigger=${startBeforeEndMs}ms)")
