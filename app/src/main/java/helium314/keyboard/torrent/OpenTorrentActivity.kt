@@ -270,28 +270,27 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
                         Image(
                             painter = painterResource(R.drawable.open_torrent_widget_icon),
                             contentDescription = "Open Torrent",
-                            modifier = Modifier.size(38.dp),
+                            modifier = Modifier.size(36.dp),
                             contentScale = ContentScale.Fit,
                         )
-                        Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                "OPEN",
-                                fontSize = 14.sp,
-                                lineHeight = 14.sp,
-                                fontWeight = FontWeight.Black,
-                                letterSpacing = 1.4.sp,
-                                color = Color(0xFFA6FF00),
-                            )
-                            Text(
-                                "TORRENT",
-                                fontSize = 15.sp,
-                                lineHeight = 15.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 1.0.sp,
-                                color = Color.White,
-                            )
-                        }
+                        Spacer(Modifier.width(9.dp))
+                        Text(
+                            "OPEN ",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 0.8.sp,
+                            color = Color(0xFFA6FF00),
+                            maxLines = 1,
+                        )
+                        Text(
+                            "TORRENT",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.6.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     if (engineStatus.totalDownloadBps > 0L || engineStatus.totalUploadBps > 0L) {
                         Box(
