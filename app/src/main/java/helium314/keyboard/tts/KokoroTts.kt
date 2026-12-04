@@ -136,7 +136,7 @@ object KokoroTts {
 
     // ---- engine ----
 
-    private val slotLocks = Array(2) { Any() }
+    private val slotLocks = Array(2) { java.util.concurrent.locks.ReentrantLock() }
     private val slotTts = arrayOfNulls<OfflineTts>(2)
     private val slotBritish = arrayOfNulls<Boolean>(2)
     private val slotThreads = arrayOfNulls<Int>(2)
@@ -153,7 +153,9 @@ object KokoroTts {
     fun engineAt(ctx: Context, voice: Voice, slot: Int, maxThreads: Int = 2): OfflineTts {
         val s = slot.coerceIn(0, slotLocks.lastIndex)
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, maxThreads.coerceAtLeast(1))
-        synchronized(slotLocks[s]) {
+        val lock = slotLocks[s]
+        lock.lock()
+        try {
             slotTts[s]?.let { if (slotBritish[s] == voice.british && slotThreads[s] == threads) return it }
             slotTts[s]?.release(); slotTts[s] = null
             val d = dir(ctx)
@@ -176,6 +178,8 @@ object KokoroTts {
             Log.w(TAG, "Kokoro[$s] ready in ${System.currentTimeMillis() - t0} ms (british=${voice.british}, threads=$threads)")
             slotTts[s] = e; slotBritish[s] = voice.british; slotThreads[s] = threads
             return e
+        } finally {
+            lock.unlock()
         }
     }
 
@@ -183,12 +187,46 @@ object KokoroTts {
      * Thread-safe synthesis on [slot] (0 or 1): holds [slotLocks][slot] across BOTH engine load/release
      * and native `generate()`, making use-after-free crashes impossible during rapid US/UK voice switching (test 426, Jarrod)
      * while keeping slot 0 and slot 1 running 100% in parallel.
+     *
+     * Checks [isCancelled] AFTER acquiring the lock (test 447) so cancelled tasks never pile up behind
+     * a finishing native call, and supports [preferFreeSlot] so Chunk #1 grabs an idle slot immediately.
      */
-    fun generateAt(ctx: Context, voice: Voice, slot: Int, text: String, speed: Float, maxThreads: Int = 2): FloatArray {
-        val s = slot.coerceIn(0, slotLocks.lastIndex)
-        synchronized(slotLocks[s]) {
-            val eng = engineAt(ctx, voice, s, maxThreads)
+    fun generateAt(
+        ctx: Context,
+        voice: Voice,
+        slot: Int,
+        text: String,
+        speed: Float,
+        maxThreads: Int = 2,
+        isCancelled: () -> Boolean = { false },
+        preferFreeSlot: Boolean = false,
+    ): FloatArray {
+        if (isCancelled()) return FloatArray(0)
+        val preferred = slot.coerceIn(0, slotLocks.lastIndex)
+        var acquiredSlot = -1
+        if (preferFreeSlot) {
+            for (cand in intArrayOf(preferred, 1 - preferred)) {
+                if (slotLocks[cand].tryLock()) {
+                    acquiredSlot = cand
+                    break
+                }
+            }
+        }
+        if (acquiredSlot < 0) {
+            acquiredSlot = preferred
+            try {
+                slotLocks[acquiredSlot].lockInterruptibly()
+            } catch (_: InterruptedException) {
+                return FloatArray(0)
+            }
+        }
+        try {
+            if (isCancelled()) return FloatArray(0)
+            val eng = engineAt(ctx, voice, acquiredSlot, maxThreads)
+            if (isCancelled()) return FloatArray(0)
             return eng.generate(text, sid = voice.sid, speed = speed).samples
+        } finally {
+            slotLocks[acquiredSlot].unlock()
         }
     }
 
@@ -205,8 +243,11 @@ object KokoroTts {
 
     fun release() {
         for (s in slotLocks.indices) {
-            synchronized(slotLocks[s]) {
+            slotLocks[s].lock()
+            try {
                 slotTts[s]?.release(); slotTts[s] = null; slotBritish[s] = null; slotThreads[s] = null
+            } finally {
+                slotLocks[s].unlock()
             }
         }
     }

@@ -318,15 +318,23 @@ private class ReaderSpeaker {
         pool?.shutdownNow(); pool = null
     }
 
-    /** Splits a paragraph's words into natural sentence-sized chunks (10..28 words) so Kokoro avoids per-call overhead on tiny fragments. */
-    private fun splitSentenceChunks(words: List<String>): List<Pair<Int, List<String>>> {
+    /**
+     * Splits a paragraph's words into natural sentence-sized chunks (10..28 words) so Kokoro avoids per-call overhead.
+     * When [fastFirstChunk] is true (very first paragraph after tapping Play), keeps the opening chunk short (6..12 words)
+     * so audio begins playing in ~2-3 s instead of waiting ~10 s for a 28-word chunk (test 447, Jarrod).
+     */
+    private fun splitSentenceChunks(words: List<String>, fastFirstChunk: Boolean = false): List<Pair<Int, List<String>>> {
         if (words.isEmpty()) return emptyList()
         val out = ArrayList<Pair<Int, List<String>>>()
         var start = 0
         for (i in words.indices) {
             val len = i - start + 1
-            val endOfSent = isSentenceEnd(words[i]) && len >= 10
-            val tooLong = len >= 24 && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || len >= 28)
+            val isFirst = fastFirstChunk && out.isEmpty()
+            val minSent = if (isFirst) 5 else 10
+            val softMax = if (isFirst) 9 else 24
+            val hardMax = if (isFirst) 12 else 28
+            val endOfSent = isSentenceEnd(words[i]) && len >= minSent
+            val tooLong = len >= softMax && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || len >= hardMax)
             if (endOfSent || tooLong || i == words.lastIndex) {
                 out += start to words.subList(start, i + 1)
                 start = i + 1
@@ -460,7 +468,7 @@ private class ReaderSpeaker {
                     val text = paragraphs[idx].trim()
                     if (text.isEmpty()) { idx++; continue }
                     val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                    val chunks = splitSentenceChunks(words)
+                    val chunks = splitSentenceChunks(words, fastFirstChunk = (seq == 0))
                     for (ci in chunks.indices) {
                         if (gen.get() != myGen) return@Thread
                         // Thermal protection (test 418, Jarrod): if phone gets hot, pace pre-generation to <=2 chunks ahead so it cools down
@@ -474,7 +482,8 @@ private class ReaderSpeaker {
                         if (speakText.isEmpty()) continue
                         val paraIdxCopy = idx
                         val isLastInPara = ci == chunks.lastIndex
-                        val slot = seq % 2
+                        val seqNum = seq
+                        val slot = seqNum % 2
                         seq++
                         val fut = synthPool.submit(Callable {
                             if (gen.get() != myGen) return@Callable endMarker
@@ -482,8 +491,18 @@ private class ReaderSpeaker {
                                 val t0 = System.currentTimeMillis()
                                 val prepared = Pronounce.prepare(speakText, knownWords)
                                 if (gen.get() != myGen) return@Callable endMarker
-                                // Thread-safe slot synthesis: prevents native crash if user rapidly switches US <-> UK voices (test 426)
-                                val rawSamples = KokoroTts.generateAt(app, voice.kokoro, slot = slot, text = prepared, speed = speed, maxThreads = 2)
+                                // Thread-safe slot synthesis with in-lock cancellation check + free-slot fast start (test 447, Jarrod)
+                                val rawSamples = KokoroTts.generateAt(
+                                    ctx = app,
+                                    voice = voice.kokoro,
+                                    slot = slot,
+                                    text = prepared,
+                                    speed = speed,
+                                    maxThreads = 2,
+                                    isCancelled = { gen.get() != myGen },
+                                    preferFreeSlot = (seqNum == 0),
+                                )
+                                if (gen.get() != myGen || rawSamples.isEmpty()) return@Callable endMarker
                                 val samples = smoothChunkEdges(rawSamples, KokoroTts.RATE)
                                 if (gen.get() != myGen) return@Callable endMarker
                                 val genMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
@@ -763,6 +782,14 @@ private fun OpenReaderApp(
     var books by remember { mutableStateOf(BookReaderStore.list(ctx)) }
     var audiobooks by remember { mutableStateOf(AudiobookStore.list(ctx)) }
     var libraryTab by remember { mutableIntStateOf(0) } // 0 = Books, 1 = Audiobooks
+    var playingAb by remember { mutableStateOf<SavedAudiobook?>(null) }
+    var abPlaying by remember { mutableStateOf(false) }
+    var abTrackIdx by remember { mutableIntStateOf(0) }
+    var abPosMs by remember { mutableLongStateOf(0L) }
+    var abDurMs by remember { mutableLongStateOf(0L) }
+    var abSpeed by remember { mutableFloatStateOf(prefs.getFloat("ab_speed", 1.0f)) }
+    val abPlayerRef = remember { arrayOfNulls<android.media.MediaPlayer>(1) }
+    val abFocusReqRef = remember { arrayOfNulls<AudioFocusRequest>(1) }
     var activeBook by remember { mutableStateOf<ReaderBook?>(null) }
     var chapters by remember { mutableStateOf<List<ReaderChapter>>(emptyList()) }
     var chapterIdx by remember { mutableIntStateOf(0) }
@@ -813,13 +840,17 @@ private fun OpenReaderApp(
 
     fun openBook(book: ReaderBook) {
         speaker.stop(); playing = false; busyText = null
-        val loaded = BookReaderStore.loadChapters(ctx, book.id)
-        chapters = loaded
-        chapterIdx = book.chapterIndex.coerceIn(0, (loaded.size - 1).coerceAtLeast(0))
-        val chParas = loaded.getOrNull(chapterIdx)?.paragraphs.orEmpty()
-        paraIdx = book.paragraphIndex.coerceIn(0, (chParas.size - 1).coerceAtLeast(0))
-        bookmarks = BookReaderStore.bookmarks(ctx, book.id)
-        activeBook = book
+        scope.launch {
+            val (loaded, bms) = withContext(Dispatchers.IO) {
+                BookReaderStore.loadChapters(ctx, book.id) to BookReaderStore.bookmarks(ctx, book.id)
+            }
+            chapters = loaded
+            chapterIdx = book.chapterIndex.coerceIn(0, (loaded.size - 1).coerceAtLeast(0))
+            val chParas = loaded.getOrNull(chapterIdx)?.paragraphs.orEmpty()
+            paraIdx = book.paragraphIndex.coerceIn(0, (chParas.size - 1).coerceAtLeast(0))
+            bookmarks = bms
+            activeBook = book
+        }
     }
 
     // If opened with text from the keyboard, create a quick reading doc and open it straight away
@@ -842,8 +873,13 @@ private fun OpenReaderApp(
         chapterIdx = chI
         paraIdx = pI.coerceIn(0, ch.paragraphs.lastIndex)
         playing = true
+        // Stop any playing audiobook so TTS and audiobook never overlap (test 447)
+        if (abPlaying) {
+            runCatching { abPlayerRef[0]?.pause() }
+            abPlaying = false
+        }
         activeBook?.let { b ->
-            BookReaderStore.updateProgress(ctx, b.id, chI, paraIdx)
+            scope.launch(Dispatchers.IO) { BookReaderStore.updateProgress(ctx, b.id, chI, paraIdx) }
             ReaderPlaybackService.start(
                 ctx = ctx,
                 bookTitle = b.title,
@@ -868,7 +904,7 @@ private fun OpenReaderApp(
                 }
             },
             onWord = { w -> scope.launch(Dispatchers.Main) { currentWordIdx = w } },
-            onBusy = { msg -> scope.launch(Dispatchers.Main) { busyText = msg } },
+            onBusy = { msg -> scope.launch(Dispatchers.Main) { if (msg == null || playing) busyText = msg } },
             onFinishedChapter = {
                 scope.launch(Dispatchers.Main) {
                     if (chI + 1 < chapters.size) {
@@ -966,15 +1002,7 @@ private fun OpenReaderApp(
         }
     }
 
-    // ---- SAVED AUDIOBOOKS PLAYER STATE (test 445, Jarrod) ----
-    var playingAb by remember { mutableStateOf<SavedAudiobook?>(null) }
-    var abPlaying by remember { mutableStateOf(false) }
-    var abTrackIdx by remember { mutableIntStateOf(0) }
-    var abPosMs by remember { mutableLongStateOf(0L) }
-    var abDurMs by remember { mutableLongStateOf(0L) }
-    var abSpeed by remember { mutableFloatStateOf(prefs.getFloat("ab_speed", 1.0f)) }
-    val abPlayerRef = remember { arrayOfNulls<android.media.MediaPlayer>(1) }
-
+    // ---- SAVED AUDIOBOOKS PLAYER CONTROLS (test 445 / 447, Jarrod) ----
     fun saveAbProgressNow() {
         val cur = playingAb ?: return
         val mp = abPlayerRef[0]
@@ -984,12 +1012,22 @@ private fun OpenReaderApp(
         audiobooks = AudiobookStore.list(ctx)
     }
 
+    fun abandonAbFocus() {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val fr = abFocusReqRef[0]
+            abFocusReqRef[0] = null
+            if (am != null && fr != null) runCatching { am.abandonAudioFocusRequest(fr) }
+        }
+    }
+
     fun stopAudiobook() {
         saveAbProgressNow()
         runCatching { abPlayerRef[0]?.stop() }
         runCatching { abPlayerRef[0]?.release() }
         abPlayerRef[0] = null
         abPlaying = false
+        abandonAbFocus()
     }
 
     fun playAudiobookTrack(ab: SavedAudiobook, trackIdx: Int, seekMs: Long) {
@@ -1009,14 +1047,40 @@ private fun OpenReaderApp(
         runCatching { abPlayerRef[0]?.release() }
         abPlayerRef[0] = null
 
+        val abAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (am != null) {
+                abandonAbFocus()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(abAttrs)
+                    .setOnAudioFocusChangeListener { change ->
+                        when (change) {
+                            AudioManager.AUDIOFOCUS_LOSS,
+                            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                                if (abPlaying) {
+                                    runCatching { abPlayerRef[0]?.pause() }
+                                    scope.launch(Dispatchers.Main) {
+                                        abPlaying = false
+                                        saveAbProgressNow()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .build()
+                abFocusReqRef[0] = req
+                runCatching { am.requestAudioFocus(req) }
+            }
+        }
+
         val mp = android.media.MediaPlayer()
         try {
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
+            mp.setAudioAttributes(abAttrs)
             mp.setDataSource(path)
             mp.prepare()
             val dur = mp.duration.toLong().coerceAtLeast(0L)
