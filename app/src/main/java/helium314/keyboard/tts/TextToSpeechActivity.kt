@@ -41,15 +41,16 @@ import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 
-/** One voice of any engine (Kokoro, Velvet / Pocket TTS, or Zonos). */
+/** One voice of any engine (Kokoro, Supertonic 3, or Zonos). */
 class TtsVoice(val engine: String, val id: String, val name: String, val female: Boolean, val badge: String, val about: String,
-               val kokoro: KokoroTts.Voice? = null, val zonos: ZonosTts.Voice? = null, val pocket: PocketTts.Voice? = null) {
+               val kokoro: KokoroTts.Voice? = null, val zonos: ZonosTts.Voice? = null, val supertonic: SupertonicTts.Voice? = null) {
     val custom get() = zonos?.file != null
 }
 
 /**
  * Text to speech tile: type or bring words from the chat, pick an engine (⚡ Kokoro, small and quick;
- * 🎙️ Velvet / Pocket TTS, fast and natural; or ✨ Zonos, the richest) and a voice, hear it, share or save it.
+ * 🎙️ Supertonic 3, 44.1 kHz studio voices; or ✨ Zonos, ultra-expressive & voice cloning) and a voice,
+ * hear it, share or save it.
  */
 class TextToSpeechActivity : Activity(), Themed {
     /** 🎨 this screen's own theme, same picker as Local Image (Jarrod, test 191); Make a voice uses it too. */
@@ -59,10 +60,10 @@ class TextToSpeechActivity : Activity(), Themed {
         private const val TAG = "TextToSpeech"
         private val SPEEDS = listOf(0.8f to "🐢 Slower", 1.0f to "Normal", 1.25f to "🐇 Faster")
         const val KOKORO = "kokoro"
-        const val POCKET = "pocket"
+        const val SUPERTONIC = "supertonic"
         const val ZONOS = "zonos"
         val KOKORO_VOICES = KokoroTts.VOICES.map { TtsVoice(KOKORO, it.id, it.name, it.female, if (it.british) "🇬🇧" else "🇺🇸", it.about, kokoro = it) }
-        val POCKET_VOICES = PocketTts.VOICES.map { TtsVoice(POCKET, "p_" + it.id, it.name, it.female, it.flag, it.about, pocket = it) }
+        val SUPERTONIC_VOICES = SupertonicTts.VOICES.map { TtsVoice(SUPERTONIC, "st_" + it.id, it.name, it.female, it.flag, it.about, supertonic = it) }
         val ZONOS_VOICES = ZonosTts.VOICES.map { zonosVoice(it) }
         private fun zonosVoice(v: ZonosTts.Voice) = TtsVoice(ZONOS, "z_" + v.id, v.name, v.female, v.flag, v.about, zonos = v)
         private const val MAKE_VOICE = 7
@@ -107,7 +108,7 @@ class TextToSpeechActivity : Activity(), Themed {
         actionBar?.hide()
         engine = when (prefs.getString("engine", KOKORO)) {
             ZONOS -> if (ZonosTts.supported(this)) ZONOS else KOKORO
-            POCKET -> POCKET
+            SUPERTONIC, "pocket" -> SUPERTONIC
             else -> KOKORO
         }
         voice = voicesOf(engine).firstOrNull { it.id == prefs.getString("voice_$engine", null) } ?: voicesOf(engine)[0]
@@ -150,15 +151,15 @@ class TextToSpeechActivity : Activity(), Themed {
         textRow.addView(UiKit.chip(this, "✕ Clear") { input.setText("") }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40f)))
         root.addView(textRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8f) })
 
-        // engine: Kokoro (tiny, quick), Velvet / Pocket TTS (fast & natural), or Zonos (richest)
+        // engine: Kokoro (tiny, quick), Supertonic 3 (fast 44.1 kHz studio), or Zonos (richest)
         root.addView(label("ENGINE"))
         val engSeg = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
             background = UiKit.card(this@TextToSpeechActivity, 20f)
         }
-        for ((id, name) in listOf(KOKORO to "⚡ Kokoro", POCKET to "🎙️ Velvet", ZONOS to "✨ Zonos")) {
+        for ((id, name) in listOf(KOKORO to "⚡ Kokoro", SUPERTONIC to "🎙️ Supertonic", ZONOS to "✨ Zonos")) {
             val b = TextView(this).apply {
-                text = name; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f); setPadding(0, dp(9f), 0, dp(9f))
+                text = name; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setPadding(0, dp(9f), 0, dp(9f))
                 setOnClickListener { pickEngine(id) }
             }
             engineButtons.add(b)
@@ -235,12 +236,12 @@ class TextToSpeechActivity : Activity(), Themed {
     /** Voices for the chosen engine (Zonos adds the ones you made). */
     private fun voicesOf(e: String) = when (e) {
         ZONOS -> ZONOS_VOICES + VoiceClones.list(this).map { zonosVoice(it) }
-        POCKET -> POCKET_VOICES
+        SUPERTONIC -> SUPERTONIC_VOICES
         else -> KOKORO_VOICES
     }
     private fun installed(e: String = engine) = when (e) {
         ZONOS -> ZonosTts.installed(this)
-        POCKET -> PocketTts.installed(this)
+        SUPERTONIC -> SupertonicTts.installed(this)
         else -> KokoroTts.installed(this)
     }
 
@@ -252,7 +253,7 @@ class TextToSpeechActivity : Activity(), Themed {
             runCatching {
                 when (v.engine) {
                     ZONOS -> ZonosTts.start(this)
-                    POCKET -> PocketTts.warm(this)
+                    SUPERTONIC -> SupertonicTts.warm(this)
                     else -> { KokoroTts.knownWords(this, v.kokoro!!); KokoroTts.engine(this, v.kokoro) }
                 }
             }.onFailure { Log.w(TAG, "warm-up failed", it) }
@@ -262,7 +263,7 @@ class TextToSpeechActivity : Activity(), Themed {
     private fun pickEngine(e: String) {
         if (busy || e == engine) return
         if (e == ZONOS && !ZonosTts.supported(this)) {
-            AlertDialog.Builder(this).setTitle("✨ Zonos").setMessage("Zonos needs a newer phone chip (like a Galaxy S22 or later). Kokoro and Velvet work on every phone.")
+            AlertDialog.Builder(this).setTitle("✨ Zonos").setMessage("Zonos needs a newer phone chip (like a Galaxy S22 or later). Kokoro and Supertonic work on every phone.")
                 .setPositiveButton("OK", null).show()
             return
         }
@@ -271,7 +272,7 @@ class TextToSpeechActivity : Activity(), Themed {
         voice = voicesOf(e).firstOrNull { it.id == prefs.getString("voice_$e", null) } ?: voicesOf(e)[0]
         lastAudio = null; status.text = ""
         if (e != ZONOS) ZonosTts.stop() // frees Zonos memory when switching away
-        if (e != POCKET) PocketTts.release() // frees Pocket TTS memory when switching away
+        if (e != SUPERTONIC) SupertonicTts.release() // frees Supertonic memory when switching away
         buildVoices(); refresh(); warm()
     }
 
@@ -375,15 +376,15 @@ class TextToSpeechActivity : Activity(), Themed {
 
     private fun refresh() {
         val installed = installed()
-        listOf(KOKORO, POCKET, ZONOS).forEachIndexed { i, e -> UiKit.setChosen(engineButtons[i], e == engine, textColor) }
+        listOf(KOKORO, SUPERTONIC, ZONOS).forEachIndexed { i, e -> UiKit.setChosen(engineButtons[i], e == engine, textColor) }
         downloadText.text = when (engine) {
             ZONOS -> "One-time download of about ${mb(ZonosTts.missingBytes(this))} MB (a big, very natural model). After that everything runs on your phone, even with no internet. Wi-Fi recommended."
-            POCKET -> "One-time download of about ${mb(PocketTts.missingBytes(this))} MB (Velvet / Pocket TTS — fast, natural real-time voices). Works in TTS, Open Chat, and Open Waves DJ."
+            SUPERTONIC -> "One-time download of about ${mb(SupertonicTts.missingBytes(this))} MB (Supertonic 3 — ultra-fast 44.1 kHz studio voices). Shared across TTS, Open Chat, Open Read & Open Waves DJ."
             else -> "One-time download of about ${mb(KokoroTts.missingBytes(this))} MB. After that everything runs on your phone, even with no internet."
         }
         credit.text = when (engine) {
             ZONOS -> "Voices: ZONOS3-Mini by Zyphra (Apache 2.0), run on your phone by its own engine (MIT)."
-            POCKET -> "Voices: Velvet / Pocket-TTS by Kyutai (CC-BY-4.0 / Apache 2.0), run on your phone by sherpa-onnx."
+            SUPERTONIC -> "Voices: Supertonic 3 by Supertone (MIT), 44.1 kHz studio audio run on your phone by sherpa-onnx."
             else -> "Voices: Kokoro-82M by hexgrad (Apache 2.0), run on your phone by sherpa-onnx."
         }
         for ((id, card) in voiceCards) {
@@ -420,7 +421,7 @@ class TextToSpeechActivity : Activity(), Themed {
                 }
                 when (e) {
                     ZONOS -> ZonosTts.download(this, { !downloading || isDestroyed }, onProgress)
-                    POCKET -> PocketTts.download(this, { !downloading || isDestroyed }, onProgress)
+                    SUPERTONIC -> SupertonicTts.download(this, { !downloading || isDestroyed }, onProgress)
                     else -> KokoroTts.download(this, { !downloading || isDestroyed }, onProgress)
                 }
             }
@@ -451,7 +452,7 @@ class TextToSpeechActivity : Activity(), Themed {
         val v = voice; val s = speed
         val rate = when (v.engine) {
             ZONOS -> ZonosTts.RATE
-            POCKET -> PocketTts.RATE
+            SUPERTONIC -> SupertonicTts.RATE
             else -> KokoroTts.RATE
         }
         (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(input.windowToken, 0)
@@ -490,9 +491,9 @@ class TextToSpeechActivity : Activity(), Themed {
                             runOnUiThread { progress.progress = (made * 1000 / expected).toInt().coerceAtMost(990) }
                         }
                     }
-                    POCKET -> {
+                    SUPERTONIC -> {
                         val expected = (text.length / 15f * rate).coerceAtLeast(rate.toFloat())
-                        PocketTts.generateStream(this, v.pocket!!, text, speed = s, maxThreads = 4, isCancelled = { stopping }) { samples ->
+                        SupertonicTts.generateStream(this, v.supertonic!!, text, speed = s, maxThreads = 4, isCancelled = { stopping }) { samples ->
                             if (stopping) return@generateStream false
                             all.add(samples); queue.put(samples)
                             val made = all.sumOf { it.size }
@@ -541,7 +542,7 @@ class TextToSpeechActivity : Activity(), Themed {
         stopPlayback()
         val rate = when (v.engine) {
             ZONOS -> ZonosTts.RATE
-            POCKET -> PocketTts.RATE
+            SUPERTONIC -> SupertonicTts.RATE
             else -> KokoroTts.RATE
         }
         previews[v.id]?.let { playSamples(it, rate); return }
@@ -556,7 +557,7 @@ class TextToSpeechActivity : Activity(), Themed {
                         ZonosTts.speak(this, hello, v.zonos!!, null, { false }) { parts.add(it) }
                         join(parts)
                     }
-                    POCKET -> PocketTts.generate(this, v.pocket!!, hello, speed = 1.0f, maxThreads = 4)
+                    SUPERTONIC -> SupertonicTts.generate(this, v.supertonic!!, hello, speed = 1.0f, maxThreads = 4)
                     else -> KokoroTts.cleanAudio(KokoroTts.engine(this, v.kokoro!!).generate(hello, v.kokoro.sid, 1.0f).samples, KokoroTts.RATE)
                 }
                 previews[v.id] = a
@@ -685,8 +686,8 @@ class TextToSpeechActivity : Activity(), Themed {
             .setMessage(
                 "• Type or paste words, or open this from the keyboard while writing: what you've written comes along.\n\n" +
                     "• Three engines. ⚡ Kokoro is tiny (${mb(KokoroTts.TOTAL_BYTES)} MB) and super quick: Heart, Bella and Emma (British), " +
-                    "Fenrir, Michael and Puck. 🎙️ Velvet (Pocket TTS) is fast in real time and natural (${mb(PocketTts.TOTAL_BYTES)} MB) — " +
-                    "works in TTS, Open Chat, Open Read, and Open Waves DJ: Alba, Bria, Fantine, Eponine, Marius, Javert, Jean and Oliver. " +
+                    "Fenrir, Michael and Puck. 🎙️ Supertonic 3 is ultra-fast (${mb(SupertonicTts.TOTAL_BYTES)} MB) with studio 44.1 kHz voices — " +
+                    "works in TTS, Open Chat, Open Read, and Open Waves DJ: Aria, Maya, Chloe, Zoe, Clara (British), Liam, Noah, Ethan, Lucas and Arthur (British). " +
                     "✨ Zonos (ZONOS3-Mini) is bigger (${mb(ZonosTts.TOTAL_BYTES)} MB) and ultra-expressive: " +
                     "Savannah, Imogen (British), Wyatt, Rupert (British) and Cillian (Irish), plus fun voices: Willow whispers, Sakura is anime, " +
                     "Morgana is a witch, Jett is energetic and Thaddeus is an announcer.\n\n" +
@@ -698,15 +699,15 @@ class TextToSpeechActivity : Activity(), Themed {
             )
             .setPositiveButton("OK", null)
         val e = engine
-        val name = when (e) { ZONOS -> "Zonos"; POCKET -> "Velvet"; else -> "Kokoro" }
-        val sizeBytes = when (e) { ZONOS -> ZonosTts.TOTAL_BYTES; POCKET -> PocketTts.TOTAL_BYTES; else -> KokoroTts.TOTAL_BYTES }
+        val name = when (e) { ZONOS -> "Zonos"; SUPERTONIC -> "Supertonic"; else -> "Kokoro" }
+        val sizeBytes = when (e) { ZONOS -> ZonosTts.TOTAL_BYTES; SUPERTONIC -> SupertonicTts.TOTAL_BYTES; else -> KokoroTts.TOTAL_BYTES }
         if (installed) b.setNeutralButton("Remove $name (${mb(sizeBytes)} MB)") { _, _ ->
             AlertDialog.Builder(this).setMessage("Remove the $name voices from this phone? You can download them again any time.")
                 .setPositiveButton("Remove") { _, _ ->
                     stopPlayback()
                     when (e) {
                         ZONOS -> ZonosTts.delete(this)
-                        POCKET -> PocketTts.delete(this)
+                        SUPERTONIC -> SupertonicTts.delete(this)
                         else -> KokoroTts.delete(this)
                     }
                     previews.clear(); lastAudio = null; refresh()
@@ -731,7 +732,7 @@ class TextToSpeechActivity : Activity(), Themed {
         stopPlayback()
         if (isFinishing) {
             ZonosTts.stop() // free the engine's memory once the screen is closed
-            PocketTts.release()
+            SupertonicTts.release()
         }
         super.onDestroy()
     }

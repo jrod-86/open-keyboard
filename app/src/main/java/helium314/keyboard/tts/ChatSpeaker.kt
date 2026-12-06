@@ -32,10 +32,10 @@ class ChatSpeaker(context: Context) {
         private const val IDLE_RELEASE_MS = 60_000L
         private val END = Any()
 
-        /** The voices Open Chat can speak with: fast real-time Kokoro + Velvet (Pocket TTS). Zonos removed from Open Chat (test 452, Jarrod). */
+        /** The voices Open Chat can speak with: fast real-time Supertonic 3 + Kokoro. Zonos removed from Open Chat (test 452/454, Jarrod). */
         fun voices(ctx: Context): List<TtsVoice> {
             val out = ArrayList<TtsVoice>()
-            if (PocketTts.installed(ctx)) out += TextToSpeechActivity.POCKET_VOICES
+            if (SupertonicTts.installed(ctx)) out += TextToSpeechActivity.SUPERTONIC_VOICES
             if (KokoroTts.installed(ctx)) out += TextToSpeechActivity.KOKORO_VOICES
             return out
         }
@@ -118,7 +118,7 @@ class ChatSpeaker(context: Context) {
         lastMaker?.join(10_000)
         if (session?.stopped == false) return
         runCatching { KokoroTts.release() }
-        runCatching { PocketTts.release() }
+        runCatching { SupertonicTts.release() }
         Log.i(TAG, "voice engines freed")
     }
 
@@ -131,7 +131,7 @@ class ChatSpeaker(context: Context) {
         /** The chat model has finished writing: the voice has the processor to itself again. */
         @Volatile var allText = false
         private val rate = when (voice.engine) {
-            TextToSpeechActivity.POCKET -> PocketTts.RATE
+            TextToSpeechActivity.SUPERTONIC -> SupertonicTts.RATE
             TextToSpeechActivity.ZONOS -> ZonosTts.RATE
             else -> KokoroTts.RATE
         }
@@ -258,9 +258,9 @@ class ChatSpeaker(context: Context) {
 
         private fun make(text: String) {
             when (voice.engine) {
-                TextToSpeechActivity.POCKET -> {
-                    val p = voice.pocket!!
-                    PocketTts.generateStream(ctx, p, text, speed = 1.0f, maxThreads = 2, isCancelled = { stopped }) { samples ->
+                TextToSpeechActivity.SUPERTONIC -> {
+                    val s = voice.supertonic!!
+                    SupertonicTts.generateStream(ctx, s, text, speed = 1.0f, steps = 8, maxThreads = 2, isCancelled = { stopped }) { samples ->
                         audio.put(samples)
                         !stopped
                     }

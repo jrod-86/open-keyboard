@@ -25,7 +25,7 @@ object ModelManager {
     private val known = listOf(
         Known("voice-models", "Voice typing", "Voice typing, Chat Talk mode, voice commands"),
         Known("tts-models/kokoro-v1", "Kokoro voices", "TTS, Open Chat, Open Read, Open Waves DJ"),
-        Known("tts-models/pocket-v1", "Velvet (Pocket) voices", "TTS, Open Chat, Open Read, Open Waves DJ"),
+        Known("tts-models/supertonic3-v1", "Supertonic 3 voices (44kHz)", "TTS, Open Chat, Open Read, Open Waves DJ"),
         Known("tts-models/zonos3-mini", "Zonos voices", "TTS, Open Waves DJ"),
         Known("tts-models/zonos3-clone", "Make a voice (cloning)", "TTS"),
         Known("tts-voices", "Voices you made", "TTS, Chat", userMade = true),
@@ -110,7 +110,7 @@ object ModelManager {
             }
         }
         if (e.file.path.contains("kokoro")) runCatching { helium314.keyboard.tts.KokoroTts.release() }
-        if (e.file.path.contains("pocket")) runCatching { helium314.keyboard.tts.PocketTts.release() }
+        if (e.file.path.contains("supertonic")) runCatching { helium314.keyboard.tts.SupertonicTts.release() }
         if (e.file.path.contains("zonos")) runCatching { helium314.keyboard.tts.ZonosTts.stop() }
         val ok = if (e.file.isDirectory) e.file.deleteRecursively() else e.file.delete().also { File(e.file.path + ".ok").delete() }
         WritingTools.forgetReady()

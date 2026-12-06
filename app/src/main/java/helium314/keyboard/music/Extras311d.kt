@@ -289,10 +289,10 @@ object Announcer {
     fun style(ctx: Context) = prefs(ctx).getInt("ann_style", 0)
     /** test 330 (Jarrod): 0 = Short (~6-8 s), 1 = Medium (~12-15 s), 2 = Long (~18-22 s) */
     fun length(ctx: Context) = prefs(ctx).getInt("ann_len", 1).coerceIn(0, 2)
-    /** test 355 / 452 (Jarrod): 0 = Savannah (Zonos · richest), 1 = Heart (Kokoro · low battery), 2 = Velvet (Pocket · fast & natural) */
+    /** test 355 / 454 (Jarrod): 0 = Savannah (Zonos · richest), 1 = Heart (Kokoro · low battery), 2 = Supertonic 3 (fast 44.1 kHz studio) */
     fun voiceEngine(ctx: Context) = prefs(ctx).getInt("ann_voice_eng", 0).coerceIn(0, 2)
-    /** test 452 (Jarrod): chosen Velvet (Pocket TTS) DJ voice id */
-    fun pocketVoiceId(ctx: Context) = prefs(ctx).getString("ann_pocket_voice", "alba") ?: "alba"
+    /** test 454 (Jarrod): chosen Supertonic 3 DJ voice id */
+    fun supertonicVoiceId(ctx: Context) = prefs(ctx).getString("ann_supertonic_voice", "f1") ?: "f1"
     /** test 341 (Jarrod): battery warning dialog when enabling DJ in Settings (dismissible with "Don't show again") */
     fun showBatteryWarn(ctx: Context) = !prefs(ctx).getBoolean("ann_no_batt_warn", false)
     fun hideBatteryWarn(ctx: Context) { prefs(ctx).edit().putBoolean("ann_no_batt_warn", true).apply() }
@@ -318,7 +318,7 @@ object Announcer {
                     ttsLock.withLock {
                         runCatching { helium314.keyboard.tts.ZonosTts.stop() }
                         runCatching { helium314.keyboard.tts.KokoroTts.release() }
-                        runCatching { helium314.keyboard.tts.PocketTts.release() }
+                        runCatching { helium314.keyboard.tts.SupertonicTts.release() }
                     }
                 }
             }
@@ -329,7 +329,7 @@ object Announcer {
                     ttsLock.withLock {
                         runCatching { helium314.keyboard.tts.ZonosTts.stop() }
                         runCatching { helium314.keyboard.tts.KokoroTts.release() }
-                        runCatching { helium314.keyboard.tts.PocketTts.release() }
+                        runCatching { helium314.keyboard.tts.SupertonicTts.release() }
                     }
                 }
             }
@@ -364,19 +364,19 @@ object Announcer {
     /** fade-out ramp duration before Savannah begins speaking */
     private const val FADE_OUT_MS = 700L
 
-    // test 317/355/452 (Jarrod): Savannah (Zonos), Heart (Kokoro · low battery), or Velvet (Pocket · fast & natural)
+    // test 317/355/454 (Jarrod): Savannah (Zonos), Heart (Kokoro · low battery), or Supertonic 3 (fast 44.1 kHz studio)
     private fun zonosVoice() = helium314.keyboard.tts.ZonosTts.VOICES.firstOrNull { it.id == "savannah" }
         ?: helium314.keyboard.tts.ZonosTts.VOICES[0]
     private fun kokoroHeart() = helium314.keyboard.tts.KokoroTts.VOICES.firstOrNull { it.id == "af_heart" }
         ?: helium314.keyboard.tts.KokoroTts.VOICES[0]
-    private fun pocketVoice(ctx: Context) = helium314.keyboard.tts.PocketTts.VOICES.firstOrNull { it.id == pocketVoiceId(ctx) }
-        ?: helium314.keyboard.tts.PocketTts.VOICES[0]
+    private fun supertonicVoice(ctx: Context) = helium314.keyboard.tts.SupertonicTts.VOICES.firstOrNull { it.id == supertonicVoiceId(ctx) }
+        ?: helium314.keyboard.tts.SupertonicTts.VOICES[0]
     fun zonosReady(ctx: Context) = helium314.keyboard.tts.ZonosTts.installed(ctx) && helium314.keyboard.tts.ZonosTts.supported(ctx)
     fun kokoroReady(ctx: Context) = helium314.keyboard.tts.KokoroTts.installed(ctx)
-    fun pocketReady(ctx: Context) = helium314.keyboard.tts.PocketTts.installed(ctx)
+    fun supertonicReady(ctx: Context) = helium314.keyboard.tts.SupertonicTts.installed(ctx)
     fun ready(ctx: Context) = when (voiceEngine(ctx)) {
         1 -> kokoroReady(ctx)
-        2 -> pocketReady(ctx)
+        2 -> supertonicReady(ctx)
         else -> zonosReady(ctx)
     }
 
@@ -388,13 +388,13 @@ object Announcer {
             ttsLock.withLock {
                 runCatching { helium314.keyboard.tts.ZonosTts.stop() }
                 runCatching { helium314.keyboard.tts.KokoroTts.release() }
-                runCatching { helium314.keyboard.tts.PocketTts.release() }
+                runCatching { helium314.keyboard.tts.SupertonicTts.release() }
             }
         }
     }
 
     private val ttsLock = kotlinx.coroutines.sync.Mutex()
-    /** Synthesises the line using the selected engine (Savannah 44.1 kHz, Kokoro Heart 24 kHz, or Velvet/Pocket 24 kHz) with broadcast RMS loudness. */
+    /** Synthesises the line using the selected engine (Savannah 44.1 kHz, Kokoro Heart 24 kHz, or Supertonic 3 44.1 kHz) with broadcast RMS loudness. */
     private suspend fun speech(ctx: Context, text: String, cancel: () -> Boolean = { !on(ctx) }): Pair<FloatArray, Int> = ttsLock.withLock {
         idleUnloadJob?.cancel()
         val eng = voiceEngine(ctx)
@@ -413,10 +413,10 @@ object Announcer {
                     warmBroadcastVoice(samples, helium314.keyboard.tts.KokoroTts.RATE) to helium314.keyboard.tts.KokoroTts.RATE
                 }
                 2 -> {
-                    val pv = pocketVoice(ctx)
-                    // test 452 (Jarrod): Velvet / Pocket TTS at 0.96x + 2-thread cap + studio FM broadcast EQ
-                    val samples = helium314.keyboard.tts.PocketTts.generate(ctx, pv, cleanText, speed = 0.96f, maxThreads = 2, isCancelled = cancel)
-                    warmBroadcastVoice(samples, helium314.keyboard.tts.PocketTts.RATE) to helium314.keyboard.tts.PocketTts.RATE
+                    val sv = supertonicVoice(ctx)
+                    // test 454 (Jarrod): Supertonic 3 44.1 kHz studio voice at 1.0x + 2-thread cap + FM broadcast EQ
+                    val samples = helium314.keyboard.tts.SupertonicTts.generate(ctx, sv, cleanText, speed = 1.0f, steps = 8, maxThreads = 2, isCancelled = cancel)
+                    warmBroadcastVoice(samples, helium314.keyboard.tts.SupertonicTts.RATE) to helium314.keyboard.tts.SupertonicTts.RATE
                 }
                 else -> {
                     val parts = ArrayList<FloatArray>()
@@ -1226,7 +1226,7 @@ object Announcer {
             val msg = runCatching {
                 if (!ready(app)) return@runCatching when (voiceEngine(app)) {
                     1 -> "First download the Heart (Kokoro) DJ voice above."
-                    2 -> "First download the Velvet (Pocket) DJ voices above."
+                    2 -> "First download the Supertonic 3 DJ voices above."
                     else -> "First download the Savannah (Zonos) DJ voice above."
                 }
                 val next = lib?.uniqueSongs?.filter { it.id != cur?.id }?.randomOrNull() ?: return@runCatching "No songs yet."
@@ -1260,10 +1260,10 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
     var kokoroReady by remember { mutableStateOf(Announcer.kokoroReady(ctx)) }
     var kokoroDl by remember { mutableStateOf<Float?>(null) }
     var kokoroErr by remember { mutableStateOf<String?>(null) }
-    var pocketReady by remember { mutableStateOf(Announcer.pocketReady(ctx)) }
-    var pocketDl by remember { mutableStateOf<Float?>(null) }
-    var pocketErr by remember { mutableStateOf<String?>(null) }
-    var pocketVoiceId by remember { mutableStateOf(Announcer.pocketVoiceId(ctx)) }
+    var supertonicReady by remember { mutableStateOf(Announcer.supertonicReady(ctx)) }
+    var supertonicDl by remember { mutableStateOf<Float?>(null) }
+    var supertonicErr by remember { mutableStateOf<String?>(null) }
+    var supertonicVoiceId by remember { mutableStateOf(Announcer.supertonicVoiceId(ctx)) }
     var aiMode by remember { mutableIntStateOf(Announcer.aiMode(ctx)) }
     var quickReady by remember { mutableStateOf(helium314.keyboard.latin.WritingTools.isReady(ctx, helium314.keyboard.latin.WritingTools.QUICK)) }
     var betterReady by remember { mutableStateOf(helium314.keyboard.latin.WritingTools.isReady(ctx, helium314.keyboard.latin.WritingTools.BETTER)) }
@@ -1295,7 +1295,7 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
                 title = { Text("DJ uses extra battery") },
                 text = {
                     Column {
-                        Text("Generating the DJ's voice and AI lines right on your phone uses noticeably more battery — even when plugged into a car charger.\n\nTip: Using 'Velvet (Pocket)' or 'Heart (Kokoro)' voice, 'Every 3rd', or 'Short' saves a lot of battery.")
+                        Text("Generating the DJ's voice and AI lines right on your phone uses noticeably more battery — even when plugged into a car charger.\n\nTip: Using 'Supertonic 3' or 'Heart (Kokoro)' voice, 'Every 3rd', or 'Short' saves a lot of battery.")
                         Spacer(Modifier.height(10.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             androidx.compose.material3.Checkbox(checked = dontShowAgain, onCheckedChange = { dontShowAgain = it })
@@ -1317,25 +1317,25 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
         if (on) {
             Text("DJ voice", Modifier.padding(start = 16.dp, top = 4.dp), fontSize = 13.sp, color = dim)
             Row(Modifier.padding(horizontal = 16.dp).horizontalScroll(rememberScrollState())) {
-                chip("Velvet (Pocket · Fast)", voiceEng == 2) { voiceEng = 2; Announcer.set(ctx, "ann_voice_eng", 2) }
+                chip("Supertonic 3 (Fast · 44kHz)", voiceEng == 2) { voiceEng = 2; Announcer.set(ctx, "ann_voice_eng", 2) }
                 chip("Heart (Kokoro · Low battery)", voiceEng == 1) { voiceEng = 1; Announcer.set(ctx, "ann_voice_eng", 1) }
                 chip("Savannah (Zonos)", voiceEng == 0) { voiceEng = 0; Announcer.set(ctx, "ann_voice_eng", 0) }
             }
             Text(
                 when (voiceEng) {
-                    2 -> "🔋 Low-medium battery · Fast, natural Velvet / Pocket TTS (~${(helium314.keyboard.tts.PocketTts.TOTAL_BYTES + 500_000) / 1_000_000} MB) with 8 DJ voices."
+                    2 -> "🔋 Low battery · Ultra-fast 44.1 kHz Supertonic 3 studio voices (~${(helium314.keyboard.tts.SupertonicTts.TOTAL_BYTES + 500_000) / 1_000_000} MB, 10 announcers)."
                     1 -> "🔋 Low battery · Lightweight Kokoro Heart voice (~155 MB) — ~5× faster and ~80% less battery."
                     else -> "🔋 Higher battery · Richest natural Zonos DJ voice (~1.1 GB)."
                 },
                 Modifier.padding(horizontal = 16.dp, vertical = 2.dp), fontSize = 12.sp, color = dim
             )
             if (voiceEng == 2) {
-                Text("Velvet announcer", Modifier.padding(start = 16.dp, top = 4.dp), fontSize = 13.sp, color = dim)
+                Text("Supertonic announcer", Modifier.padding(start = 16.dp, top = 4.dp), fontSize = 13.sp, color = dim)
                 Row(Modifier.padding(horizontal = 16.dp).horizontalScroll(rememberScrollState())) {
-                    for (pv in helium314.keyboard.tts.PocketTts.VOICES) {
-                        chip("${pv.flag} ${pv.name}", pocketVoiceId == pv.id) {
-                            pocketVoiceId = pv.id
-                            Announcer.set(ctx, "ann_pocket_voice", pv.id)
+                    for (sv in helium314.keyboard.tts.SupertonicTts.VOICES) {
+                        chip("${sv.flag} ${sv.name}", supertonicVoiceId == sv.id) {
+                            supertonicVoiceId = sv.id
+                            Announcer.set(ctx, "ann_supertonic_voice", sv.id)
                         }
                     }
                 }
@@ -1385,27 +1385,27 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
                         }, Modifier.padding(top = 4.dp)) { Text("Download DJ voice (Heart · 155 MB)", color = Accent) }
                     }
                 }
-            } else if (voiceEng == 2 && !pocketReady) {
-                val pocketMb = (helium314.keyboard.tts.PocketTts.missingBytes(ctx) + 500_000) / 1_000_000
+            } else if (voiceEng == 2 && !supertonicReady) {
+                val stMb = (helium314.keyboard.tts.SupertonicTts.missingBytes(ctx) + 500_000) / 1_000_000
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    Text("Needs the Velvet (Pocket) voices (~$pocketMb MB, one-time download — shared with TTS, Open Chat & Open Read).", fontSize = 12.sp, color = Accent)
-                    if (pocketDl != null) {
-                        androidx.compose.material3.LinearProgressIndicator(progress = { pocketDl ?: 0f }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), color = Accent)
-                        Text("Downloading Velvet voices… ${((pocketDl ?: 0f) * 100).toInt()}%", fontSize = 12.sp, color = dim)
+                    Text("Needs the Supertonic 3 voices (~$stMb MB, one-time download — shared with TTS, Open Chat & Open Read).", fontSize = 12.sp, color = Accent)
+                    if (supertonicDl != null) {
+                        androidx.compose.material3.LinearProgressIndicator(progress = { supertonicDl ?: 0f }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), color = Accent)
+                        Text("Downloading Supertonic 3 voices… ${((supertonicDl ?: 0f) * 100).toInt()}%", fontSize = 12.sp, color = dim)
                     } else {
-                        pocketErr?.let { Text(it, fontSize = 12.sp, color = Accent) }
+                        supertonicErr?.let { Text(it, fontSize = 12.sp, color = Accent) }
                         OutlinedButton({
-                            pocketDl = 0f; pocketErr = null
+                            supertonicDl = 0f; supertonicErr = null
                             dlScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                                 runCatching {
-                                    helium314.keyboard.tts.PocketTts.download(ctx, { false }) { p -> pocketDl = p }
+                                    helium314.keyboard.tts.SupertonicTts.download(ctx, { false }) { p -> supertonicDl = p }
                                 }.onSuccess {
-                                    withContext(kotlinx.coroutines.Dispatchers.Main) { pocketReady = Announcer.pocketReady(ctx); pocketDl = null }
+                                    withContext(kotlinx.coroutines.Dispatchers.Main) { supertonicReady = Announcer.supertonicReady(ctx); supertonicDl = null }
                                 }.onFailure { e ->
-                                    withContext(kotlinx.coroutines.Dispatchers.Main) { pocketErr = "Download failed: ${e.message}"; pocketDl = null }
+                                    withContext(kotlinx.coroutines.Dispatchers.Main) { supertonicErr = "Download failed: ${e.message}"; supertonicDl = null }
                                 }
                             }
-                        }, Modifier.padding(top = 4.dp)) { Text("Download Velvet voices ($pocketMb MB)", color = Accent) }
+                        }, Modifier.padding(top = 4.dp)) { Text("Download Supertonic 3 ($stMb MB)", color = Accent) }
                     }
                 }
             }

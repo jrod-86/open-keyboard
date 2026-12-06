@@ -201,7 +201,7 @@ class BookReaderActivity : ComponentActivity() {
     override fun onDestroy() {
         speaker.stop()
         ReaderPlaybackService.stop(this)
-        if (isFinishing) PocketTts.release()
+        if (isFinishing) SupertonicTts.release()
         super.onDestroy()
     }
 }
@@ -243,7 +243,7 @@ private fun readerFontFamily(key: String): FontFamily = when (key) {
     else -> FontFamily.SansSerif
 }
 
-/** Voice selection descriptor for Open Read (27 Kokoro voices + 8 Velvet / Pocket TTS voices). */
+/** Voice selection descriptor for Open Read (27 Kokoro voices + 10 Supertonic 3 studio voices). */
 private data class ReaderVoice(
     val id: String,
     val engine: String,
@@ -253,7 +253,7 @@ private data class ReaderVoice(
     val rankLabel: String,
     val about: String,
     val kokoro: KokoroTts.Voice? = null,
-    val pocket: PocketTts.Voice? = null,
+    val supertonic: SupertonicTts.Voice? = null,
 )
 
 private fun allKokoroVoices(): List<ReaderVoice> = KokoroTts.VOICES.map { v ->
@@ -269,16 +269,16 @@ private fun allKokoroVoices(): List<ReaderVoice> = KokoroTts.VOICES.map { v ->
     )
 }
 
-private fun allPocketVoices(): List<ReaderVoice> = PocketTts.VOICES.map { v ->
+private fun allSupertonicVoices(): List<ReaderVoice> = SupertonicTts.VOICES.map { v ->
     ReaderVoice(
-        id = "p_" + v.id,
-        engine = TextToSpeechActivity.POCKET,
+        id = "st_" + v.id,
+        engine = TextToSpeechActivity.SUPERTONIC,
         name = v.name,
         flag = v.flag,
         female = v.female,
-        rankLabel = "🎙️",
+        rankLabel = "HD",
         about = v.about,
-        pocket = v,
+        supertonic = v,
     )
 }
 
@@ -463,23 +463,23 @@ private class ReaderSpeaker {
         val lastAudioMs = java.util.concurrent.atomic.AtomicLong(0L)
         val chunkCounter = AtomicInteger(0)
 
-        val isPocket = voice.engine == TextToSpeechActivity.POCKET && voice.pocket != null
-        val rate = if (isPocket) PocketTts.RATE else KokoroTts.RATE
-        val workerCount = if (isPocket) 1 else 2
+        val isSupertonic = voice.engine == TextToSpeechActivity.SUPERTONIC && voice.supertonic != null
+        val rate = if (isSupertonic) SupertonicTts.RATE else KokoroTts.RATE
+        val workerCount = if (isSupertonic) 1 else 2
         val slotCounter = AtomicInteger(0)
         val synthPool = Executors.newFixedThreadPool(workerCount) { r ->
             val s = slotCounter.getAndIncrement() % workerCount
             Thread({
                 runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE) }
                 r.run()
-            }, if (isPocket) "open-reader-pocket" else "open-reader-kokoro-$s").apply { isDaemon = true }
+            }, if (isSupertonic) "open-reader-supertonic" else "open-reader-kokoro-$s").apply { isDaemon = true }
         }
         pool = synthPool
 
         val pThread = Thread({
             try {
                 // Pre-load known words once before fanning out to the 2 Kokoro workers
-                val knownWords = if (!isPocket) KokoroTts.knownWords(app, voice.kokoro!!) else emptySet()
+                val knownWords = if (!isSupertonic) KokoroTts.knownWords(app, voice.kokoro!!) else emptySet()
 
                 val pm = app.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
                 var idx = start
@@ -509,13 +509,14 @@ private class ReaderSpeaker {
                             if (gen.get() != myGen) return@Callable endMarker
                             try {
                                 val t0 = System.currentTimeMillis()
-                                val rawSamples = if (isPocket) {
-                                    // Velvet / Kyutai Pocket-TTS (test 452, Jarrod): fast 24 kHz flow-matching synthesis
-                                    PocketTts.generate(
+                                val rawSamples = if (isSupertonic) {
+                                    // Supertonic 3 (test 454, Jarrod): ultra-fast 44.1 kHz studio synthesis with native speed
+                                    SupertonicTts.generate(
                                         ctx = app,
-                                        voice = voice.pocket!!,
+                                        voice = voice.supertonic!!,
                                         text = speakText,
                                         speed = speed,
+                                        steps = 8,
                                         maxThreads = 4,
                                         isCancelled = { gen.get() != myGen },
                                     )
@@ -543,7 +544,7 @@ private class ReaderSpeaker {
                                 lastAudioMs.set(audioMs)
                                 val n = chunkCounter.incrementAndGet()
                                 if (n <= 4) {
-                                    val tag = if (isPocket) "pocket" else "slot=$slot"
+                                    val tag = if (isSupertonic) "st3" else "slot=$slot"
                                     android.util.Log.w("OpenReader", "Chunk #$n [$tag]: gen=${genMs}ms audio=${audioMs}ms rtf=${"%.2f".format(genMs.toFloat() / audioMs)} (${cWords.size}w, q=${pending.size}/12)")
                                 }
                                 ReadyChunk(paraIdxCopy, wOff, samples, wordTimeline(cWords), isLastInPara)
@@ -849,10 +850,10 @@ private fun OpenReaderApp(
     var bookmarks by remember { mutableStateOf<List<ReaderBookmark>>(emptyList()) }
 
     var kokoroReady by remember { mutableStateOf(KokoroTts.installed(ctx)) }
-    var pocketReady by remember { mutableStateOf(PocketTts.installed(ctx)) }
+    var supertonicReady by remember { mutableStateOf(SupertonicTts.installed(ctx)) }
     val kokoroList = remember { allKokoroVoices() }
-    val pocketList = remember { allPocketVoices() }
-    val allVoices = remember(kokoroList, pocketList) { kokoroList + pocketList }
+    val supertonicList = remember { allSupertonicVoices() }
+    val allVoices = remember(kokoroList, supertonicList) { kokoroList + supertonicList }
 
     var selectedVoice by remember {
         val savedId = prefs.getString("voice_id", "") ?: ""
@@ -921,10 +922,10 @@ private fun OpenReaderApp(
     fun startReadingFrom(chI: Int, pI: Int, voice: ReaderVoice = selectedVoice, spd: Float = speed) {
         val ch = chapters.getOrNull(chI) ?: return
         if (ch.paragraphs.isEmpty()) return
-        val voiceReady = if (voice.engine == TextToSpeechActivity.POCKET) pocketReady else kokoroReady
+        val voiceReady = if (voice.engine == TextToSpeechActivity.SUPERTONIC) supertonicReady else kokoroReady
         if (!voiceReady) {
             showVoicePicker = true
-            val engineName = if (voice.engine == TextToSpeechActivity.POCKET) "Velvet (Pocket)" else "Kokoro"
+            val engineName = if (voice.engine == TextToSpeechActivity.SUPERTONIC) "Supertonic 3" else "Kokoro"
             Toast.makeText(ctx, "Download $engineName voices first", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1974,25 +1975,25 @@ private fun OpenReaderApp(
         )
     }
 
-    // ---- VOICE PICKER SHEET (⚡ Kokoro + 🎙️ Velvet · 2 COLUMNS: MALES LEFT, FEMALES RIGHT) ----
+    // ---- VOICE PICKER SHEET (⚡ Kokoro + 🎙️ Supertonic 3 · 2 COLUMNS: MALES LEFT, FEMALES RIGHT) ----
     if (showVoicePicker) {
         val voiceSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         var pickerEngine by remember { mutableStateOf(selectedVoice.engine) }
-        val activeList = if (pickerEngine == TextToSpeechActivity.POCKET) pocketList else kokoroList
-        val engineReady = if (pickerEngine == TextToSpeechActivity.POCKET) pocketReady else kokoroReady
+        val activeList = if (pickerEngine == TextToSpeechActivity.SUPERTONIC) supertonicList else kokoroList
+        val engineReady = if (pickerEngine == TextToSpeechActivity.SUPERTONIC) supertonicReady else kokoroReady
         val maleVoices = remember(activeList) { activeList.filter { !it.female } }
         val femaleVoices = remember(activeList) { activeList.filter { it.female } }
         val rowCount = maxOf(maleVoices.size, femaleVoices.size)
         val selectVoice: (ReaderVoice) -> Unit = { v ->
-            val vReady = if (v.engine == TextToSpeechActivity.POCKET) pocketReady else kokoroReady
+            val vReady = if (v.engine == TextToSpeechActivity.SUPERTONIC) supertonicReady else kokoroReady
             val oldEngine = selectedVoice.engine
             selectedVoice = v
             prefs.edit().putString("voice_id", v.id).apply()
-            if (oldEngine != v.engine && v.engine != TextToSpeechActivity.POCKET) {
-                PocketTts.release()
+            if (oldEngine != v.engine && v.engine != TextToSpeechActivity.SUPERTONIC) {
+                SupertonicTts.release()
             }
             if (!vReady) {
-                val engName = if (v.engine == TextToSpeechActivity.POCKET) "Velvet" else "Kokoro"
+                val engName = if (v.engine == TextToSpeechActivity.SUPERTONIC) "Supertonic 3" else "Kokoro"
                 Toast.makeText(ctx, "Tap Download above to get $engName voices", Toast.LENGTH_SHORT).show()
             } else {
                 showVoicePicker = false
@@ -2016,13 +2017,13 @@ private fun OpenReaderApp(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            if (pickerEngine == TextToSpeechActivity.POCKET) "Velvet Voices (Pocket TTS)" else "Kokoro Voices (A+ → C-)",
+                            if (pickerEngine == TextToSpeechActivity.SUPERTONIC) "Supertonic 3 Voices (44.1 kHz)" else "Kokoro Voices (A+ → C-)",
                             fontWeight = FontWeight.Bold,
                             fontSize = 19.sp,
                         )
                         Text(
-                            if (pickerEngine == TextToSpeechActivity.POCKET)
-                                "🎙️ ${pocketList.size} fast, natural offline Velvet voices · shared with TTS, Chat & DJ"
+                            if (pickerEngine == TextToSpeechActivity.SUPERTONIC)
+                                "🎙️ ${supertonicList.size} studio 44.1 kHz offline voices · ultra-fast & consistent"
                             else
                                 "⚡ ${kokoroList.size} lightweight offline Kokoro voices · highest to lowest",
                             fontSize = 12.sp,
@@ -2044,18 +2045,18 @@ private fun OpenReaderApp(
                         modifier = Modifier.weight(1f),
                     ) { if (downloadingEngine == null) pickerEngine = TextToSpeechActivity.KOKORO }
                     EnginePill(
-                        label = "🎙️ Velvet (${pocketList.size})",
-                        selected = pickerEngine == TextToSpeechActivity.POCKET,
+                        label = "🎙️ Supertonic (${supertonicList.size})",
+                        selected = pickerEngine == TextToSpeechActivity.SUPERTONIC,
                         accent = accent,
                         modifier = Modifier.weight(1f),
-                    ) { if (downloadingEngine == null) pickerEngine = TextToSpeechActivity.POCKET }
+                    ) { if (downloadingEngine == null) pickerEngine = TextToSpeechActivity.SUPERTONIC }
                 }
 
                 if (!engineReady) {
                     Spacer(Modifier.height(8.dp))
-                    val isPocketTab = pickerEngine == TextToSpeechActivity.POCKET
-                    val sizeMb = ((if (isPocketTab) PocketTts.missingBytes(ctx) else KokoroTts.missingBytes(ctx)) + 500_000L) / 1_000_000L
-                    val engName = if (isPocketTab) "Velvet (Pocket)" else "Kokoro"
+                    val isSuperTab = pickerEngine == TextToSpeechActivity.SUPERTONIC
+                    val sizeMb = ((if (isSuperTab) SupertonicTts.missingBytes(ctx) else KokoroTts.missingBytes(ctx)) + 500_000L) / 1_000_000L
+                    val engName = if (isSuperTab) "Supertonic 3" else "Kokoro"
                     Column(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                             .background(accent.copy(alpha = 0.10f)).padding(12.dp)
@@ -2076,13 +2077,13 @@ private fun OpenReaderApp(
                                     scope.launch {
                                         val err = withContext(Dispatchers.IO) {
                                             runCatching {
-                                                if (isPocketTab) PocketTts.download(ctx, { false }) { p -> downloadProgress = p }
+                                                if (isSuperTab) SupertonicTts.download(ctx, { false }) { p -> downloadProgress = p }
                                                 else KokoroTts.download(ctx, { false }) { p -> downloadProgress = p }
                                             }.exceptionOrNull()
                                         }
                                         downloadingEngine = null
                                         kokoroReady = KokoroTts.installed(ctx)
-                                        pocketReady = PocketTts.installed(ctx)
+                                        supertonicReady = SupertonicTts.installed(ctx)
                                         if (err != null) Toast.makeText(ctx, err.message ?: "Download failed", Toast.LENGTH_LONG).show()
                                     }
                                 },
