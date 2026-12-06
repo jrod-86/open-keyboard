@@ -201,6 +201,7 @@ class BookReaderActivity : ComponentActivity() {
     override fun onDestroy() {
         speaker.stop()
         ReaderPlaybackService.stop(this)
+        if (isFinishing) PocketTts.release()
         super.onDestroy()
     }
 }
@@ -242,26 +243,42 @@ private fun readerFontFamily(key: String): FontFamily = when (key) {
     else -> FontFamily.SansSerif
 }
 
-/** Voice selection descriptor for Open Read (all 27 English Kokoro voices, graded highest to lowest). */
+/** Voice selection descriptor for Open Read (27 Kokoro voices + 8 Velvet / Pocket TTS voices). */
 private data class ReaderVoice(
     val id: String,
+    val engine: String,
     val name: String,
     val flag: String,
     val female: Boolean,
     val rankLabel: String,
     val about: String,
-    val kokoro: KokoroTts.Voice,
+    val kokoro: KokoroTts.Voice? = null,
+    val pocket: PocketTts.Voice? = null,
 )
 
 private fun allKokoroVoices(): List<ReaderVoice> = KokoroTts.VOICES.map { v ->
     ReaderVoice(
         id = v.id,
+        engine = TextToSpeechActivity.KOKORO,
         name = v.name,
         flag = if (v.british) "🇬🇧" else "🇺🇸",
         female = v.female,
         rankLabel = v.grade.ifBlank { "—" },
         about = v.about,
         kokoro = v,
+    )
+}
+
+private fun allPocketVoices(): List<ReaderVoice> = PocketTts.VOICES.map { v ->
+    ReaderVoice(
+        id = "p_" + v.id,
+        engine = TextToSpeechActivity.POCKET,
+        name = v.name,
+        flag = v.flag,
+        female = v.female,
+        rankLabel = "🎙️",
+        about = v.about,
+        pocket = v,
     )
 }
 
@@ -446,20 +463,23 @@ private class ReaderSpeaker {
         val lastAudioMs = java.util.concurrent.atomic.AtomicLong(0L)
         val chunkCounter = AtomicInteger(0)
 
+        val isPocket = voice.engine == TextToSpeechActivity.POCKET && voice.pocket != null
+        val rate = if (isPocket) PocketTts.RATE else KokoroTts.RATE
+        val workerCount = if (isPocket) 1 else 2
         val slotCounter = AtomicInteger(0)
-        val synthPool = Executors.newFixedThreadPool(2) { r ->
-            val s = slotCounter.getAndIncrement() % 2
+        val synthPool = Executors.newFixedThreadPool(workerCount) { r ->
+            val s = slotCounter.getAndIncrement() % workerCount
             Thread({
                 runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE) }
                 r.run()
-            }, "open-reader-kokoro-$s").apply { isDaemon = true }
+            }, if (isPocket) "open-reader-pocket" else "open-reader-kokoro-$s").apply { isDaemon = true }
         }
         pool = synthPool
 
         val pThread = Thread({
             try {
                 // Pre-load known words once before fanning out to the 2 Kokoro workers
-                val knownWords = KokoroTts.knownWords(app, voice.kokoro)
+                val knownWords = if (!isPocket) KokoroTts.knownWords(app, voice.kokoro!!) else emptySet()
 
                 val pm = app.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
                 var idx = start
@@ -489,29 +509,42 @@ private class ReaderSpeaker {
                             if (gen.get() != myGen) return@Callable endMarker
                             try {
                                 val t0 = System.currentTimeMillis()
-                                val prepared = Pronounce.prepare(speakText, knownWords)
-                                if (gen.get() != myGen) return@Callable endMarker
-                                // Thread-safe slot synthesis with in-lock cancellation check + free-slot fast start (test 447, Jarrod)
-                                val rawSamples = KokoroTts.generateAt(
-                                    ctx = app,
-                                    voice = voice.kokoro,
-                                    slot = slot,
-                                    text = prepared,
-                                    speed = speed,
-                                    maxThreads = 2,
-                                    isCancelled = { gen.get() != myGen },
-                                    preferFreeSlot = (seqNum == 0),
-                                )
+                                val rawSamples = if (isPocket) {
+                                    // Velvet / Kyutai Pocket-TTS (test 452, Jarrod): fast 24 kHz flow-matching synthesis
+                                    PocketTts.generate(
+                                        ctx = app,
+                                        voice = voice.pocket!!,
+                                        text = speakText,
+                                        speed = speed,
+                                        maxThreads = 4,
+                                        isCancelled = { gen.get() != myGen },
+                                    )
+                                } else {
+                                    val prepared = Pronounce.prepare(speakText, knownWords)
+                                    if (gen.get() != myGen) return@Callable endMarker
+                                    // Thread-safe slot synthesis with in-lock cancellation check + free-slot fast start (test 447, Jarrod)
+                                    KokoroTts.generateAt(
+                                        ctx = app,
+                                        voice = voice.kokoro!!,
+                                        slot = slot,
+                                        text = prepared,
+                                        speed = speed,
+                                        maxThreads = 2,
+                                        isCancelled = { gen.get() != myGen },
+                                        preferFreeSlot = (seqNum == 0),
+                                    )
+                                }
                                 if (gen.get() != myGen || rawSamples.isEmpty()) return@Callable endMarker
                                 val samples = rawSamples
                                 if (gen.get() != myGen) return@Callable endMarker
                                 val genMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                                val audioMs = (samples.size * 1000L / KokoroTts.RATE).coerceAtLeast(1L)
+                                val audioMs = (samples.size * 1000L / rate).coerceAtLeast(1L)
                                 lastGenMs.set(genMs)
                                 lastAudioMs.set(audioMs)
                                 val n = chunkCounter.incrementAndGet()
                                 if (n <= 4) {
-                                    android.util.Log.w("OpenReader", "Chunk #$n [slot=$slot]: gen=${genMs}ms audio=${audioMs}ms rtf=${"%.2f".format(genMs.toFloat() / audioMs)} (${cWords.size}w, q=${pending.size}/12)")
+                                    val tag = if (isPocket) "pocket" else "slot=$slot"
+                                    android.util.Log.w("OpenReader", "Chunk #$n [$tag]: gen=${genMs}ms audio=${audioMs}ms rtf=${"%.2f".format(genMs.toFloat() / audioMs)} (${cWords.size}w, q=${pending.size}/12)")
                                 }
                                 ReadyChunk(paraIdxCopy, wOff, samples, wordTimeline(cWords), isLastInPara)
                             } catch (e: Exception) {
@@ -541,7 +574,6 @@ private class ReaderSpeaker {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             var sThread: Thread? = null
             try {
-                val rate = KokoroTts.RATE
                 val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
                 // Generous 1.0 s ring buffer keeps audio silky smooth with zero underruns
                 val at = AudioTrack.Builder()
@@ -817,11 +849,14 @@ private fun OpenReaderApp(
     var bookmarks by remember { mutableStateOf<List<ReaderBookmark>>(emptyList()) }
 
     var kokoroReady by remember { mutableStateOf(KokoroTts.installed(ctx)) }
+    var pocketReady by remember { mutableStateOf(PocketTts.installed(ctx)) }
     val kokoroList = remember { allKokoroVoices() }
+    val pocketList = remember { allPocketVoices() }
+    val allVoices = remember(kokoroList, pocketList) { kokoroList + pocketList }
 
     var selectedVoice by remember {
         val savedId = prefs.getString("voice_id", "") ?: ""
-        val initial = kokoroList.firstOrNull { it.id == savedId } ?: kokoroList.first()
+        val initial = allVoices.firstOrNull { it.id == savedId } ?: kokoroList.first()
         mutableStateOf(initial)
     }
 
@@ -886,9 +921,11 @@ private fun OpenReaderApp(
     fun startReadingFrom(chI: Int, pI: Int, voice: ReaderVoice = selectedVoice, spd: Float = speed) {
         val ch = chapters.getOrNull(chI) ?: return
         if (ch.paragraphs.isEmpty()) return
-        if (!kokoroReady) {
+        val voiceReady = if (voice.engine == TextToSpeechActivity.POCKET) pocketReady else kokoroReady
+        if (!voiceReady) {
             showVoicePicker = true
-            Toast.makeText(ctx, "Download Kokoro voices first", Toast.LENGTH_SHORT).show()
+            val engineName = if (voice.engine == TextToSpeechActivity.POCKET) "Velvet (Pocket)" else "Kokoro"
+            Toast.makeText(ctx, "Download $engineName voices first", Toast.LENGTH_SHORT).show()
             return
         }
         chapterIdx = chI
@@ -1937,17 +1974,30 @@ private fun OpenReaderApp(
         )
     }
 
-    // ---- VOICE PICKER SHEET (2 COLUMNS: MALES LEFT, FEMALES RIGHT, A+ -> C-) ----
+    // ---- VOICE PICKER SHEET (⚡ Kokoro + 🎙️ Velvet · 2 COLUMNS: MALES LEFT, FEMALES RIGHT) ----
     if (showVoicePicker) {
         val voiceSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val maleVoices = remember(kokoroList) { kokoroList.filter { !it.female } }
-        val femaleVoices = remember(kokoroList) { kokoroList.filter { it.female } }
+        var pickerEngine by remember { mutableStateOf(selectedVoice.engine) }
+        val activeList = if (pickerEngine == TextToSpeechActivity.POCKET) pocketList else kokoroList
+        val engineReady = if (pickerEngine == TextToSpeechActivity.POCKET) pocketReady else kokoroReady
+        val maleVoices = remember(activeList) { activeList.filter { !it.female } }
+        val femaleVoices = remember(activeList) { activeList.filter { it.female } }
         val rowCount = maxOf(maleVoices.size, femaleVoices.size)
         val selectVoice: (ReaderVoice) -> Unit = { v ->
+            val vReady = if (v.engine == TextToSpeechActivity.POCKET) pocketReady else kokoroReady
+            val oldEngine = selectedVoice.engine
             selectedVoice = v
             prefs.edit().putString("voice_id", v.id).apply()
-            showVoicePicker = false
-            if (playing) startReadingFrom(chapterIdx, paraIdx, v, speed)
+            if (oldEngine != v.engine && v.engine != TextToSpeechActivity.POCKET) {
+                PocketTts.release()
+            }
+            if (!vReady) {
+                val engName = if (v.engine == TextToSpeechActivity.POCKET) "Velvet" else "Kokoro"
+                Toast.makeText(ctx, "Tap Download above to get $engName voices", Toast.LENGTH_SHORT).show()
+            } else {
+                showVoicePicker = false
+                if (playing) startReadingFrom(chapterIdx, paraIdx, v, speed)
+            }
         }
         ModalBottomSheet(
             onDismissRequest = { if (downloadingEngine == null) showVoicePicker = false },
@@ -1965,9 +2015,16 @@ private fun OpenReaderApp(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Voices (A+ → C-)", fontWeight = FontWeight.Bold, fontSize = 19.sp)
                         Text(
-                            "⚡ ${kokoroList.size} offline Kokoro voices · highest to lowest",
+                            if (pickerEngine == TextToSpeechActivity.POCKET) "Velvet Voices (Pocket TTS)" else "Kokoro Voices (A+ → C-)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 19.sp,
+                        )
+                        Text(
+                            if (pickerEngine == TextToSpeechActivity.POCKET)
+                                "🎙️ ${pocketList.size} fast, natural offline Velvet voices · shared with TTS, Chat & DJ"
+                            else
+                                "⚡ ${kokoroList.size} lightweight offline Kokoro voices · highest to lowest",
                             fontSize = 12.sp,
                             color = accent,
                         )
@@ -1978,34 +2035,59 @@ private fun OpenReaderApp(
                     ) { Text("Done") }
                 }
 
-                if (!kokoroReady) {
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    EnginePill(
+                        label = "⚡ Kokoro (${kokoroList.size})",
+                        selected = pickerEngine == TextToSpeechActivity.KOKORO,
+                        accent = accent,
+                        modifier = Modifier.weight(1f),
+                    ) { if (downloadingEngine == null) pickerEngine = TextToSpeechActivity.KOKORO }
+                    EnginePill(
+                        label = "🎙️ Velvet (${pocketList.size})",
+                        selected = pickerEngine == TextToSpeechActivity.POCKET,
+                        accent = accent,
+                        modifier = Modifier.weight(1f),
+                    ) { if (downloadingEngine == null) pickerEngine = TextToSpeechActivity.POCKET }
+                }
+
+                if (!engineReady) {
                     Spacer(Modifier.height(8.dp))
-                    val sizeMb = KokoroTts.TOTAL_BYTES / 1_048_576L
+                    val isPocketTab = pickerEngine == TextToSpeechActivity.POCKET
+                    val sizeMb = (if (isPocketTab) PocketTts.TOTAL_BYTES else KokoroTts.TOTAL_BYTES) / 1_048_576L
+                    val engName = if (isPocketTab) "Velvet (Pocket)" else "Kokoro"
                     Column(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                             .background(accent.copy(alpha = 0.10f)).padding(12.dp)
                     ) {
                         if (downloadingEngine != null) {
-                            Text("Downloading Kokoro voices… ${(downloadProgress * 100).toInt()}%", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text("Downloading $engName voices… ${(downloadProgress * 100).toInt()}%", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                             Spacer(Modifier.height(6.dp))
                             LinearProgressIndicator(progress = { downloadProgress }, Modifier.fillMaxWidth(), color = accent)
                         } else {
-                            Text("Kokoro voices aren't downloaded yet (~$sizeMb MB, one-time, 100% offline).", fontSize = 13.sp)
+                            Text(
+                                "$engName voices aren't downloaded yet (~$sizeMb MB, one-time, 100% offline).",
+                                fontSize = 13.sp,
+                            )
                             Spacer(Modifier.height(8.dp))
                             Button(
                                 onClick = {
-                                    downloadingEngine = TextToSpeechActivity.KOKORO; downloadProgress = 0f
+                                    downloadingEngine = pickerEngine; downloadProgress = 0f
                                     scope.launch {
                                         val err = withContext(Dispatchers.IO) {
-                                            runCatching { KokoroTts.download(ctx, { false }) { p -> downloadProgress = p } }.exceptionOrNull()
+                                            runCatching {
+                                                if (isPocketTab) PocketTts.download(ctx, { false }) { p -> downloadProgress = p }
+                                                else KokoroTts.download(ctx, { false }) { p -> downloadProgress = p }
+                                            }.exceptionOrNull()
                                         }
                                         downloadingEngine = null
                                         kokoroReady = KokoroTts.installed(ctx)
+                                        pocketReady = PocketTts.installed(ctx)
                                         if (err != null) Toast.makeText(ctx, err.message ?: "Download failed", Toast.LENGTH_LONG).show()
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = accent),
-                            ) { Text("Download (~$sizeMb MB)") }
+                            ) { Text("Download $engName (~$sizeMb MB)") }
                         }
                     }
                 }

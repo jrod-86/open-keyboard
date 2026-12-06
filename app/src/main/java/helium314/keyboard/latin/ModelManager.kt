@@ -25,7 +25,7 @@ object ModelManager {
     private val known = listOf(
         Known("voice-models", "Voice typing", "Voice typing, Chat Talk mode, voice commands"),
         Known("tts-models/kokoro-v1", "Kokoro voices", "TTS, Open Chat, Open Read, Open Waves DJ"),
-        Known("tts-models/pocket-v1", "Velvet (Pocket) voices", "TTS, Open Chat, Open Waves DJ"),
+        Known("tts-models/pocket-v1", "Velvet (Pocket) voices", "TTS, Open Chat, Open Read, Open Waves DJ"),
         Known("tts-models/zonos3-mini", "Zonos voices", "TTS, Open Waves DJ"),
         Known("tts-models/zonos3-clone", "Make a voice (cloning)", "TTS"),
         Known("tts-voices", "Voices you made", "TTS, Chat", userMade = true),
