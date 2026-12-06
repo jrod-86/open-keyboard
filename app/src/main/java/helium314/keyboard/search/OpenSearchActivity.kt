@@ -163,6 +163,13 @@ private fun copyToClipboard(ctx: Context, label: String, text: String) {
     Toast.makeText(ctx, "Copied to clipboard", Toast.LENGTH_SHORT).show()
 }
 
+private data class QueuedDownload(
+    val packId: String,
+    val title: String,
+    val urlResolver: suspend () -> String,
+    val localFileName: String,
+)
+
 @Composable
 private fun OpenSearchScreen() {
     val ctx = LocalContext.current
@@ -188,8 +195,9 @@ private fun OpenSearchScreen() {
     val articleStack = remember { mutableStateListOf<ZimReader.ArticleContent>() }
     var loadingArticle by remember { mutableStateOf(false) }
 
-    // Download manager state
+    // Download manager state (active download + sequential queue so other packs stay bright & clickable!)
     var activeDownload by remember { mutableStateOf<OpenSearchCatalog.DownloadProgress?>(null) }
+    val downloadQueue = remember { mutableStateListOf<QueuedDownload>() }
     var downloadJob by remember { mutableStateOf<Job?>(null) }
     var pendingDelete by remember { mutableStateOf<OpenSearchCatalog.InstalledModule?>(null) }
 
@@ -263,21 +271,19 @@ private fun OpenSearchScreen() {
         searching = false
     }
 
-    fun startDownload(packId: String, title: String, urlResolver: suspend () -> String, localFileName: String) {
-        if (downloadJob?.isActive == true) {
-            Toast.makeText(ctx, "A download is already running — cancel it first", Toast.LENGTH_SHORT).show()
-            return
-        }
+    fun runNextQueuedDownload() {
+        if (downloadJob?.isActive == true || downloadQueue.isEmpty()) return
+        val next = downloadQueue.removeAt(0)
         downloadJob = scope.launch {
-            activeDownload = OpenSearchCatalog.DownloadProgress(packId, title, 0L, -1L)
+            activeDownload = OpenSearchCatalog.DownloadProgress(next.packId, next.title, 0L, -1L)
             try {
-                val resolvedUrl = urlResolver()
+                val resolvedUrl = next.urlResolver()
                 val res = OpenSearchCatalog.downloadPack(
                     ctx = ctx,
-                    packId = packId,
-                    title = title,
+                    packId = next.packId,
+                    title = next.title,
                     downloadUrl = resolvedUrl,
-                    localFileName = localFileName,
+                    localFileName = next.localFileName,
                     onProgress = { prog -> activeDownload = prog },
                 )
                 res.onSuccess { mod ->
@@ -290,8 +296,38 @@ private fun OpenSearchScreen() {
                 }
             } finally {
                 activeDownload = null
+                downloadJob = null
+                if (downloadQueue.isNotEmpty()) {
+                    runNextQueuedDownload()
+                }
             }
         }
+    }
+
+    fun startDownload(packId: String, title: String, urlResolver: suspend () -> String, localFileName: String) {
+        if (activeDownload?.packId == packId || downloadQueue.any { it.packId == packId }) return
+        val item = QueuedDownload(packId, title, urlResolver, localFileName)
+        if (downloadJob?.isActive == true) {
+            downloadQueue.add(item)
+            Toast.makeText(ctx, "Queued $title (#${downloadQueue.size})", Toast.LENGTH_SHORT).show()
+        } else {
+            downloadQueue.add(item)
+            runNextQueuedDownload()
+        }
+    }
+
+    fun cancelActiveDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+        activeDownload = null
+        Toast.makeText(ctx, "Download cancelled", Toast.LENGTH_SHORT).show()
+        if (downloadQueue.isNotEmpty()) {
+            runNextQueuedDownload()
+        }
+    }
+
+    fun removeQueuedDownload(packId: String) {
+        downloadQueue.removeAll { it.packId == packId }
     }
 
     fun openArticleFromHit(hit: ZimReader.SearchHit) {
@@ -459,12 +495,8 @@ private fun OpenSearchScreen() {
         activeDownload?.let { prog ->
             DownloadBanner(
                 progress = prog,
-                onCancel = {
-                    downloadJob?.cancel()
-                    downloadJob = null
-                    activeDownload = null
-                    Toast.makeText(ctx, "Download cancelled", Toast.LENGTH_SHORT).show()
-                },
+                queuedCount = downloadQueue.size,
+                onCancel = { cancelActiveDownload() },
             )
         }
 
@@ -522,7 +554,10 @@ private fun OpenSearchScreen() {
         } else {
             ModulesTabContent(
                 installedModules = installedModules,
-                activeDownloadPackId = activeDownload?.packId,
+                activeDownload = activeDownload,
+                queuedPackIds = downloadQueue.map { it.packId },
+                onCancelActiveDownload = { cancelActiveDownload() },
+                onRemoveQueued = { removeQueuedDownload(it) },
                 onDeleteModule = { pendingDelete = it },
                 onImportLocalZim = { importLauncher.launch(arrayOf("*/*")) },
                 onDownloadFeatured = { pack ->
@@ -648,7 +683,11 @@ private fun TabPill(label: String, selected: Boolean, modifier: Modifier = Modif
 }
 
 @Composable
-private fun DownloadBanner(progress: OpenSearchCatalog.DownloadProgress, onCancel: () -> Unit) {
+private fun DownloadBanner(
+    progress: OpenSearchCatalog.DownloadProgress,
+    queuedCount: Int,
+    onCancel: () -> Unit,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -672,11 +711,12 @@ private fun DownloadBanner(progress: OpenSearchCatalog.DownloadProgress, onCance
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val sub = if (progress.totalBytes > 0) {
+                val baseSub = if (progress.totalBytes > 0) {
                     "${OpenSearchCatalog.formatSize(progress.bytesDownloaded)} / ${OpenSearchCatalog.formatSize(progress.totalBytes)} (${(progress.fraction * 100).toInt()}%)"
                 } else {
                     if (progress.bytesDownloaded > 0) OpenSearchCatalog.formatSize(progress.bytesDownloaded) else "Connecting…"
                 }
+                val sub = if (queuedCount > 0) "$baseSub · +$queuedCount queued" else baseSub
                 Text(sub, color = InkSecondary, fontSize = 12.sp)
             }
             TextButton(onClick = onCancel) {
@@ -1304,7 +1344,10 @@ private fun ArticleReaderView(
 @Composable
 private fun ModulesTabContent(
     installedModules: List<OpenSearchCatalog.InstalledModule>,
-    activeDownloadPackId: String?,
+    activeDownload: OpenSearchCatalog.DownloadProgress?,
+    queuedPackIds: List<String>,
+    onCancelActiveDownload: () -> Unit,
+    onRemoveQueued: (String) -> Unit,
     onDeleteModule: (OpenSearchCatalog.InstalledModule) -> Unit,
     onImportLocalZim: () -> Unit,
     onDownloadFeatured: (OpenSearchCatalog.FeaturedPack) -> Unit,
@@ -1407,13 +1450,19 @@ private fun ModulesTabContent(
 
         items(OpenSearchCatalog.featuredPacks, key = { "feat_${it.id}" }) { pack ->
             val isInstalled = pack.localFileName.lowercase() in installedNames
-            val isDownloading = activeDownloadPackId == pack.id
+            val isDownloading = activeDownload?.packId == pack.id
+            val queuePos = queuedPackIds.indexOf(pack.id)
+            val cardBorder = when {
+                isDownloading -> CrimsonAccent.copy(alpha = 0.75f)
+                queuePos >= 0 -> CrimsonSoft.copy(alpha = 0.45f)
+                else -> BorderSubtle
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(CardDark)
-                    .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp))
+                    .background(if (isDownloading) CardElevated else CardDark)
+                    .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
                     .padding(14.dp),
             ) {
                 Row(
@@ -1429,18 +1478,66 @@ private fun ModulesTabContent(
                 Spacer(Modifier.height(4.dp))
                 Text(pack.summary, color = InkSecondary, fontSize = 13.sp, lineHeight = 18.sp)
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                    if (isInstalled) {
-                        Text("✓ Installed offline", color = GreenReady, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    } else {
-                        Button(
-                            onClick = { onDownloadFeatured(pack) },
-                            enabled = activeDownloadPackId == null,
-                            colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        ) {
-                            Text(if (isDownloading) "Downloading…" else "Download Pack", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    when {
+                        isInstalled -> {
+                            Text("✓ Installed offline", color = GreenReady, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        isDownloading -> {
+                            val pct = if ((activeDownload?.totalBytes ?: 0L) > 0L) {
+                                "${((activeDownload?.fraction ?: 0f) * 100).toInt()}%"
+                            } else "…"
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(CrimsonAccent.copy(alpha = 0.18f))
+                                        .border(1.dp, CrimsonAccent.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        color = CrimsonSoft,
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(Modifier.width(7.dp))
+                                    Text("Downloading $pct", color = InkPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                TextButton(
+                                    onClick = onCancelActiveDownload,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("Cancel", color = CrimsonSoft, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                        queuePos >= 0 -> {
+                            OutlinedButton(
+                                onClick = { onRemoveQueued(pack.id) },
+                                border = androidx.compose.foundation.BorderStroke(1.dp, CrimsonSoft.copy(alpha = 0.6f)),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+                            ) {
+                                Text("Queued #${queuePos + 1} · Tap to cancel", color = CrimsonSoft, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        else -> {
+                            Button(
+                                onClick = { onDownloadFeatured(pack) },
+                                colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            ) {
+                                Text("Download Pack", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }
@@ -1489,12 +1586,14 @@ private fun ModulesTabContent(
 
         items(catalogResults, key = { "cat_${it.id}_${it.fileName}" }) { pack ->
             val isInstalled = pack.fileName.lowercase() in installedNames
+            val isDownloading = activeDownload?.packId == pack.id
+            val queuePos = queuedPackIds.indexOf(pack.id)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
                     .background(CardElevated)
-                    .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp))
+                    .border(1.dp, if (isDownloading) CrimsonAccent.copy(alpha = 0.75f) else BorderSubtle, RoundedCornerShape(14.dp))
                     .padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1510,17 +1609,47 @@ private fun ModulesTabContent(
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                if (isInstalled) {
-                    Text("✓", color = GreenReady, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                } else {
-                    Button(
-                        onClick = { onDownloadCatalogPack(pack) },
-                        enabled = activeDownloadPackId == null,
-                        colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text("Get", fontSize = 12.sp)
+                when {
+                    isInstalled -> {
+                        Text("✓", color = GreenReady, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    }
+                    isDownloading -> {
+                        val pct = if ((activeDownload?.totalBytes ?: 0L) > 0L) {
+                            "${((activeDownload?.fraction ?: 0f) * 100).toInt()}%"
+                        } else "…"
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CrimsonAccent.copy(alpha = 0.2f))
+                                .border(1.dp, CrimsonAccent.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                                .clickable { onCancelActiveDownload() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(Modifier.size(12.dp), color = CrimsonSoft, strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text(pct, color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    queuePos >= 0 -> {
+                        OutlinedButton(
+                            onClick = { onRemoveQueued(pack.id) },
+                            border = androidx.compose.foundation.BorderStroke(1.dp, CrimsonSoft.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text("#${queuePos + 1}", color = CrimsonSoft, fontSize = 12.sp)
+                        }
+                    }
+                    else -> {
+                        Button(
+                            onClick = { onDownloadCatalogPack(pack) },
+                            colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("Get", fontSize = 12.sp)
+                        }
                     }
                 }
             }
