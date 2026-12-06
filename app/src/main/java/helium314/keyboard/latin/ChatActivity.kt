@@ -857,7 +857,11 @@ class ChatActivity : Activity(), Themed {
         if (voices.isEmpty()) { noVoices(); return }
         val cur = currentVoice()
         val labels = voices.map { v ->
-            val engine = if (v.engine == TextToSpeechActivity.ZONOS) "Zonos" else "Kokoro"
+            val engine = when (v.engine) {
+                TextToSpeechActivity.POCKET -> "Velvet"
+                TextToSpeechActivity.ZONOS -> "Zonos"
+                else -> "Kokoro"
+            }
             "${v.badge} ${v.name} · ${if (v.custom) "your voice" else v.about} ($engine)"
         }
         AlertDialog.Builder(this)
@@ -879,8 +883,7 @@ class ChatActivity : Activity(), Themed {
     private fun noVoices() {
         AlertDialog.Builder(this)
             .setTitle("Get a voice first")
-            .setMessage("Chat talks with the voices from the TTS tile. Open TTS and download Kokoro (small and quick) or Zonos " +
-                "(the most natural, and it can use a voice you made), then come back here.")
+            .setMessage("Open Chat talks in real time using Velvet (Pocket TTS) or Kokoro from the TTS app. Open TTS and download Velvet or Kokoro, then come back here.")
             .setPositiveButton("Open TTS") { _, _ ->
                 runCatching { startActivity(Intent(this, TextToSpeechActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             }

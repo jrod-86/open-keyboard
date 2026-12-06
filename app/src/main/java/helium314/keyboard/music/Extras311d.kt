@@ -289,8 +289,10 @@ object Announcer {
     fun style(ctx: Context) = prefs(ctx).getInt("ann_style", 0)
     /** test 330 (Jarrod): 0 = Short (~6-8 s), 1 = Medium (~12-15 s), 2 = Long (~18-22 s) */
     fun length(ctx: Context) = prefs(ctx).getInt("ann_len", 1).coerceIn(0, 2)
-    /** test 355 (Jarrod): 0 = Savannah (Zonos · richest), 1 = Heart (Kokoro · low battery) */
-    fun voiceEngine(ctx: Context) = prefs(ctx).getInt("ann_voice_eng", 0).coerceIn(0, 1)
+    /** test 355 / 452 (Jarrod): 0 = Savannah (Zonos · richest), 1 = Heart (Kokoro · low battery), 2 = Velvet (Pocket · fast & natural) */
+    fun voiceEngine(ctx: Context) = prefs(ctx).getInt("ann_voice_eng", 0).coerceIn(0, 2)
+    /** test 452 (Jarrod): chosen Velvet (Pocket TTS) DJ voice id */
+    fun pocketVoiceId(ctx: Context) = prefs(ctx).getString("ann_pocket_voice", "alba") ?: "alba"
     /** test 341 (Jarrod): battery warning dialog when enabling DJ in Settings (dismissible with "Don't show again") */
     fun showBatteryWarn(ctx: Context) = !prefs(ctx).getBoolean("ann_no_batt_warn", false)
     fun hideBatteryWarn(ctx: Context) { prefs(ctx).edit().putBoolean("ann_no_batt_warn", true).apply() }
@@ -316,6 +318,7 @@ object Announcer {
                     ttsLock.withLock {
                         runCatching { helium314.keyboard.tts.ZonosTts.stop() }
                         runCatching { helium314.keyboard.tts.KokoroTts.release() }
+                        runCatching { helium314.keyboard.tts.PocketTts.release() }
                     }
                 }
             }
@@ -326,6 +329,7 @@ object Announcer {
                     ttsLock.withLock {
                         runCatching { helium314.keyboard.tts.ZonosTts.stop() }
                         runCatching { helium314.keyboard.tts.KokoroTts.release() }
+                        runCatching { helium314.keyboard.tts.PocketTts.release() }
                     }
                 }
             }
@@ -360,14 +364,21 @@ object Announcer {
     /** fade-out ramp duration before Savannah begins speaking */
     private const val FADE_OUT_MS = 700L
 
-    // test 317/355 (Jarrod): Savannah (Zonos) or Heart (Kokoro · low battery)
+    // test 317/355/452 (Jarrod): Savannah (Zonos), Heart (Kokoro · low battery), or Velvet (Pocket · fast & natural)
     private fun zonosVoice() = helium314.keyboard.tts.ZonosTts.VOICES.firstOrNull { it.id == "savannah" }
         ?: helium314.keyboard.tts.ZonosTts.VOICES[0]
     private fun kokoroHeart() = helium314.keyboard.tts.KokoroTts.VOICES.firstOrNull { it.id == "af_heart" }
         ?: helium314.keyboard.tts.KokoroTts.VOICES[0]
+    private fun pocketVoice(ctx: Context) = helium314.keyboard.tts.PocketTts.VOICES.firstOrNull { it.id == pocketVoiceId(ctx) }
+        ?: helium314.keyboard.tts.PocketTts.VOICES[0]
     fun zonosReady(ctx: Context) = helium314.keyboard.tts.ZonosTts.installed(ctx) && helium314.keyboard.tts.ZonosTts.supported(ctx)
     fun kokoroReady(ctx: Context) = helium314.keyboard.tts.KokoroTts.installed(ctx)
-    fun ready(ctx: Context) = if (voiceEngine(ctx) == 1) kokoroReady(ctx) else zonosReady(ctx)
+    fun pocketReady(ctx: Context) = helium314.keyboard.tts.PocketTts.installed(ctx)
+    fun ready(ctx: Context) = when (voiceEngine(ctx)) {
+        1 -> kokoroReady(ctx)
+        2 -> pocketReady(ctx)
+        else -> zonosReady(ctx)
+    }
 
     /** Keeps the active TTS engine warm between songs during playback (avoids reloading from flash on 3-8 min songs), unloading after 10 min idle. */
     private fun bumpIdleUnload() {
@@ -377,33 +388,43 @@ object Announcer {
             ttsLock.withLock {
                 runCatching { helium314.keyboard.tts.ZonosTts.stop() }
                 runCatching { helium314.keyboard.tts.KokoroTts.release() }
+                runCatching { helium314.keyboard.tts.PocketTts.release() }
             }
         }
     }
 
     private val ttsLock = kotlinx.coroutines.sync.Mutex()
-    /** Synthesises the line using the selected engine (Savannah 44.1 kHz or Kokoro Heart 24 kHz) with broadcast RMS loudness. */
+    /** Synthesises the line using the selected engine (Savannah 44.1 kHz, Kokoro Heart 24 kHz, or Velvet/Pocket 24 kHz) with broadcast RMS loudness. */
     private suspend fun speech(ctx: Context, text: String, cancel: () -> Boolean = { !on(ctx) }): Pair<FloatArray, Int> = ttsLock.withLock {
         idleUnloadJob?.cancel()
-        val useKokoro = voiceEngine(ctx) == 1
+        val eng = voiceEngine(ctx)
         val cleanText = helium314.keyboard.tts.ChatSpeaker.forSpeech(text)
         // test 360 (Jarrod): pin thread to lowest priority right before TTS so ONNX/Zonos worker threads never compete with music audio
         val prevPrio = runCatching { android.os.Process.getThreadPriority(android.os.Process.myTid()) }.getOrDefault(0)
         runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST) }
         val (out, rate) = try {
-            if (useKokoro) {
-                val k = kokoroHeart()
-                val prepared = helium314.keyboard.tts.Pronounce.prepare(cleanText, helium314.keyboard.tts.KokoroTts.knownWords(ctx, k))
-                // test 359/360 (Jarrod): 0.94x speed + 2-thread cap so music playback always keeps full CPU priority
-                val raw = helium314.keyboard.tts.KokoroTts.engine(ctx, k, maxThreads = 2).generate(prepared, k.sid, 0.94f).samples
-                val samples = helium314.keyboard.tts.KokoroTts.cleanAudio(raw, helium314.keyboard.tts.KokoroTts.RATE)
-                warmBroadcastVoice(samples, helium314.keyboard.tts.KokoroTts.RATE) to helium314.keyboard.tts.KokoroTts.RATE
-            } else {
-                val parts = ArrayList<FloatArray>()
-                helium314.keyboard.tts.ZonosTts.speak(ctx, cleanText, zonosVoice(), null, cancel) { parts += it }
-                val buf = FloatArray(parts.sumOf { it.size }); var i = 0
-                for (p in parts) { System.arraycopy(p, 0, buf, i, p.size); i += p.size }
-                buf to helium314.keyboard.tts.ZonosTts.RATE
+            when (eng) {
+                1 -> {
+                    val k = kokoroHeart()
+                    val prepared = helium314.keyboard.tts.Pronounce.prepare(cleanText, helium314.keyboard.tts.KokoroTts.knownWords(ctx, k))
+                    // test 359/360 (Jarrod): 0.94x speed + 2-thread cap so music playback always keeps full CPU priority
+                    val raw = helium314.keyboard.tts.KokoroTts.engine(ctx, k, maxThreads = 2).generate(prepared, k.sid, 0.94f).samples
+                    val samples = helium314.keyboard.tts.KokoroTts.cleanAudio(raw, helium314.keyboard.tts.KokoroTts.RATE)
+                    warmBroadcastVoice(samples, helium314.keyboard.tts.KokoroTts.RATE) to helium314.keyboard.tts.KokoroTts.RATE
+                }
+                2 -> {
+                    val pv = pocketVoice(ctx)
+                    // test 452 (Jarrod): Velvet / Pocket TTS at 0.96x + 2-thread cap + studio FM broadcast EQ
+                    val samples = helium314.keyboard.tts.PocketTts.generate(ctx, pv, cleanText, speed = 0.96f, maxThreads = 2, isCancelled = cancel)
+                    warmBroadcastVoice(samples, helium314.keyboard.tts.PocketTts.RATE) to helium314.keyboard.tts.PocketTts.RATE
+                }
+                else -> {
+                    val parts = ArrayList<FloatArray>()
+                    helium314.keyboard.tts.ZonosTts.speak(ctx, cleanText, zonosVoice(), null, cancel) { parts += it }
+                    val buf = FloatArray(parts.sumOf { it.size }); var i = 0
+                    for (p in parts) { System.arraycopy(p, 0, buf, i, p.size); i += p.size }
+                    buf to helium314.keyboard.tts.ZonosTts.RATE
+                }
             }
         } finally {
             runCatching { android.os.Process.setThreadPriority(prevPrio) }
@@ -415,7 +436,7 @@ object Announcer {
         for (v in out) { if (kotlin.math.abs(v) > 0.01f) { sumSq += v * v; active++ } }
         val rms = if (active > 0) kotlin.math.sqrt(sumSq / active).toFloat() else 0.1f
         val gain = (0.28f / rms.coerceAtLeast(0.03f)).coerceIn(1.2f, 4.5f)
-        val drive = if (useKokoro) 1.05f else 1.15f
+        val drive = if (eng == 0) 1.15f else 1.05f
         val norm = kotlin.math.tanh(drive.toDouble()).toFloat()
         for (k in out.indices) out[k] = (kotlin.math.tanh((out[k] * gain * drive).toDouble()).toFloat() / norm).coerceIn(-0.98f, 0.98f)
         out to rate
@@ -1203,7 +1224,11 @@ object Announcer {
         val app = ctx.applicationContext
         scope.launch {
             val msg = runCatching {
-                if (!ready(app)) return@runCatching if (voiceEngine(app) == 1) "First download the Heart (Kokoro) DJ voice above." else "First download the Savannah (Zonos) DJ voice above."
+                if (!ready(app)) return@runCatching when (voiceEngine(app)) {
+                    1 -> "First download the Heart (Kokoro) DJ voice above."
+                    2 -> "First download the Velvet (Pocket) DJ voices above."
+                    else -> "First download the Savannah (Zonos) DJ voice above."
+                }
                 val next = lib?.uniqueSongs?.filter { it.id != cur?.id }?.randomOrNull() ?: return@runCatching "No songs yet."
                 val line = line(app, cur, next)
                 val (audio, rate) = speech(app, line)
@@ -1235,6 +1260,10 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
     var kokoroReady by remember { mutableStateOf(Announcer.kokoroReady(ctx)) }
     var kokoroDl by remember { mutableStateOf<Float?>(null) }
     var kokoroErr by remember { mutableStateOf<String?>(null) }
+    var pocketReady by remember { mutableStateOf(Announcer.pocketReady(ctx)) }
+    var pocketDl by remember { mutableStateOf<Float?>(null) }
+    var pocketErr by remember { mutableStateOf<String?>(null) }
+    var pocketVoiceId by remember { mutableStateOf(Announcer.pocketVoiceId(ctx)) }
     var aiMode by remember { mutableIntStateOf(Announcer.aiMode(ctx)) }
     var quickReady by remember { mutableStateOf(helium314.keyboard.latin.WritingTools.isReady(ctx, helium314.keyboard.latin.WritingTools.QUICK)) }
     var betterReady by remember { mutableStateOf(helium314.keyboard.latin.WritingTools.isReady(ctx, helium314.keyboard.latin.WritingTools.BETTER)) }
@@ -1266,7 +1295,7 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
                 title = { Text("DJ uses extra battery") },
                 text = {
                     Column {
-                        Text("Generating the DJ's voice and AI lines right on your phone uses noticeably more battery — even when plugged into a car charger.\n\nTip: Using 'Heart (Kokoro)' voice, 'Every 3rd', or 'Short' saves a lot of battery.")
+                        Text("Generating the DJ's voice and AI lines right on your phone uses noticeably more battery — even when plugged into a car charger.\n\nTip: Using 'Velvet (Pocket)' or 'Heart (Kokoro)' voice, 'Every 3rd', or 'Short' saves a lot of battery.")
                         Spacer(Modifier.height(10.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             androidx.compose.material3.Checkbox(checked = dontShowAgain, onCheckedChange = { dontShowAgain = it })
@@ -1288,15 +1317,30 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
         if (on) {
             Text("DJ voice", Modifier.padding(start = 16.dp, top = 4.dp), fontSize = 13.sp, color = dim)
             Row(Modifier.padding(horizontal = 16.dp).horizontalScroll(rememberScrollState())) {
-                chip("Savannah (Zonos)", voiceEng == 0) { voiceEng = 0; Announcer.set(ctx, "ann_voice_eng", 0) }
+                chip("Velvet (Pocket · Fast)", voiceEng == 2) { voiceEng = 2; Announcer.set(ctx, "ann_voice_eng", 2) }
                 chip("Heart (Kokoro · Low battery)", voiceEng == 1) { voiceEng = 1; Announcer.set(ctx, "ann_voice_eng", 1) }
+                chip("Savannah (Zonos)", voiceEng == 0) { voiceEng = 0; Announcer.set(ctx, "ann_voice_eng", 0) }
             }
             Text(
-                if (voiceEng == 1) "🔋 Low battery · Lightweight Kokoro Heart voice (~155 MB) — ~5× faster and ~80% less battery."
-                else "🔋 Higher battery · Richest natural Zonos DJ voice (~1.1 GB).",
+                when (voiceEng) {
+                    2 -> "🔋 Low-medium battery · Fast, natural Velvet / Pocket TTS (~206 MB) with 8 DJ voices."
+                    1 -> "🔋 Low battery · Lightweight Kokoro Heart voice (~155 MB) — ~5× faster and ~80% less battery."
+                    else -> "🔋 Higher battery · Richest natural Zonos DJ voice (~1.1 GB)."
+                },
                 Modifier.padding(horizontal = 16.dp, vertical = 2.dp), fontSize = 12.sp, color = dim
             )
-            // test 319/355 (Jarrod): direct download button for whichever DJ voice is selected
+            if (voiceEng == 2) {
+                Text("Velvet announcer", Modifier.padding(start = 16.dp, top = 4.dp), fontSize = 13.sp, color = dim)
+                Row(Modifier.padding(horizontal = 16.dp).horizontalScroll(rememberScrollState())) {
+                    for (pv in helium314.keyboard.tts.PocketTts.VOICES) {
+                        chip("${pv.flag} ${pv.name}", pocketVoiceId == pv.id) {
+                            pocketVoiceId = pv.id
+                            Announcer.set(ctx, "ann_pocket_voice", pv.id)
+                        }
+                    }
+                }
+            }
+            // test 319/355/452 (Jarrod): direct download button for whichever DJ voice is selected
             if (voiceEng == 0 && !zonosReady && helium314.keyboard.tts.ZonosTts.supported(ctx)) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
                     Text("Needs the Savannah DJ voice (~1.1 GB, one-time download).", fontSize = 12.sp, color = Accent)
@@ -1339,6 +1383,28 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
                                 }
                             }
                         }, Modifier.padding(top = 4.dp)) { Text("Download DJ voice (Heart · 155 MB)", color = Accent) }
+                    }
+                }
+            } else if (voiceEng == 2 && !pocketReady) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    Text("Needs the Velvet (Pocket) voices (~206 MB, one-time download — shared with TTS & Open Chat).", fontSize = 12.sp, color = Accent)
+                    if (pocketDl != null) {
+                        androidx.compose.material3.LinearProgressIndicator(progress = { pocketDl ?: 0f }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), color = Accent)
+                        Text("Downloading Velvet voices… ${((pocketDl ?: 0f) * 100).toInt()}%", fontSize = 12.sp, color = dim)
+                    } else {
+                        pocketErr?.let { Text(it, fontSize = 12.sp, color = Accent) }
+                        OutlinedButton({
+                            pocketDl = 0f; pocketErr = null
+                            dlScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                runCatching {
+                                    helium314.keyboard.tts.PocketTts.download(ctx, { false }) { p -> pocketDl = p }
+                                }.onSuccess {
+                                    withContext(kotlinx.coroutines.Dispatchers.Main) { pocketReady = Announcer.pocketReady(ctx); pocketDl = null }
+                                }.onFailure { e ->
+                                    withContext(kotlinx.coroutines.Dispatchers.Main) { pocketErr = "Download failed: ${e.message}"; pocketDl = null }
+                                }
+                            }
+                        }, Modifier.padding(top = 4.dp)) { Text("Download Velvet voices (206 MB)", color = Accent) }
                     }
                 }
             }

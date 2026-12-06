@@ -41,15 +41,15 @@ import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 
-/** One voice of either engine. */
+/** One voice of any engine (Kokoro, Velvet / Pocket TTS, or Zonos). */
 class TtsVoice(val engine: String, val id: String, val name: String, val female: Boolean, val badge: String, val about: String,
-               val kokoro: KokoroTts.Voice? = null, val zonos: ZonosTts.Voice? = null) {
+               val kokoro: KokoroTts.Voice? = null, val zonos: ZonosTts.Voice? = null, val pocket: PocketTts.Voice? = null) {
     val custom get() = zonos?.file != null
 }
 
 /**
- * Text to speech tile: type or bring words from the chat, pick an engine (⚡ Kokoro, small and quick, or ✨ Zonos,
- * the most natural) and a voice, hear it, share or save it.
+ * Text to speech tile: type or bring words from the chat, pick an engine (⚡ Kokoro, small and quick;
+ * 🎙️ Velvet / Pocket TTS, fast and natural; or ✨ Zonos, the richest) and a voice, hear it, share or save it.
  */
 class TextToSpeechActivity : Activity(), Themed {
     /** 🎨 this screen's own theme, same picker as Local Image (Jarrod, test 191); Make a voice uses it too. */
@@ -59,8 +59,10 @@ class TextToSpeechActivity : Activity(), Themed {
         private const val TAG = "TextToSpeech"
         private val SPEEDS = listOf(0.8f to "🐢 Slower", 1.0f to "Normal", 1.25f to "🐇 Faster")
         const val KOKORO = "kokoro"
+        const val POCKET = "pocket"
         const val ZONOS = "zonos"
         val KOKORO_VOICES = KokoroTts.VOICES.map { TtsVoice(KOKORO, it.id, it.name, it.female, if (it.british) "🇬🇧" else "🇺🇸", it.about, kokoro = it) }
+        val POCKET_VOICES = PocketTts.VOICES.map { TtsVoice(POCKET, "p_" + it.id, it.name, it.female, it.flag, it.about, pocket = it) }
         val ZONOS_VOICES = ZonosTts.VOICES.map { zonosVoice(it) }
         private fun zonosVoice(v: ZonosTts.Voice) = TtsVoice(ZONOS, "z_" + v.id, v.name, v.female, v.flag, v.about, zonos = v)
         private const val MAKE_VOICE = 7
@@ -103,7 +105,11 @@ class TextToSpeechActivity : Activity(), Themed {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         actionBar?.hide()
-        engine = if (prefs.getString("engine", KOKORO) == ZONOS && ZonosTts.supported(this)) ZONOS else KOKORO
+        engine = when (prefs.getString("engine", KOKORO)) {
+            ZONOS -> if (ZonosTts.supported(this)) ZONOS else KOKORO
+            POCKET -> POCKET
+            else -> KOKORO
+        }
         voice = voicesOf(engine).firstOrNull { it.id == prefs.getString("voice_$engine", null) } ?: voicesOf(engine)[0]
         speed = prefs.getFloat("speed", 1.0f)
         val pad = dp(16f)
@@ -144,15 +150,15 @@ class TextToSpeechActivity : Activity(), Themed {
         textRow.addView(UiKit.chip(this, "✕ Clear") { input.setText("") }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40f)))
         root.addView(textRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8f) })
 
-        // engine: Kokoro (small, quick) or Zonos (most natural)
+        // engine: Kokoro (tiny, quick), Velvet / Pocket TTS (fast & natural), or Zonos (richest)
         root.addView(label("ENGINE"))
         val engSeg = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
             background = UiKit.card(this@TextToSpeechActivity, 20f)
         }
-        for ((id, name) in listOf(KOKORO to "⚡ Kokoro · quick", ZONOS to "✨ Zonos · natural")) {
+        for ((id, name) in listOf(KOKORO to "⚡ Kokoro", POCKET to "🎙️ Velvet", ZONOS to "✨ Zonos")) {
             val b = TextView(this).apply {
-                text = name; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setPadding(0, dp(9f), 0, dp(9f))
+                text = name; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f); setPadding(0, dp(9f), 0, dp(9f))
                 setOnClickListener { pickEngine(id) }
             }
             engineButtons.add(b)
@@ -226,9 +232,17 @@ class TextToSpeechActivity : Activity(), Themed {
         warm()
     }
 
-    /** Zonos: the built-in voices, then the ones you made. */
-    private fun voicesOf(e: String) = if (e == ZONOS) ZONOS_VOICES + VoiceClones.list(this).map { zonosVoice(it) } else KOKORO_VOICES
-    private fun installed(e: String = engine) = if (e == ZONOS) ZonosTts.installed(this) else KokoroTts.installed(this)
+    /** Voices for the chosen engine (Zonos adds the ones you made). */
+    private fun voicesOf(e: String) = when (e) {
+        ZONOS -> ZONOS_VOICES + VoiceClones.list(this).map { zonosVoice(it) }
+        POCKET -> POCKET_VOICES
+        else -> KOKORO_VOICES
+    }
+    private fun installed(e: String = engine) = when (e) {
+        ZONOS -> ZonosTts.installed(this)
+        POCKET -> PocketTts.installed(this)
+        else -> KokoroTts.installed(this)
+    }
 
     /** Load the engine in the background so the first Speak is quicker. */
     private fun warm() {
@@ -236,8 +250,11 @@ class TextToSpeechActivity : Activity(), Themed {
         val v = voice
         thread(name = "tts-warm") {
             runCatching {
-                if (v.engine == ZONOS) ZonosTts.start(this)
-                else { KokoroTts.knownWords(this, v.kokoro!!); KokoroTts.engine(this, v.kokoro) }
+                when (v.engine) {
+                    ZONOS -> ZonosTts.start(this)
+                    POCKET -> PocketTts.warm(this)
+                    else -> { KokoroTts.knownWords(this, v.kokoro!!); KokoroTts.engine(this, v.kokoro) }
+                }
             }.onFailure { Log.w(TAG, "warm-up failed", it) }
         }
     }
@@ -245,7 +262,7 @@ class TextToSpeechActivity : Activity(), Themed {
     private fun pickEngine(e: String) {
         if (busy || e == engine) return
         if (e == ZONOS && !ZonosTts.supported(this)) {
-            AlertDialog.Builder(this).setTitle("✨ Zonos").setMessage("Zonos needs a newer phone chip (like a Galaxy S22 or later). Kokoro works on every phone.")
+            AlertDialog.Builder(this).setTitle("✨ Zonos").setMessage("Zonos needs a newer phone chip (like a Galaxy S22 or later). Kokoro and Velvet work on every phone.")
                 .setPositiveButton("OK", null).show()
             return
         }
@@ -253,7 +270,8 @@ class TextToSpeechActivity : Activity(), Themed {
         engine = e; prefs.edit().putString("engine", e).apply()
         voice = voicesOf(e).firstOrNull { it.id == prefs.getString("voice_$e", null) } ?: voicesOf(e)[0]
         lastAudio = null; status.text = ""
-        if (e == KOKORO) ZonosTts.stop() // frees its memory
+        if (e != ZONOS) ZonosTts.stop() // frees Zonos memory when switching away
+        if (e != POCKET) PocketTts.release() // frees Pocket TTS memory when switching away
         buildVoices(); refresh(); warm()
     }
 
@@ -357,12 +375,17 @@ class TextToSpeechActivity : Activity(), Themed {
 
     private fun refresh() {
         val installed = installed()
-        listOf(KOKORO, ZONOS).forEachIndexed { i, e -> UiKit.setChosen(engineButtons[i], e == engine, textColor) }
-        downloadText.text = if (engine == ZONOS)
-            "One-time download of about ${mb(ZonosTts.missingBytes(this))} MB (a big, very natural model). After that everything runs on your phone, even with no internet. Wi-Fi recommended."
-        else "One-time download of about ${mb(KokoroTts.missingBytes(this))} MB. After that everything runs on your phone, even with no internet."
-        credit.text = if (engine == ZONOS) "Voices: ZONOS3-Mini by Zyphra (Apache 2.0), run on your phone by its own engine (MIT)."
-        else "Voices: Kokoro-82M by hexgrad (Apache 2.0), run on your phone by sherpa-onnx."
+        listOf(KOKORO, POCKET, ZONOS).forEachIndexed { i, e -> UiKit.setChosen(engineButtons[i], e == engine, textColor) }
+        downloadText.text = when (engine) {
+            ZONOS -> "One-time download of about ${mb(ZonosTts.missingBytes(this))} MB (a big, very natural model). After that everything runs on your phone, even with no internet. Wi-Fi recommended."
+            POCKET -> "One-time download of about ${mb(PocketTts.missingBytes(this))} MB (Velvet / Pocket TTS — fast, natural real-time voices). Works in TTS, Open Chat, and Open Waves DJ."
+            else -> "One-time download of about ${mb(KokoroTts.missingBytes(this))} MB. After that everything runs on your phone, even with no internet."
+        }
+        credit.text = when (engine) {
+            ZONOS -> "Voices: ZONOS3-Mini by Zyphra (Apache 2.0), run on your phone by its own engine (MIT)."
+            POCKET -> "Voices: Velvet / Pocket-TTS by Kyutai (CC-BY-4.0 / Apache 2.0), run on your phone by sherpa-onnx."
+            else -> "Voices: Kokoro-82M by hexgrad (Apache 2.0), run on your phone by sherpa-onnx."
+        }
         for ((id, card) in voiceCards) {
             val on = id == voice.id
             card.background = if (on) UiKit.shine(this, 16f) else UiKit.card(this, 16f)
@@ -395,8 +418,11 @@ class TextToSpeechActivity : Activity(), Themed {
                 val onProgress: (Float) -> Unit = { p ->
                     runOnUiThread { progress.progress = (p * 1000).toInt(); status.text = "Downloading voices… ${(p * 100).toInt()}%" }
                 }
-                if (e == ZONOS) ZonosTts.download(this, { !downloading || isDestroyed }, onProgress)
-                else KokoroTts.download(this, { !downloading || isDestroyed }, onProgress)
+                when (e) {
+                    ZONOS -> ZonosTts.download(this, { !downloading || isDestroyed }, onProgress)
+                    POCKET -> PocketTts.download(this, { !downloading || isDestroyed }, onProgress)
+                    else -> KokoroTts.download(this, { !downloading || isDestroyed }, onProgress)
+                }
             }
             runOnUiThread {
                 downloading = false
@@ -423,7 +449,11 @@ class TextToSpeechActivity : Activity(), Themed {
         stopPlayback()
         busy = true; stopping = false; lastAudio = null
         val v = voice; val s = speed
-        val rate = if (v.engine == ZONOS) ZonosTts.RATE else KokoroTts.RATE
+        val rate = when (v.engine) {
+            ZONOS -> ZonosTts.RATE
+            POCKET -> PocketTts.RATE
+            else -> KokoroTts.RATE
+        }
         (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(input.windowToken, 0)
         status.text = "Getting the voice ready…"
         progress.visibility = View.VISIBLE; progress.isIndeterminate = true
@@ -450,24 +480,37 @@ class TextToSpeechActivity : Activity(), Themed {
                 var done = 0
                 val t0 = System.currentTimeMillis()
                 runOnUiThread { status.text = "Speaking…"; progress.isIndeterminate = false; progress.progress = 0 }
-                if (v.engine == ZONOS) {
-                    // about 15 characters a second of speech, for the progress bar
-                    val expected = (text.length / 15f * rate).coerceAtLeast(rate.toFloat())
-                    ZonosTts.speak(this, text, v.zonos!!, zonosRate(s), { stopping }) { samples ->
-                        all.add(samples); queue.put(samples)
-                        val made = all.sumOf { it.size }
-                        runOnUiThread { progress.progress = (made * 1000 / expected).toInt().coerceAtMost(990) }
+                when (v.engine) {
+                    ZONOS -> {
+                        // about 15 characters a second of speech, for the progress bar
+                        val expected = (text.length / 15f * rate).coerceAtLeast(rate.toFloat())
+                        ZonosTts.speak(this, text, v.zonos!!, zonosRate(s), { stopping }) { samples ->
+                            all.add(samples); queue.put(samples)
+                            val made = all.sumOf { it.size }
+                            runOnUiThread { progress.progress = (made * 1000 / expected).toInt().coerceAtMost(990) }
+                        }
                     }
-                } else {
-                    val k = v.kokoro!!
-                    val ready = Pronounce.prepare(text, KokoroTts.knownWords(this, k))
-                    KokoroTts.engine(this, k).generateWithCallback(ready, k.sid, s, SpeechChunks { samples ->
-                        if (stopping) return@SpeechChunks 0
-                        val copy = samples.copyOf()
-                        all.add(copy); queue.put(copy); done++
-                        runOnUiThread { progress.progress = (done * 1000 / sentences).coerceAtMost(1000) }
-                        1
-                    })
+                    POCKET -> {
+                        val expected = (text.length / 15f * rate).coerceAtLeast(rate.toFloat())
+                        PocketTts.generateStream(this, v.pocket!!, text, speed = s, maxThreads = 4, isCancelled = { stopping }) { samples ->
+                            if (stopping) return@generateStream false
+                            all.add(samples); queue.put(samples)
+                            val made = all.sumOf { it.size }
+                            runOnUiThread { progress.progress = (made * 1000 / expected).toInt().coerceAtMost(990) }
+                            true
+                        }
+                    }
+                    else -> {
+                        val k = v.kokoro!!
+                        val ready = Pronounce.prepare(text, KokoroTts.knownWords(this, k))
+                        KokoroTts.engine(this, k).generateWithCallback(ready, k.sid, s, SpeechChunks { samples ->
+                            if (stopping) return@SpeechChunks 0
+                            val clean = KokoroTts.cleanAudio(samples.copyOf(), KokoroTts.RATE)
+                            all.add(clean); queue.put(clean); done++
+                            runOnUiThread { progress.progress = (done * 1000 / sentences).coerceAtMost(1000) }
+                            1
+                        })
+                    }
                 }
                 Log.i(TAG, "made ${all.sumOf { it.size } / rate.toFloat()} s of speech in ${System.currentTimeMillis() - t0} ms")
                 queue.put(end)
@@ -496,18 +539,26 @@ class TextToSpeechActivity : Activity(), Themed {
     private fun preview(v: TtsVoice) {
         if (busy || !installed(v.engine)) return
         stopPlayback()
-        val rate = if (v.engine == ZONOS) ZonosTts.RATE else KokoroTts.RATE
+        val rate = when (v.engine) {
+            ZONOS -> ZonosTts.RATE
+            POCKET -> PocketTts.RATE
+            else -> KokoroTts.RATE
+        }
         previews[v.id]?.let { playSamples(it, rate); return }
         status.text = "Getting ${v.name} ready…"
         thread(name = "tts-preview") {
             runCatching {
                 val hello = if (v.custom) "Hi, this is the voice you made. I can read anything you type out loud."
                 else "Hi, I'm ${v.name}. I can read your messages out loud."
-                val a = if (v.engine == ZONOS) {
-                    val parts = ArrayList<FloatArray>()
-                    ZonosTts.speak(this, hello, v.zonos!!, null, { false }) { parts.add(it) }
-                    join(parts)
-                } else KokoroTts.cleanAudio(KokoroTts.engine(this, v.kokoro!!).generate(hello, v.kokoro.sid, 1.0f).samples, KokoroTts.RATE)
+                val a = when (v.engine) {
+                    ZONOS -> {
+                        val parts = ArrayList<FloatArray>()
+                        ZonosTts.speak(this, hello, v.zonos!!, null, { false }) { parts.add(it) }
+                        join(parts)
+                    }
+                    POCKET -> PocketTts.generate(this, v.pocket!!, hello, speed = 1.0f, maxThreads = 4)
+                    else -> KokoroTts.cleanAudio(KokoroTts.engine(this, v.kokoro!!).generate(hello, v.kokoro.sid, 1.0f).samples, KokoroTts.RATE)
+                }
                 previews[v.id] = a
                 runOnUiThread { if (voice.id == v.id && !busy) { status.text = ""; playSamples(a, rate) } }
             }.onFailure { Log.w(TAG, "preview failed", it); runOnUiThread { status.text = "" } }
@@ -633,8 +684,10 @@ class TextToSpeechActivity : Activity(), Themed {
         val b = AlertDialog.Builder(this).setTitle("🔊 Text to speech")
             .setMessage(
                 "• Type or paste words, or open this from the keyboard while writing: what you've written comes along.\n\n" +
-                    "• Two engines. ⚡ Kokoro is small (${mb(KokoroTts.TOTAL_BYTES)} MB) and quick: Heart, Bella and Emma (British), " +
-                    "Fenrir, Michael and Puck. ✨ Zonos (ZONOS3-Mini) is bigger (${mb(ZonosTts.TOTAL_BYTES)} MB) and sounds the most natural: " +
+                    "• Three engines. ⚡ Kokoro is tiny (${mb(KokoroTts.TOTAL_BYTES)} MB) and super quick: Heart, Bella and Emma (British), " +
+                    "Fenrir, Michael and Puck. 🎙️ Velvet (Pocket TTS) is lightweight (${mb(PocketTts.TOTAL_BYTES)} MB), fast in real time, and natural — " +
+                    "works in TTS, Open Chat, and Open Waves DJ: Alba, Bria, Clara, Elena, Marcus, Arthur, Oliver and Nolan. " +
+                    "✨ Zonos (ZONOS3-Mini) is bigger (${mb(ZonosTts.TOTAL_BYTES)} MB) and ultra-expressive: " +
                     "Savannah, Imogen (British), Wyatt, Rupert (British) and Cillian (Irish), plus fun voices: Willow whispers, Sakura is anime, " +
                     "Morgana is a witch, Jett is energetic and Thaddeus is an announcer.\n\n" +
                     "• Make a voice (Zonos): record or pick a 10 to 20 second clip of someone talking and it becomes one of your voices. " +
@@ -645,11 +698,17 @@ class TextToSpeechActivity : Activity(), Themed {
             )
             .setPositiveButton("OK", null)
         val e = engine
-        val name = if (e == ZONOS) "Zonos" else "Kokoro"
-        if (installed) b.setNeutralButton("Remove $name (${mb(if (e == ZONOS) ZonosTts.TOTAL_BYTES else KokoroTts.TOTAL_BYTES)} MB)") { _, _ ->
+        val name = when (e) { ZONOS -> "Zonos"; POCKET -> "Velvet"; else -> "Kokoro" }
+        val sizeBytes = when (e) { ZONOS -> ZonosTts.TOTAL_BYTES; POCKET -> PocketTts.TOTAL_BYTES; else -> KokoroTts.TOTAL_BYTES }
+        if (installed) b.setNeutralButton("Remove $name (${mb(sizeBytes)} MB)") { _, _ ->
             AlertDialog.Builder(this).setMessage("Remove the $name voices from this phone? You can download them again any time.")
                 .setPositiveButton("Remove") { _, _ ->
-                    stopPlayback(); if (e == ZONOS) ZonosTts.delete(this) else KokoroTts.delete(this)
+                    stopPlayback()
+                    when (e) {
+                        ZONOS -> ZonosTts.delete(this)
+                        POCKET -> PocketTts.delete(this)
+                        else -> KokoroTts.delete(this)
+                    }
                     previews.clear(); lastAudio = null; refresh()
                 }
                 .setNegativeButton("Cancel", null).show()
@@ -670,7 +729,10 @@ class TextToSpeechActivity : Activity(), Themed {
     override fun onDestroy() {
         stopping = true; downloading = false
         stopPlayback()
-        if (isFinishing) ZonosTts.stop() // free the engine's memory once the screen is closed
+        if (isFinishing) {
+            ZonosTts.stop() // free the engine's memory once the screen is closed
+            PocketTts.release()
+        }
         super.onDestroy()
     }
 }

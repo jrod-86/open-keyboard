@@ -32,14 +32,11 @@ class ChatSpeaker(context: Context) {
         private const val IDLE_RELEASE_MS = 60_000L
         private val END = Any()
 
-        /** The voices you can chat with: those of the engines that are downloaded. */
+        /** The voices Open Chat can speak with: fast real-time Kokoro + Velvet (Pocket TTS). Zonos removed from Open Chat (test 452, Jarrod). */
         fun voices(ctx: Context): List<TtsVoice> {
             val out = ArrayList<TtsVoice>()
+            if (PocketTts.installed(ctx)) out += TextToSpeechActivity.POCKET_VOICES
             if (KokoroTts.installed(ctx)) out += TextToSpeechActivity.KOKORO_VOICES
-            if (ZonosTts.installed(ctx) && ZonosTts.supported(ctx)) {
-                out += TextToSpeechActivity.ZONOS_VOICES
-                out += VoiceClones.list(ctx).map { TtsVoice(TextToSpeechActivity.ZONOS, "z_" + it.id, it.name, it.female, it.flag, it.about, zonos = it) }
-            }
             return out
         }
 
@@ -121,7 +118,7 @@ class ChatSpeaker(context: Context) {
         lastMaker?.join(10_000)
         if (session?.stopped == false) return
         runCatching { KokoroTts.release() }
-        runCatching { ZonosTts.stop() }
+        runCatching { PocketTts.release() }
         Log.i(TAG, "voice engines freed")
     }
 
@@ -133,7 +130,11 @@ class ChatSpeaker(context: Context) {
         @Volatile var onDone: (() -> Unit)? = null
         /** The chat model has finished writing: the voice has the processor to itself again. */
         @Volatile var allText = false
-        private val rate = if (voice.engine == TextToSpeechActivity.ZONOS) ZonosTts.RATE else KokoroTts.RATE
+        private val rate = when (voice.engine) {
+            TextToSpeechActivity.POCKET -> PocketTts.RATE
+            TextToSpeechActivity.ZONOS -> ZonosTts.RATE
+            else -> KokoroTts.RATE
+        }
         @Volatile private var track: AudioTrack? = null
         /** Loudness of every 1/50 s written to the track, so the face can follow the frame being heard. */
         private val envelope = FloatArray(50 * 60 * 10)
@@ -256,16 +257,23 @@ class ChatSpeaker(context: Context) {
         }
 
         private fun make(text: String) {
-            if (voice.engine == TextToSpeechActivity.ZONOS) {
-                ZonosTts.speak(ctx, text, voice.zonos!!, null, { stopped }) { audio.put(it) }
-            } else {
-                val k = voice.kokoro!!
-                val ready = Pronounce.prepare(text, KokoroTts.knownWords(ctx, k))
-                KokoroTts.engine(ctx, k).generateWithCallback(ready, k.sid, 1.0f, SpeechChunks { samples ->
-                    if (stopped) return@SpeechChunks 0
-                    audio.put(samples.copyOf())
-                    1
-                })
+            when (voice.engine) {
+                TextToSpeechActivity.POCKET -> {
+                    val p = voice.pocket!!
+                    PocketTts.generateStream(ctx, p, text, speed = 1.0f, maxThreads = 2, isCancelled = { stopped }) { samples ->
+                        audio.put(samples)
+                        !stopped
+                    }
+                }
+                else -> {
+                    val k = voice.kokoro!!
+                    val ready = Pronounce.prepare(text, KokoroTts.knownWords(ctx, k))
+                    KokoroTts.engine(ctx, k).generateWithCallback(ready, k.sid, 1.0f, SpeechChunks { samples ->
+                        if (stopped) return@SpeechChunks 0
+                        audio.put(KokoroTts.cleanAudio(samples, KokoroTts.RATE))
+                        1
+                    })
+                }
             }
         }
 
