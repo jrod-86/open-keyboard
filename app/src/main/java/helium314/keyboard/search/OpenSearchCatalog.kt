@@ -187,6 +187,20 @@ object OpenSearchCatalog {
         query: String,
         filterFile: File? = null,
         maxTotal: Int = 40,
+    ): List<ZimReader.SearchHit> = searchByTopics(
+        ctx = ctx,
+        originalQuery = query,
+        topics = ZimReader.extractSmartTopics(query),
+        filterFile = filterFile,
+        maxTotal = maxTotal,
+    )
+
+    suspend fun searchByTopics(
+        ctx: Context,
+        originalQuery: String,
+        topics: List<String>,
+        filterFile: File? = null,
+        maxTotal: Int = 40,
     ): List<ZimReader.SearchHit> = withContext(Dispatchers.IO) {
         val dir = modulesDir(ctx)
         val files = if (filterFile != null && filterFile.exists()) {
@@ -195,13 +209,14 @@ object OpenSearchCatalog {
             dir.listFiles()?.filter { it.isFile && it.name.endsWith(".zim", true) && it.length() > 80 }.orEmpty()
         }
         val hits = ArrayList<ZimReader.SearchHit>()
-        val perMod = if (files.size <= 1) maxTotal else (maxTotal / files.size).coerceAtLeast(12)
+        val perMod = if (files.size <= 1) maxTotal else (maxTotal / files.size).coerceAtLeast(14)
         for (f in files) {
             currentCoroutineContext().ensureActive()
             val reader = getOrOpenReader(f) ?: continue
-            hits += reader.search(query, maxResults = perMod)
+            hits += reader.searchByTopics(originalQuery, topics, maxResults = perMod)
         }
         hits.sortedWith(compareByDescending<ZimReader.SearchHit> { it.score }.thenBy { it.title.length })
+            .distinctBy { "${it.moduleFile.name}_${it.entryIndex}" }
             .take(maxTotal)
     }
 

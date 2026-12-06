@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package helium314.keyboard.search
+
+import android.content.Context
+import helium314.keyboard.latin.WriterClient
+import helium314.keyboard.latin.WritingTools
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Open Search (test 457, Jarrod): Offline RAG ("Offline Perplexity") powered by O-Board's
+ * already-downloaded local Qwen models via the shared cross-process [WriterClient] / [WriterService]:
+ * - [AiMode.INSTANT]: pure fast .zim search (zero AI, zero battery)
+ * - [AiMode.QUICK]:   Qwen2.5 1.5B (1.1 GB, fast)
+ * - [AiMode.BETTER]:  Qwen3 4B (2.5 GB, smarter reasoning)
+ *
+ * Pipeline:
+ * 1. Qwen translates a natural-language question ("how to find water if I'm lost in the desert")
+ *    into 5-6 focused encyclopedia/handbook lookup topics ("Desert survival, Solar still, Water purification...").
+ * 2. Open Search retrieves matching offline .zim articles across all installed packs and extracts
+ *    the most keyword-relevant paragraphs from the top 4 distinct articles.
+ * 3. Qwen streams a practical, grounded offline answer citing the retrieved sources — ready to
+ *    open any source article or send straight to Open Read for Supertonic 3 narration.
+ */
+object OpenSearchAi {
+    private const val PREF_FILE = "open_search_prefs"
+    private const val KEY_AI_MODE = "ai_search_mode"
+
+    enum class AiMode(val id: String, val chipLabel: String, val fullLabel: String, val modelId: String?) {
+        INSTANT("instant", "⚡ Instant", "Instant (No AI)", null),
+        QUICK("quick", "✨ Quick 1.5B", "Qwen 1.5B (Quick)", WritingTools.QUICK.id),
+        BETTER("better", "🧠 Better 4B", "Qwen 4B (Better)", WritingTools.BETTER.id),
+    }
+
+    data class AiAnswerResult(
+        val query: String,
+        val mode: AiMode,
+        val topics: List<String>,
+        val answerText: String,
+        val sources: List<ZimReader.SearchHit>,
+        val expandedHits: List<ZimReader.SearchHit>,
+    )
+
+    fun getMode(ctx: Context): AiMode {
+        val saved = ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE).getString(KEY_AI_MODE, AiMode.INSTANT.id)
+        return AiMode.entries.firstOrNull { it.id == saved } ?: AiMode.INSTANT
+    }
+
+    fun setMode(ctx: Context, mode: AiMode) {
+        ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_AI_MODE, mode.id)
+            .apply()
+    }
+
+    fun isModelReady(ctx: Context, mode: AiMode): Boolean = when (mode) {
+        AiMode.INSTANT -> true
+        AiMode.QUICK -> WritingTools.isReady(ctx, WritingTools.QUICK)
+        AiMode.BETTER -> WritingTools.isReady(ctx, WritingTools.BETTER)
+    }
+
+    fun modelFor(mode: AiMode): WritingTools.Model? = when (mode) {
+        AiMode.INSTANT -> null
+        AiMode.QUICK -> WritingTools.QUICK
+        AiMode.BETTER -> WritingTools.BETTER
+    }
+
+    suspend fun runSmartSearch(
+        ctx: Context,
+        mode: AiMode,
+        question: String,
+        filterFile: File?,
+        onStage: (String) -> Unit,
+        onTopicsReady: (List<String>, List<ZimReader.SearchHit>) -> Unit,
+        onStreamText: (String) -> Unit,
+    ): Result<AiAnswerResult> {
+        val cleanQ = question.trim()
+        val modelId = mode.modelId ?: return Result.failure(IllegalStateException("Select Quick 1.5B or Better 4B for AI answers"))
+        if (!isModelReady(ctx, mode)) {
+            val m = modelFor(mode)!!
+            return Result.failure(IllegalStateException("${m.label} (${m.sizeText}) isn't downloaded yet"))
+        }
+
+        return runCatching {
+            // Stage 1: Ask Qwen to translate the natural question into 6 crisp lookup topics
+            onStage("Understanding your question…")
+            val planSystem = "You are an offline encyclopedia search planner. Output ONLY 6 short Wikipedia, medical, or survival handbook article titles (1 to 3 words each), separated by commas. No numbering, no bullets, no explanations."
+            val planPrompt = "Question: $cleanQ\nTopics:"
+            val rawTopics = runCatching {
+                WriterClient.ask(
+                    ctx = ctx,
+                    system = planSystem,
+                    prompt = planPrompt,
+                    maxTokens = 64,
+                    modelId = modelId,
+                )
+            }.getOrNull().orEmpty()
+
+            val aiTopics = parseTopics(stripThinking(rawTopics))
+            val fallbackTopics = ZimReader.extractSmartTopics(cleanQ)
+            val combinedTopics = LinkedHashSet<String>().apply {
+                addAll(aiTopics)
+                addAll(fallbackTopics)
+            }.take(10)
+
+            currentCoroutineContext().ensureActive()
+
+            // Stage 2: Search all installed .zim packs with AI topics + natural-language fallback
+            onStage("Searching offline libraries…")
+            val expandedHits = OpenSearchCatalog.searchByTopics(
+                ctx = ctx,
+                originalQuery = cleanQ,
+                topics = combinedTopics,
+                filterFile = filterFile,
+                maxTotal = 40,
+            )
+            onTopicsReady(combinedTopics.take(6), expandedHits)
+
+            currentCoroutineContext().ensureActive()
+
+            // Stage 3: Read high-signal excerpts from the top 4 distinct offline articles
+            val topSources = expandedHits.take(4)
+            onStage(
+                if (topSources.isNotEmpty()) "Reading ${topSources.size} offline article${if (topSources.size == 1) "" else "s"}…"
+                else "Thinking offline…",
+            )
+            val keywords = ZimReader.extractKeywords(cleanQ) + combinedTopics.flatMap { ZimReader.extractKeywords(it) }
+            val excerpts = withContext(Dispatchers.IO) {
+                val sb = StringBuilder(3600)
+                val usedSources = ArrayList<ZimReader.SearchHit>(topSources.size)
+                var budget = 3200
+                for ((idx, hit) in topSources.withIndex()) {
+                    if (budget < 300) break
+                    val reader = OpenSearchCatalog.getOrOpenReader(hit.moduleFile) ?: continue
+                    val snippet = reader.readRelevantExcerpt(hit.entryIndex, keywords, maxChars = budget.coerceAtMost(950))
+                    if (snippet.isNotBlank()) {
+                        usedSources += hit
+                        sb.append("[").append(idx + 1).append("] ").append(hit.title)
+                            .append(" (").append(hit.moduleName).append("):\n")
+                            .append(snippet).append("\n\n")
+                        budget -= snippet.length
+                    }
+                }
+                sb.toString().trim() to usedSources
+            }
+            val contextBlock = excerpts.first
+            val citedSources = excerpts.second
+
+            currentCoroutineContext().ensureActive()
+
+            // Stage 4: Stream a clear, practical, grounded answer from Qwen
+            onStage("Writing offline answer (${mode.chipLabel})…")
+            val answerSystem = if (contextBlock.isNotBlank()) {
+                "You are Open Search, a helpful offline knowledge assistant. Answer the user's question clearly and practically using the offline library excerpts provided below. " +
+                    "Use short bullet points or clear steps when helpful. Cite source numbers like [1] or [2] when referencing the excerpts. " +
+                    "Do not invent fake statistics or citations. Keep the answer concise, accurate, and easy to listen to."
+            } else {
+                "You are Open Search, a helpful offline knowledge assistant. No directly matching article was found in the user's downloaded packs, so give a concise, practical general-knowledge answer and note briefly that it wasn't found in the downloaded offline packs."
+            }
+            val answerPrompt = if (contextBlock.isNotBlank()) {
+                "Offline library excerpts:\n$contextBlock\n\nQuestion: $cleanQ\n\nAnswer:"
+            } else {
+                "Question: $cleanQ\n\nAnswer:"
+            }
+
+            val finalRaw = WriterClient.ask(
+                ctx = ctx,
+                system = answerSystem,
+                prompt = answerPrompt,
+                maxTokens = 440,
+                modelId = modelId,
+                onPiece = { sofar ->
+                    val cleaned = stripThinking(sofar)
+                    if (cleaned.isNotBlank()) onStreamText(cleaned)
+                },
+            ) ?: error("The local AI model is busy right now — try again in a moment")
+
+            val finalClean = stripThinking(finalRaw).trim()
+            if (finalClean.isBlank()) error("Local AI returned an empty response")
+
+            AiAnswerResult(
+                query = cleanQ,
+                mode = mode,
+                topics = combinedTopics.take(6),
+                answerText = finalClean,
+                sources = citedSources.ifEmpty { expandedHits.take(4) },
+                expandedHits = expandedHits,
+            )
+        }
+    }
+
+    private fun parseTopics(raw: String): List<String> {
+        if (raw.isBlank()) return emptyList()
+        return raw.replace('\n', ',')
+            .split(',', ';', '|')
+            .map { s ->
+                s.replace(Regex("^\\s*[\\d•\\-*]+\\.?\\s*"), "")
+                    .trim(' ', '"', '\'', '.', ':', '-', '(', ')')
+            }
+            .filter { it.length in 2..42 && !it.startsWith("topic", ignoreCase = true) }
+            .distinctBy { it.lowercase() }
+            .take(7)
+    }
+
+    /** Strips Qwen3 `<think>...</think>` reasoning blocks cleanly (including mid-stream incomplete tags). */
+    private fun stripThinking(text: String): String {
+        var s = text
+        while (true) {
+            val start = s.indexOf("<think>")
+            if (start < 0) break
+            val end = s.indexOf("</think>", start + 7)
+            s = if (end >= 0) {
+                s.removeRange(start, end + 8)
+            } else {
+                s.substring(0, start)
+            }
+        }
+        return s.trimStart()
+    }
+}

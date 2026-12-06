@@ -102,63 +102,83 @@ class ZimReader private constructor(
     }
 
     fun search(rawQuery: String, maxResults: Int = 25): List<SearchHit> {
-        val query = rawQuery.trim()
-        if (query.isEmpty() || titleTableCount <= 0) return emptyList()
-        val qLower = query.lowercase()
-        val words = qLower.split(Regex("\\s+")).filter { it.length >= 2 }
+        val topics = extractSmartTopics(rawQuery)
+        return searchByTopics(rawQuery, topics, maxResults)
+    }
 
-        val candidateIndices = LinkedHashSet<Int>(maxResults * 4)
+    /**
+     * Smart multi-topic offline search (test 457): handles both short keywords ("Vitamin D") and
+     * natural-language questions ("how to find water if I'm lost in the desert") by probing
+     * stop-word-filtered keywords, bigrams, and optional AI-generated encyclopedia topics.
+     */
+    fun searchByTopics(rawQuery: String, topics: List<String>, maxResults: Int = 25): List<SearchHit> {
+        val query = rawQuery.trim()
+        if ((query.isEmpty() && topics.isEmpty()) || titleTableCount <= 0) return emptyList()
+        val qLower = query.lowercase()
+        val keywords = extractKeywords(query)
+        val isNaturalQuestion = qLower.split(Regex("\\s+")).size >= 4 ||
+            qLower.startsWith("how ") || qLower.startsWith("what ") ||
+            qLower.startsWith("why ") || qLower.startsWith("where ") ||
+            qLower.startsWith("when ") || qLower.startsWith("can ")
+
+        val candidateIndices = LinkedHashSet<Int>(maxResults * 5)
 
         synchronized(lock) {
-            // 1. O(log N) prefix binary search across smart case variants (Title Case, UPPER, lower, raw)
             val prefixes = LinkedHashSet<String>()
-            prefixes += query
-            prefixes += query.replaceFirstChar { it.uppercaseChar() }
-            prefixes += toTitleCase(query)
-            prefixes += query.uppercase()
-            prefixes += qLower
-            if (words.size >= 2) {
-                // Also probe the longest/first significant word so "vitamin d benefits" finds "Vitamin D"
-                val first = words.first()
-                prefixes += first.replaceFirstChar { it.uppercaseChar() }
-                prefixes += first.uppercase()
-                val longest = words.maxByOrNull { it.length }
-                if (longest != null && longest != first) {
-                    prefixes += longest.replaceFirstChar { it.uppercaseChar() }
-                }
+            // 1. Direct query variants (important for short exact lookups like "Magnesium" or "Vitamin D")
+            if (query.isNotEmpty() && !isNaturalQuestion) {
+                prefixes += query
+                prefixes += query.replaceFirstChar { it.uppercaseChar() }
+                prefixes += toTitleCase(query)
+                prefixes += query.uppercase()
+                prefixes += qLower
+            }
+            // 2. Smart topics (either AI-generated or keyword/concept-expanded)
+            for (topic in topics) {
+                val t = topic.trim()
+                if (t.length < 2) continue
+                prefixes += t
+                prefixes += t.replaceFirstChar { it.uppercaseChar() }
+                prefixes += toTitleCase(t)
+                if (t.length <= 5 && t.all { it.isLetter() }) prefixes += t.uppercase()
+            }
+            // 3. Individual meaningful keywords (after stripping filler words like "how", "to", "if", "i'm", "the")
+            for (kw in keywords) {
+                prefixes += kw.replaceFirstChar { it.uppercaseChar() }
+                if (kw.length <= 5) prefixes += kw.uppercase()
             }
 
-            val perPrefixLimit = if (words.size <= 1) 36 else 28
+            val perPrefixLimit = if (prefixes.size <= 5) 32 else 18
             for (prefix in prefixes) {
                 if (prefix.isBlank()) continue
                 collectPrefixMatchesLocked(prefix, perPrefixLimit, candidateIndices)
-                if (candidateIndices.size >= maxResults * 5) break
+                if (candidateIndices.size >= maxResults * 8) break
             }
 
-            // 2. For compact-to-medium archives (<= 35k titles: Appropedia, Military Medicine, Cooking, WikiVet),
-            //    also run a fast time-capped substring scan to catch mid-title matches!
-            if (candidateIndices.size < maxResults && titleTableCount <= 35_000) {
+            // 4. For compact-to-medium archives (<= 35k titles: Appropedia, Military Medicine, Cooking, WikiVet),
+            //    also run a fast time-capped substring scan using meaningful keywords!
+            if (candidateIndices.size < maxResults * 2 && titleTableCount <= 35_000 && keywords.isNotEmpty()) {
                 val deadline = System.currentTimeMillis() + 140L
+                val minMatch = if (keywords.size >= 3) 2 else 1
                 for (pos in 0 until titleTableCount) {
                     if ((pos and 255) == 0 && System.currentTimeMillis() > deadline) break
                     val entryIdx = readTitleIndexLocked(pos)
                     if (entryIdx < 0 || entryIdx in candidateIndices) continue
                     val e = readEntryLocked(raf, urlPtrPos, articleCount, entryIdx) ?: continue
                     val tLower = e.displayTitle.lowercase()
-                    val matched = if (words.size <= 1) {
-                        tLower.contains(qLower)
-                    } else {
-                        words.all { tLower.contains(it) }
-                    }
-                    if (matched) {
+                    val matchedCount = keywords.count { tLower.contains(it) }
+                    if (matchedCount >= minMatch) {
                         candidateIndices += entryIdx
-                        if (candidateIndices.size >= maxResults * 3) break
+                        if (candidateIndices.size >= maxResults * 4) break
                     }
                 }
             }
 
-            // 3. Filter to HTML content entries (resolving redirects) & score matches cleanly
-            val results = ArrayList<SearchHit>(min(candidateIndices.size, maxResults * 2))
+            val topicLowers = topics.map { it.trim().lowercase() }.filter { it.length >= 2 }
+            val topicWords = topicLowers.flatMap { extractKeywords(it) }.distinct()
+
+            // 5. Filter to HTML content entries & rank by topic/keyword relevance (demoting pop-culture noise on questions)
+            val results = ArrayList<SearchHit>(min(candidateIndices.size, maxResults * 3))
             val seenTargets = HashSet<Int>()
 
             for (idx in candidateIndices) {
@@ -172,18 +192,35 @@ class ZimReader private constructor(
                 if (disp.isBlank() || disp.startsWith("_")) continue
                 val dLower = disp.lowercase()
 
-                val score = when {
-                    dLower == qLower -> 1000
-                    dLower.startsWith(qLower) -> 800 - min(disp.length, 150)
-                    words.size >= 2 && words.all { dLower.contains(it) } -> 650 - min(disp.length, 150)
-                    dLower.contains(qLower) -> 500 - min(disp.length, 150)
-                    words.isNotEmpty() -> {
-                        val hitWords = words.count { dLower.contains(it) }
-                        if (hitWords == 0) continue
-                        hitWords * 180 - min(disp.length, 150)
-                    }
-                    else -> continue
+                var score = 0
+                if (dLower == qLower) score += 1200
+                else if (!isNaturalQuestion && dLower.startsWith(qLower)) score += 850
+
+                // Strong reward for exact/prefix match on AI or expanded topics
+                val exactTopicIdx = topicLowers.indexOfFirst { dLower == it }
+                if (exactTopicIdx >= 0) {
+                    score += 950 - exactTopicIdx * 25
+                } else {
+                    val prefixTopicIdx = topicLowers.indexOfFirst { dLower.startsWith(it) }
+                    if (prefixTopicIdx >= 0) score += 620 - prefixTopicIdx * 20
                 }
+
+                // Reward matching distinct keywords from user's question + expanded topics
+                val qHits = keywords.count { containsWordOrStem(dLower, it) }
+                val tHits = topicWords.count { containsWordOrStem(dLower, it) }
+                score += qHits * 220 + tHits * 95
+                if (keywords.size >= 2 && qHits >= 2) score += 260
+
+                if (score <= 0) continue
+
+                // Demote pop-culture / unrelated disambiguation titles when asking practical questions
+                if (isNaturalQuestion && isPopCultureNoise(dLower)) {
+                    score -= 480
+                }
+                // Slight preference for concise canonical titles over overly long obscure sub-pages
+                score -= min(disp.length, 100)
+
+                if (score <= 0) continue
 
                 results += SearchHit(
                     moduleFile = file,
@@ -200,6 +237,50 @@ class ZimReader private constructor(
                 .sortedWith(compareByDescending<SearchHit> { it.score }.thenBy { it.title.length })
                 .take(maxResults)
         }
+    }
+
+    /**
+     * Reads the highest-signal paragraphs from an article matching [keywords], ideal for
+     * feeding grounded offline facts to Qwen RAG or displaying a concise preview snippet.
+     */
+    fun readRelevantExcerpt(entryIndex: Int, keywords: List<String>, maxChars: Int = 900): String {
+        val article = readArticle(entryIndex) ?: return ""
+        val paragraphs = article.blocks.mapNotNull { b ->
+            when (b) {
+                is ArticleBlock.Paragraph -> b.text
+                is ArticleBlock.Bullet -> "• ${b.text}"
+                is ArticleBlock.Heading -> null
+            }
+        }.filter { it.length >= 25 }
+        if (paragraphs.isEmpty()) return article.plainTextForReader.take(maxChars)
+
+        val kw = keywords.map { it.lowercase() }.filter { it.length >= 2 }.distinct()
+        val scored = paragraphs.mapIndexed { idx, p ->
+            val pl = p.lowercase()
+            val hits = kw.count { pl.contains(it) }
+            // Keep intro paragraph + highest keyword-density paragraphs
+            val bonus = if (idx == 0) 2 else if (idx == 1) 1 else 0
+            Triple(idx, hits * 3 + bonus, p)
+        }
+
+        val pickedIndices = scored
+            .sortedWith(compareByDescending<Triple<Int, Int, String>> { it.second }.thenBy { it.first })
+            .take(5)
+            .map { it.first }
+            .sorted()
+
+        val sb = StringBuilder(maxChars + 64)
+        for (i in pickedIndices) {
+            val p = paragraphs[i]
+            if (sb.length + p.length + 2 > maxChars) {
+                val rem = maxChars - sb.length
+                if (rem > 80) sb.append(p.take(rem - 1)).append('…')
+                break
+            }
+            if (sb.isNotEmpty()) sb.append("\n")
+            sb.append(p)
+        }
+        return sb.toString().trim()
     }
 
     /** Returns a small sample of interesting starting articles (Main Page + first few readable entries). */
@@ -569,6 +650,108 @@ class ZimReader private constructor(
 
     companion object {
         private const val ZIM_MAGIC = 0x044D495A
+
+        private val STOP_WORDS = setOf(
+            "a", "an", "and", "are", "as", "at", "be", "best", "but", "by", "can", "could",
+            "did", "do", "does", "for", "from", "get", "good", "had", "has", "have", "help",
+            "how", "i", "if", "im", "in", "into", "is", "it", "its", "make", "me", "my",
+            "need", "of", "on", "or", "our", "out", "please", "should", "so", "some", "tell",
+            "that", "the", "their", "them", "there", "these", "they", "this", "to", "up",
+            "use", "using", "want", "was", "way", "ways", "we", "were", "what", "when",
+            "where", "which", "who", "why", "will", "with", "would", "you", "your", "find",
+        )
+
+        private val POP_CULTURE_MARKERS = listOf(
+            "(film)", "(song)", "(album)", "(band)", "(tv series)", "(video game)",
+            "(novel)", "(comics)", "(magazine)", "(character)", "desert eagle",
+            "desert storm", "desert fox", "desert rose", "desert island",
+        )
+
+        /** Extracts clean meaningful keywords from any natural-language question. */
+        fun extractKeywords(rawQuery: String): List<String> {
+            val cleaned = rawQuery.lowercase()
+                .replace("'", "")
+                .replace(Regex("[^a-z0-9\\s-]"), " ")
+            val tokens = cleaned.split(Regex("\\s+"))
+                .filter { it.length >= 2 && it !in STOP_WORDS }
+                .distinct()
+            return if (tokens.isNotEmpty()) tokens else cleaned.split(Regex("\\s+")).filter { it.length >= 2 }.distinct()
+        }
+
+        /**
+         * Builds smart encyclopedia/handbook lookup topics from a natural question with zero AI overhead.
+         * Example: "how to find water if I'm lost in the desert" ->
+         *   ["Desert survival", "Solar still", "Water purification", "Dehydration", "Drinking water", "Wilderness survival", "Water", "Desert"]
+         */
+        fun extractSmartTopics(rawQuery: String): List<String> {
+            val qLower = rawQuery.trim().lowercase()
+            if (qLower.isEmpty()) return emptyList()
+            val kw = extractKeywords(rawQuery)
+            val out = LinkedHashSet<String>()
+
+            // Domain-aware practical expansions for common survival, health, nutrition, off-grid questions
+            val kwSet = kw.toSet()
+            if ("water" in kwSet && ("desert" in kwSet || "lost" in kwSet || "survival" in kwSet || "survive" in kwSet || "emergency" in kwSet || "wilderness" in kwSet)) {
+                out += "Desert survival"
+                out += "Solar still"
+                out += "Water purification"
+                out += "Dehydration"
+                out += "Drinking water"
+                out += "Wilderness survival"
+                out += "Survival skills"
+            } else if ("water" in kwSet && ("purify" in kwSet || "filter" in kwSet || "clean" in kwSet || "drink" in kwSet || "boil" in kwSet)) {
+                out += "Water purification"
+                out += "Solar water disinfection"
+                out += "Water filter"
+                out += "Drinking water"
+                out += "Boiling"
+            }
+            if ("desert" in kwSet && ("lost" in kwSet || "survive" in kwSet || "survival" in kwSet || "heat" in kwSet)) {
+                out += "Desert survival"
+                out += "Heat stroke"
+                out += "Dehydration"
+                out += "Wilderness survival"
+            }
+            if ("fire" in kwSet && ("start" in kwSet || "without" in kwSet || "matches" in kwSet || "survival" in kwSet || "wood" in kwSet)) {
+                out += "Fire making"
+                out += "Bow drill"
+                out += "Fire striker"
+                out += "Tinder"
+            }
+            if ("bleeding" in kwSet || "wound" in kwSet || "tourniquet" in kwSet || "cut" in kwSet) {
+                out += "First aid"
+                out += "Tourniquet"
+                out += "Bleeding"
+                out += "Wound"
+                out += "Hemorrhage"
+            }
+            if ("snake" in kwSet && "bite" in kwSet || "snakebite" in kwSet) {
+                out += "Snakebite"
+                out += "Venomous snake"
+                out += "First aid"
+            }
+
+            // Adjacent keyword bigrams (both orders for natural encyclopedia titles)
+            if (kw.size >= 2) {
+                for (i in 0 until min(kw.size - 1, 4)) {
+                    out += "${kw[i]} ${kw[i + 1]}"
+                    out += "${kw[i + 1]} ${kw[i]}"
+                }
+            }
+            // Individual keywords (longest / most specific first)
+            kw.sortedByDescending { it.length }.forEach { out += it }
+            return out.take(12)
+        }
+
+        private fun containsWordOrStem(titleLower: String, word: String): Boolean {
+            if (titleLower.contains(word)) return true
+            if (word.length >= 5 && word.endsWith("s") && titleLower.contains(word.dropLast(1))) return true
+            if (word.length >= 6 && word.endsWith("ing") && titleLower.contains(word.dropLast(3))) return true
+            return false
+        }
+
+        private fun isPopCultureNoise(titleLower: String): Boolean =
+            POP_CULTURE_MARKERS.any { titleLower.contains(it) }
 
         fun open(file: File): ZimReader? {
             if (!file.exists() || !file.isFile || file.length() < 80L) return null
