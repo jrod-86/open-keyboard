@@ -224,10 +224,128 @@ object KokoroTts {
             if (isCancelled()) return FloatArray(0)
             val eng = engineAt(ctx, voice, acquiredSlot, maxThreads)
             if (isCancelled()) return FloatArray(0)
-            return eng.generate(text, sid = voice.sid, speed = speed).samples
+            val raw = eng.generate(text, sid = voice.sid, speed = speed).samples
+            if (isCancelled() || raw.isEmpty()) return FloatArray(0)
+            return cleanAudio(raw, RATE)
         } finally {
             slotLocks[acquiredSlot].unlock()
         }
+    }
+
+    /**
+     * Studio-clean post-processor for Kokoro-82M INT8 (24 kHz iSTFTNet vocoder, test 448, Jarrod):
+     * 1) Sanitizes NaN/Inf & isolated rail-pinning spikes
+     * 2) 65 Hz high-pass (cleanly removes DC drift & sub-sonic iSTFT thumps)
+     * 3) Surgical high-Q notch filters at exact iSTFT hop-rate ringing bins:
+     *    fs/5 = 4,800 Hz (Q=16) and 2*fs/5 = 9,600 Hz (Q=10) — eliminates INT8 whine/beeping
+     * 4) 8,400 Hz 2nd-order Butterworth low-pass (removes Nyquist quantization fizz & 24->48 kHz aliasing)
+     * 5) Smooth soft-knee silence-floor expander (cleans faint buzz/ringing in pauses without chopping consonants)
+     * 6) Soft peak limiter (prevents >1.0f AudioFlinger clipping) + silky edge fades.
+     */
+    fun cleanAudio(input: FloatArray, rate: Int = RATE): FloatArray {
+        if (input.size < 64) return input
+        val buf = input.copyOf()
+        val sr = rate.toDouble()
+
+        // 1) Sanitize NaN/Inf and hard rail-pin glitches
+        for (i in buf.indices) {
+            val v = buf[i]
+            buf[i] = if (!v.isFinite()) 0f else v.coerceIn(-1.5f, 1.5f)
+        }
+
+        fun applyBiquad(b0: Double, b1: Double, b2: Double, a0: Double, a1: Double, a2: Double) {
+            val nb0 = b0 / a0; val nb1 = b1 / a0; val nb2 = b2 / a0
+            val na1 = a1 / a0; val na2 = a2 / a0
+            var x1 = 0.0; var x2 = 0.0; var y1 = 0.0; var y2 = 0.0
+            for (i in buf.indices) {
+                val x0 = buf[i].toDouble()
+                val y0 = nb0 * x0 + nb1 * x1 + nb2 * x2 - na1 * y1 - na2 * y2
+                x2 = x1; x1 = x0; y2 = y1; y1 = y0
+                buf[i] = y0.toFloat()
+            }
+        }
+
+        fun applyNotch(freqHz: Double, q: Double) {
+            if (freqHz <= 0.0 || freqHz >= sr * 0.49) return
+            val w0 = 2.0 * Math.PI * freqHz / sr
+            val c = kotlin.math.cos(w0)
+            val alpha = kotlin.math.sin(w0) / (2.0 * q)
+            applyBiquad(1.0, -2.0 * c, 1.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+        }
+
+        // 2) 65 Hz 2nd-order Butterworth high-pass (DC & rumble removal)
+        run {
+            val w0 = 2.0 * Math.PI * 65.0 / sr
+            val c = kotlin.math.cos(w0)
+            val alpha = kotlin.math.sin(w0) / (2.0 * 0.7071)
+            applyBiquad((1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+        }
+
+        // 3) Surgical notches at Kokoro INT8 iSTFT hop=5 tones: fs/5 (4,800 Hz) & 2*fs/5 (9,600 Hz)
+        applyNotch(sr / 5.0, 16.0)
+        applyNotch(2.0 * sr / 5.0, 10.0)
+
+        // 4) 8,400 Hz 2nd-order Butterworth low-pass (kills 8.5-12 kHz quantization hiss & aliasing)
+        run {
+            val w0 = 2.0 * Math.PI * 8400.0 / sr
+            val c = kotlin.math.cos(w0)
+            val alpha = kotlin.math.sin(w0) / (2.0 * 0.7071)
+            applyBiquad((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha)
+        }
+
+        // 5) Smooth soft-knee silence-floor expander (silences inter-word ringing/buzz)
+        val atk = kotlin.math.exp(-1.0 / (0.006 * sr)).toFloat()
+        val rel = kotlin.math.exp(-1.0 / (0.055 * sr)).toFloat()
+        val gateAtk = kotlin.math.exp(-1.0 / (0.008 * sr)).toFloat()
+        val gateRel = kotlin.math.exp(-1.0 / (0.045 * sr)).toFloat()
+        var env = 0f
+        var gain = 1f
+        val lowThresh = 0.0085f
+        val highThresh = 0.024f
+        val floorGain = 0.06f
+        for (i in buf.indices) {
+            val a = kotlin.math.abs(buf[i])
+            env = if (a > env) atk * env + (1f - atk) * a else rel * env + (1f - rel) * a
+            val targetGain = when {
+                env >= highThresh -> 1f
+                env <= lowThresh -> floorGain
+                else -> {
+                    val t = (env - lowThresh) / (highThresh - lowThresh)
+                    floorGain + (1f - floorGain) * t * t
+                }
+            }
+            gain = if (targetGain > gain) gateAtk * gain + (1f - gateAtk) * targetGain
+            else gateRel * gain + (1f - gateRel) * targetGain
+            // 6) Soft peak limiter above 0.90f (prevents AudioFlinger float clipping)
+            var s = buf[i] * gain
+            val absS = kotlin.math.abs(s)
+            if (absS > 0.90f) {
+                val excess = (absS - 0.90f) / 0.10f
+                val limited = 0.90f + 0.08f * kotlin.math.tanh(excess.toDouble()).toFloat()
+                s = if (s >= 0f) limited else -limited
+            }
+            buf[i] = s
+        }
+
+        // 7) Mute 8 ms iSTFT boundary edges + silky 15 ms cosine fade-in / 24 ms fade-out
+        val trimEdge = (rate * 0.008f).toInt().coerceAtMost(buf.size / 10)
+        val fadeIn = (rate * 0.015f).toInt().coerceAtMost(buf.size / 4)
+        val fadeOut = (rate * 0.024f).toInt().coerceAtMost(buf.size / 4)
+        for (i in 0 until trimEdge) {
+            buf[i] = 0f
+            buf[buf.lastIndex - i] = 0f
+        }
+        for (i in 0 until fadeIn) {
+            val idx = trimEdge + i
+            if (idx >= buf.size) break
+            buf[idx] *= 0.5f * (1f - kotlin.math.cos(Math.PI * i / fadeIn).toFloat())
+        }
+        for (i in 0 until fadeOut) {
+            val idx = buf.lastIndex - trimEdge - i
+            if (idx < 0) break
+            buf[idx] *= 0.5f * (1f - kotlin.math.cos(Math.PI * i / fadeOut).toFloat())
+        }
+        return buf
     }
 
     /** The words the voice's word list knows, for spotting names it would otherwise skip. */

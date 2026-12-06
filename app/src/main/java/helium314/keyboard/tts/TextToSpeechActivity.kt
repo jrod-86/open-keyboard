@@ -507,7 +507,7 @@ class TextToSpeechActivity : Activity(), Themed {
                     val parts = ArrayList<FloatArray>()
                     ZonosTts.speak(this, hello, v.zonos!!, null, { false }) { parts.add(it) }
                     join(parts)
-                } else KokoroTts.engine(this, v.kokoro!!).generate(hello, v.kokoro.sid, 1.0f).samples
+                } else KokoroTts.cleanAudio(KokoroTts.engine(this, v.kokoro!!).generate(hello, v.kokoro.sid, 1.0f).samples, KokoroTts.RATE)
                 previews[v.id] = a
                 runOnUiThread { if (voice.id == v.id && !busy) { status.text = ""; playSamples(a, rate) } }
             }.onFailure { Log.w(TAG, "preview failed", it); runOnUiThread { status.text = "" } }

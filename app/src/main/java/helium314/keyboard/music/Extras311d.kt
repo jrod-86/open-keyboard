@@ -395,7 +395,8 @@ object Announcer {
                 val k = kokoroHeart()
                 val prepared = helium314.keyboard.tts.Pronounce.prepare(cleanText, helium314.keyboard.tts.KokoroTts.knownWords(ctx, k))
                 // test 359/360 (Jarrod): 0.94x speed + 2-thread cap so music playback always keeps full CPU priority
-                val samples = helium314.keyboard.tts.KokoroTts.engine(ctx, k, maxThreads = 2).generate(prepared, k.sid, 0.94f).samples
+                val raw = helium314.keyboard.tts.KokoroTts.engine(ctx, k, maxThreads = 2).generate(prepared, k.sid, 0.94f).samples
+                val samples = helium314.keyboard.tts.KokoroTts.cleanAudio(raw, helium314.keyboard.tts.KokoroTts.RATE)
                 warmBroadcastVoice(samples, helium314.keyboard.tts.KokoroTts.RATE) to helium314.keyboard.tts.KokoroTts.RATE
             } else {
                 val parts = ArrayList<FloatArray>()

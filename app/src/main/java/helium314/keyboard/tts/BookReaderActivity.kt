@@ -503,7 +503,7 @@ private class ReaderSpeaker {
                                     preferFreeSlot = (seqNum == 0),
                                 )
                                 if (gen.get() != myGen || rawSamples.isEmpty()) return@Callable endMarker
-                                val samples = smoothChunkEdges(rawSamples, KokoroTts.RATE)
+                                val samples = rawSamples
                                 if (gen.get() != myGen) return@Callable endMarker
                                 val genMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                                 val audioMs = (samples.size * 1000L / KokoroTts.RATE).coerceAtLeast(1L)
