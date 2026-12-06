@@ -792,6 +792,7 @@ private fun OpenReaderApp(
     val abFocusReqRef = remember { arrayOfNulls<AudioFocusRequest>(1) }
     var activeBook by remember { mutableStateOf<ReaderBook?>(null) }
     var chapters by remember { mutableStateOf<List<ReaderChapter>>(emptyList()) }
+    var chapterMarkers by remember { mutableStateOf<List<Pair<String, Int>>>(emptyList()) }
     var chapterIdx by remember { mutableIntStateOf(0) }
     var paraIdx by remember { mutableIntStateOf(0) }
 
@@ -844,10 +845,30 @@ private fun OpenReaderApp(
             val (loaded, bms) = withContext(Dispatchers.IO) {
                 BookReaderStore.loadChapters(ctx, book.id) to BookReaderStore.bookmarks(ctx, book.id)
             }
-            chapters = loaded
-            chapterIdx = book.chapterIndex.coerceIn(0, (loaded.size - 1).coerceAtLeast(0))
-            val chParas = loaded.getOrNull(chapterIdx)?.paragraphs.orEmpty()
-            paraIdx = book.paragraphIndex.coerceIn(0, (chParas.size - 1).coerceAtLeast(0))
+            // Flatten ALL chapters into ONE seamless continuous book so TTS reads cover-to-cover
+            // with zero "Next chapter ->" dead-end walls, even for already-imported multi-chapter EPUBs (test 449, Jarrod).
+            val allParas = ArrayList<String>()
+            val markers = ArrayList<Pair<String, Int>>()
+            var savedGlobalPara = 0
+            val savedCh = book.chapterIndex.coerceIn(0, (loaded.size - 1).coerceAtLeast(0))
+            for (ci in loaded.indices) {
+                val startOffset = allParas.size
+                markers += loaded[ci].title to startOffset
+                if (ci == savedCh) {
+                    savedGlobalPara = startOffset + book.paragraphIndex.coerceIn(0, (loaded[ci].paragraphs.size - 1).coerceAtLeast(0))
+                }
+                allParas.addAll(loaded[ci].paragraphs)
+            }
+            val isPagePerChapterSplit = loaded.size > 40 && allParas.size.toFloat() / loaded.size.coerceAtLeast(1) <= 8f
+            chapterMarkers = if (loaded.size > 1 && !isPagePerChapterSplit) markers else emptyList()
+            chapters = if (allParas.isNotEmpty()) listOf(ReaderChapter(book.title, allParas)) else emptyList()
+            chapterIdx = 0
+            paraIdx = savedGlobalPara.coerceIn(0, (allParas.size - 1).coerceAtLeast(0))
+            // Migrate legacy multi-chapter saved progress cleanly to the unified continuous index
+            if (book.chapterIndex > 0) {
+                val migratedPara = paraIdx
+                withContext(Dispatchers.IO) { BookReaderStore.updateProgress(ctx, book.id, 0, migratedPara) }
+            }
             bookmarks = bms
             activeBook = book
         }
@@ -1328,14 +1349,19 @@ private fun OpenReaderApp(
             },
         )
     } else {
-        // ---- READER SCREEN WITH LIVE PARAGRAPH HIGHLIGHTING ----
-        val chapter = chapters.getOrNull(chapterIdx)
+        // ---- READER SCREEN WITH LIVE PARAGRAPH HIGHLIGHTING (continuous whole-book stream) ----
+        val chapter = chapters.getOrNull(0)
         val paragraphs = chapter?.paragraphs.orEmpty()
+        val currentMarkerIdx = remember(chapterMarkers, paraIdx) {
+            if (chapterMarkers.isEmpty()) 0
+            else chapterMarkers.indexOfLast { it.second <= paraIdx }.coerceAtLeast(0)
+        }
+        val activeChapterLabel = chapterMarkers.getOrNull(currentMarkerIdx)?.first
         ReaderScreen(
             book = book,
-            chapter = chapter,
-            chapterIdx = chapterIdx,
-            chapterCount = chapters.size,
+            chapter = if (activeChapterLabel != null) ReaderChapter(activeChapterLabel, paragraphs) else chapter,
+            chapterIdx = currentMarkerIdx,
+            chapterCount = chapterMarkers.size.coerceAtLeast(1),
             paragraphs = paragraphs,
             currentPara = paraIdx,
             currentWord = currentWordIdx,
@@ -1354,15 +1380,8 @@ private fun OpenReaderApp(
             bookmarks = bookmarks,
             voice = selectedVoice,
             onBack = { pauseReading(); books = BookReaderStore.list(ctx); activeBook = null },
-            onChapters = { if (chapters.size > 1) showChaptersDialog = true },
-            onNextChapter = {
-                if (chapterIdx + 1 < chapters.size) {
-                    val nextCh = chapterIdx + 1
-                    chapterIdx = nextCh; paraIdx = 0
-                    BookReaderStore.updateProgress(ctx, book.id, nextCh, 0)
-                    if (playing) startReadingFrom(nextCh, 0)
-                }
-            },
+            onChapters = { if (chapterMarkers.size > 1) showChaptersDialog = true },
+            onNextChapter = {},
             onOpenHighlightOptions = { showHighlightDialog = true },
             onOpenAppearance = { showAppearanceSheet = true },
             onToggleCenterFollow = {
@@ -1580,30 +1599,33 @@ private fun OpenReaderApp(
         )
     }
 
-    // ---- CHAPTERS DIALOG (EPUB) ----
-    if (showChaptersDialog) {
+    // ---- CHAPTERS JUMP DIALOG (jumps smoothly inside the continuous book) ----
+    if (showChaptersDialog && chapterMarkers.isNotEmpty()) {
+        val curMarker = chapterMarkers.indexOfLast { it.second <= paraIdx }.coerceAtLeast(0)
         AlertDialog(
             onDismissRequest = { showChaptersDialog = false },
-            title = { Text("Chapters (${chapters.size})", fontWeight = FontWeight.Bold) },
+            title = { Text("Chapters (${chapterMarkers.size})", fontWeight = FontWeight.Bold) },
             text = {
                 LazyColumn(Modifier.heightIn(max = 380.dp)) {
-                    itemsIndexed(chapters) { idx, ch ->
-                        val active = idx == chapterIdx
+                    itemsIndexed(chapterMarkers) { idx, (chTitle, startPara) ->
+                        val active = idx == curMarker
                         Row(
                             Modifier.fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (active) accent.copy(alpha = 0.14f) else Color.Transparent)
                                 .clickable {
                                     showChaptersDialog = false
-                                    chapterIdx = idx; paraIdx = 0
-                                    activeBook?.let { BookReaderStore.updateProgress(ctx, it.id, idx, 0) }
-                                    if (playing) startReadingFrom(idx, 0)
+                                    chapterIdx = 0; paraIdx = startPara
+                                    activeBook?.let { b ->
+                                        scope.launch(Dispatchers.IO) { BookReaderStore.updateProgress(ctx, b.id, 0, startPara) }
+                                    }
+                                    if (playing) startReadingFrom(0, startPara)
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                "${idx + 1}. ${ch.title}",
+                                "${idx + 1}. $chTitle",
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
                                 color = if (active) accent else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -2916,18 +2938,6 @@ private fun ReaderScreen(
                                 color = dim,
                                 modifier = Modifier.align(Alignment.CenterHorizontally),
                             )
-                        }
-                    }
-                }
-                if (chapterIdx + 1 < chapterCount) {
-                    item {
-                        Spacer(Modifier.height(20.dp))
-                        Button(
-                            onClick = onNextChapter,
-                            colors = ButtonDefaults.buttonColors(containerColor = accent),
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        ) {
-                            Text("Next chapter (${chapterIdx + 2}/$chapterCount) →", fontWeight = FontWeight.SemiBold, color = Color.White)
                         }
                     }
                 }

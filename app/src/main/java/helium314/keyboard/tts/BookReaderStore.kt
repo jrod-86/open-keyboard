@@ -588,7 +588,13 @@ object BookReaderStore {
                     ?: "Chapter ${chapters.size + 1}"
                 chapters += ReaderChapter(heading, paras)
             }
-            return Triple(title, author, chapters)
+            // Archive.org auto-converted EPUBs often put 1 scanned page per HTML spine file (e.g. 298 tiny "chapters").
+            // Merge page-per-spine EPUBs into ONE continuous book so reading & TTS flow seamlessly (test 449, Jarrod).
+            val totalParas = chapters.sumOf { it.paragraphs.size }
+            val merged = if (chapters.size > 40 && totalParas.toFloat() / chapters.size <= 8f) {
+                listOf(ReaderChapter(title, chapters.flatMap { it.paragraphs }))
+            } else chapters
+            return Triple(title, author, merged)
         }
     }
 
