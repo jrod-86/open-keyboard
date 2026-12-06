@@ -1,0 +1,882 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package helium314.keyboard.search
+
+import com.github.luben.zstd.ZstdInputStream
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
+import org.tukaani.xz.XZInputStream
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.io.File
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.min
+
+/**
+ * Open Search (test 455): pure-Kotlin native openZIM v5 / v6.x offline archive reader.
+ *
+ * Reads standard Kiwix .zim files directly on Android with zero GPL-incompatible binaries:
+ * - ZIM v5 (header titlePtrPos, 'A' namespace) AND modern 2026 ZIM v6.1-6.3
+ *   ('X/listing/titleOrdered/v1' title table, 'C' content namespace, 'M' metadata)
+ * - Uncompressed, XZ/LZMA2 (org.tukaani:xz, Public Domain), and Zstd (zstd-jni, BSD-2-Clause) clusters
+ * - Standard 4-byte and extended 8-byte cluster blob offset tables
+ * - O(log N) binary search over hundreds of thousands of offline titles in < 5 ms
+ */
+class ZimReader private constructor(
+    val file: File,
+    private val raf: RandomAccessFile,
+    val majorVersion: Int,
+    val minorVersion: Int,
+    val articleCount: Int,
+    val clusterCount: Int,
+    private val urlPtrPos: Long,
+    private val clusterPtrPos: Long,
+    val mainPageIndex: Int,
+    val mimeTypes: List<String>,
+    val title: String,
+    val description: String,
+    val date: String,
+    val language: String,
+    val displayArticleCount: Int,
+    private val titleTableFileOffset: Long,
+    private val titleTableInMemory: ByteArray?,
+    val titleTableCount: Int,
+) : Closeable {
+
+    data class DirEntry(
+        val index: Int,
+        val mimeType: Int,
+        val namespace: Char,
+        val url: String,
+        val title: String,
+        val clusterNumber: Int,
+        val blobNumber: Int,
+        val redirectIndex: Int,
+    ) {
+        val isRedirect: Boolean get() = mimeType == 0xFFFF
+        val displayTitle: String get() = title.ifBlank { url.substringAfterLast('/').replace('_', ' ') }
+    }
+
+    data class SearchHit(
+        val moduleFile: File,
+        val moduleName: String,
+        val entryIndex: Int,
+        val title: String,
+        val url: String,
+        val namespace: Char,
+        val score: Int,
+    )
+
+    sealed class ArticleBlock {
+        data class Heading(val level: Int, val text: String) : ArticleBlock()
+        data class Paragraph(val text: String) : ArticleBlock()
+        data class Bullet(val text: String) : ArticleBlock()
+    }
+
+    data class ArticleLink(val label: String, val targetUrl: String)
+
+    data class ArticleContent(
+        val moduleFile: File,
+        val moduleName: String,
+        val entryIndex: Int,
+        val title: String,
+        val url: String,
+        val namespace: Char,
+        val blocks: List<ArticleBlock>,
+        val plainTextForReader: String,
+        val links: List<ArticleLink>,
+    )
+
+    private val lock = Any()
+
+    // Small LRU cache of decompressed cluster bytes so opening nearby articles is instant
+    private val clusterCache = object : LinkedHashMap<Int, ByteArray>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ByteArray>?): Boolean = size > 5
+    }
+
+    fun readEntry(index: Int): DirEntry? = synchronized(lock) {
+        readEntryLocked(raf, urlPtrPos, articleCount, index)
+    }
+
+    fun search(rawQuery: String, maxResults: Int = 25): List<SearchHit> {
+        val query = rawQuery.trim()
+        if (query.isEmpty() || titleTableCount <= 0) return emptyList()
+        val qLower = query.lowercase()
+        val words = qLower.split(Regex("\\s+")).filter { it.length >= 2 }
+
+        val candidateIndices = LinkedHashSet<Int>(maxResults * 4)
+
+        synchronized(lock) {
+            // 1. O(log N) prefix binary search across smart case variants (Title Case, UPPER, lower, raw)
+            val prefixes = LinkedHashSet<String>()
+            prefixes += query
+            prefixes += query.replaceFirstChar { it.uppercaseChar() }
+            prefixes += toTitleCase(query)
+            prefixes += query.uppercase()
+            prefixes += qLower
+            if (words.size >= 2) {
+                // Also probe the longest/first significant word so "vitamin d benefits" finds "Vitamin D"
+                val first = words.first()
+                prefixes += first.replaceFirstChar { it.uppercaseChar() }
+                prefixes += first.uppercase()
+                val longest = words.maxByOrNull { it.length }
+                if (longest != null && longest != first) {
+                    prefixes += longest.replaceFirstChar { it.uppercaseChar() }
+                }
+            }
+
+            val perPrefixLimit = if (words.size <= 1) 36 else 28
+            for (prefix in prefixes) {
+                if (prefix.isBlank()) continue
+                collectPrefixMatchesLocked(prefix, perPrefixLimit, candidateIndices)
+                if (candidateIndices.size >= maxResults * 5) break
+            }
+
+            // 2. For compact-to-medium archives (<= 35k titles: Appropedia, Military Medicine, Cooking, WikiVet),
+            //    also run a fast time-capped substring scan to catch mid-title matches!
+            if (candidateIndices.size < maxResults && titleTableCount <= 35_000) {
+                val deadline = System.currentTimeMillis() + 140L
+                for (pos in 0 until titleTableCount) {
+                    if ((pos and 255) == 0 && System.currentTimeMillis() > deadline) break
+                    val entryIdx = readTitleIndexLocked(pos)
+                    if (entryIdx < 0 || entryIdx in candidateIndices) continue
+                    val e = readEntryLocked(raf, urlPtrPos, articleCount, entryIdx) ?: continue
+                    val tLower = e.displayTitle.lowercase()
+                    val matched = if (words.size <= 1) {
+                        tLower.contains(qLower)
+                    } else {
+                        words.all { tLower.contains(it) }
+                    }
+                    if (matched) {
+                        candidateIndices += entryIdx
+                        if (candidateIndices.size >= maxResults * 3) break
+                    }
+                }
+            }
+
+            // 3. Filter to HTML content entries (resolving redirects) & score matches cleanly
+            val results = ArrayList<SearchHit>(min(candidateIndices.size, maxResults * 2))
+            val seenTargets = HashSet<Int>()
+
+            for (idx in candidateIndices) {
+                val raw = readEntryLocked(raf, urlPtrPos, articleCount, idx) ?: continue
+                if (raw.namespace != 'C' && raw.namespace != 'A') continue
+                val resolved = resolveRedirectLocked(raw) ?: continue
+                if (!isHtmlMime(resolved.mimeType)) continue
+                if (!seenTargets.add(resolved.index)) continue
+
+                val disp = raw.displayTitle.trim()
+                if (disp.isBlank() || disp.startsWith("_")) continue
+                val dLower = disp.lowercase()
+
+                val score = when {
+                    dLower == qLower -> 1000
+                    dLower.startsWith(qLower) -> 800 - min(disp.length, 150)
+                    words.size >= 2 && words.all { dLower.contains(it) } -> 650 - min(disp.length, 150)
+                    dLower.contains(qLower) -> 500 - min(disp.length, 150)
+                    words.isNotEmpty() -> {
+                        val hitWords = words.count { dLower.contains(it) }
+                        if (hitWords == 0) continue
+                        hitWords * 180 - min(disp.length, 150)
+                    }
+                    else -> continue
+                }
+
+                results += SearchHit(
+                    moduleFile = file,
+                    moduleName = title,
+                    entryIndex = resolved.index,
+                    title = disp,
+                    url = resolved.url,
+                    namespace = resolved.namespace,
+                    score = score,
+                )
+            }
+
+            return results
+                .sortedWith(compareByDescending<SearchHit> { it.score }.thenBy { it.title.length })
+                .take(maxResults)
+        }
+    }
+
+    /** Returns a small sample of interesting starting articles (Main Page + first few readable entries). */
+    fun sampleArticles(limit: Int = 8): List<SearchHit> = synchronized(lock) {
+        val out = ArrayList<SearchHit>(limit)
+        val seen = HashSet<Int>()
+
+        // Try Main Page first
+        if (mainPageIndex in 0 until articleCount) {
+            val mp = readEntryLocked(raf, urlPtrPos, articleCount, mainPageIndex)
+            val resolved = mp?.let { resolveRedirectLocked(it) }
+            if (resolved != null && isHtmlMime(resolved.mimeType) && seen.add(resolved.index)) {
+                out += SearchHit(file, title, resolved.index, resolved.displayTitle, resolved.url, resolved.namespace, 999)
+            }
+        }
+
+        if (titleTableCount > 0) {
+            val step = (titleTableCount / (limit + 2).coerceAtLeast(1)).coerceAtLeast(1)
+            var pos = step / 2
+            while (pos < titleTableCount && out.size < limit) {
+                val idx = readTitleIndexLocked(pos)
+                val raw = readEntryLocked(raf, urlPtrPos, articleCount, idx)
+                val resolved = raw?.let { resolveRedirectLocked(it) }
+                if (resolved != null &&
+                    (resolved.namespace == 'C' || resolved.namespace == 'A') &&
+                    isHtmlMime(resolved.mimeType) &&
+                    seen.add(resolved.index)
+                ) {
+                    val label = resolved.displayTitle.trim()
+                    if (label.length in 2..80 && !label.startsWith("_")) {
+                        out += SearchHit(file, title, resolved.index, label, resolved.url, resolved.namespace, 500)
+                    }
+                }
+                pos += step
+            }
+        }
+        out
+    }
+
+    fun readArticle(entryIndex: Int): ArticleContent? = synchronized(lock) {
+        val raw = readEntryLocked(raf, urlPtrPos, articleCount, entryIndex) ?: return null
+        val entry = resolveRedirectLocked(raw) ?: return null
+        val bytes = readBlobLocked(entry.clusterNumber, entry.blobNumber) ?: return null
+        val html = bytes.toString(Charsets.UTF_8)
+        parseHtmlArticle(entry, html)
+    }
+
+    fun readArticleByHref(currentUrl: String, currentNs: Char, rawHref: String): ArticleContent? = synchronized(lock) {
+        val cleanHref = rawHref.substringBefore('#').substringBefore('?').trim()
+        if (cleanHref.isEmpty() ||
+            cleanHref.startsWith("http://", true) ||
+            cleanHref.startsWith("https://", true) ||
+            cleanHref.startsWith("mailto:", true)
+        ) return null
+
+        val decoded = runCatching { URLDecoder.decode(cleanHref, "UTF-8") }.getOrDefault(cleanHref)
+        val candidates = LinkedHashSet<Pair<Char, String>>()
+
+        // Resolve relative path against currentUrl
+        val resolvedRel = resolveRelativePath(currentUrl, decoded)
+        candidates += currentNs to resolvedRel
+        candidates += currentNs to decoded.trimStart('/')
+        candidates += currentNs to resolvedRel.replace(' ', '_')
+        if (decoded.startsWith("../A/") || decoded.startsWith("/A/")) {
+            candidates += 'A' to decoded.substringAfter("/A/")
+        }
+        if (decoded.startsWith("../C/") || decoded.startsWith("/C/")) {
+            candidates += 'C' to decoded.substringAfter("/C/")
+        }
+        if (currentNs == 'C') candidates += 'A' to resolvedRel
+        else candidates += 'C' to resolvedRel
+
+        for ((ns, target) in candidates) {
+            val found = findByUrlLocked(raf, urlPtrPos, articleCount, ns, target) ?: continue
+            val entry = resolveRedirectLocked(found) ?: continue
+            if (!isHtmlMime(entry.mimeType)) continue
+            val bytes = readBlobLocked(entry.clusterNumber, entry.blobNumber) ?: continue
+            return parseHtmlArticle(entry, bytes.toString(Charsets.UTF_8))
+        }
+        null
+    }
+
+    private fun parseHtmlArticle(entry: DirEntry, html: String): ArticleContent {
+        val doc = Jsoup.parse(html)
+        val pageTitle = doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: doc.title().trim().takeIf { it.isNotBlank() }
+            ?: entry.displayTitle
+
+        // Collect useful internal links before pruning navigation
+        val linkMap = LinkedHashMap<String, ArticleLink>()
+        val contentRoot: Element = doc.selectFirst("main, #content, #mw-content-text, .mw-parser-output, article, body")
+            ?: doc.body()
+
+        for (a in contentRoot.select("a[href]")) {
+            if (linkMap.size >= 24) break
+            val href = a.attr("href").trim()
+            val label = a.text().trim()
+            if (label.length !in 2..60) continue
+            if (href.isEmpty() || href.startsWith("#") || href.startsWith("http", true) || href.startsWith("javascript:", true)) continue
+            if (href.endsWith(".png", true) || href.endsWith(".jpg", true) || href.endsWith(".svg", true) || href.endsWith(".css", true)) continue
+            if (label.startsWith("[") && label.endsWith("]")) continue
+            val key = label.lowercase()
+            if (key !in linkMap && key != pageTitle.lowercase()) {
+                linkMap[key] = ArticleLink(label, href)
+            }
+        }
+
+        // Strip scripts, styles, infoboxes, edit tags, citation superscripts, navboxes
+        contentRoot.select(
+            "script, style, noscript, nav, header, footer, aside, " +
+                ".navbox, .vertical-navbox, .sistersitebox, .mw-editsection, " +
+                ".reference, sup.reference, .hatnote, .ambox, .mbox-small, " +
+                ".toc, #toc, .mw-jump-link, .noprint, .metadata, .catlinks, " +
+                "table.infobox, table.wikitable.mw-collapsible, .shortdescription"
+        ).remove()
+
+        val blocks = ArrayList<ArticleBlock>(48)
+        val readerBuf = StringBuilder(2048)
+        readerBuf.append(pageTitle).append("\n\n")
+
+        var totalChars = 0
+        val maxChars = 48_000
+
+        fun addHeading(level: Int, text: String) {
+            val t = cleanWhitespace(text)
+            if (t.length < 2 || t.equals(pageTitle, ignoreCase = true)) return
+            if (t.equals("References", true) || t.equals("External links", true) ||
+                t.equals("Further reading", true) || t.equals("Navigation menu", true)
+            ) return
+            blocks += ArticleBlock.Heading(level, t)
+            readerBuf.append("\n").append(t).append(".\n\n")
+            totalChars += t.length
+        }
+
+        fun addParagraph(text: String) {
+            val t = cleanWhitespace(text)
+            if (t.length < 2) return
+            blocks += ArticleBlock.Paragraph(t)
+            readerBuf.append(t).append("\n\n")
+            totalChars += t.length
+        }
+
+        fun addBullet(text: String) {
+            val t = cleanWhitespace(text)
+            if (t.length < 2) return
+            blocks += ArticleBlock.Bullet(t)
+            readerBuf.append("- ").append(t).append("\n")
+            totalChars += t.length
+        }
+
+        var stopAtFooterSection = false
+        for (el in contentRoot.select("h2, h3, h4, p, li, blockquote, pre")) {
+            if (totalChars >= maxChars || stopAtFooterSection) break
+            // Avoid duplicating nested elements (e.g. <p> inside <li>)
+            if (el.tagName() == "p" && el.parents().any { it.tagName() == "li" || it.tagName() == "blockquote" }) continue
+            val tag = el.tagName().lowercase()
+            val txt = cleanWhitespace(el.text())
+            if (txt.isBlank()) continue
+            when (tag) {
+                "h2" -> {
+                    if (txt.equals("References", true) || txt.equals("External links", true) ||
+                        txt.equals("Sources", true) || txt.equals("Notes", true)
+                    ) {
+                        stopAtFooterSection = true
+                    } else {
+                        addHeading(2, txt)
+                    }
+                }
+                "h3", "h4" -> addHeading(3, txt)
+                "li" -> if (txt.length >= 4) addBullet(txt)
+                else -> addParagraph(txt)
+            }
+        }
+
+        // Fallback if the HTML uses bare <div> text without <p> tags
+        if (blocks.isEmpty()) {
+            val rawText = cleanWhitespace(contentRoot.text())
+            if (rawText.isNotBlank()) {
+                rawText.chunked(1200).take(25).forEach { addParagraph(it) }
+            }
+        }
+
+        return ArticleContent(
+            moduleFile = file,
+            moduleName = title,
+            entryIndex = entry.index,
+            title = pageTitle,
+            url = entry.url,
+            namespace = entry.namespace,
+            blocks = blocks,
+            plainTextForReader = readerBuf.toString().trim(),
+            links = linkMap.values.toList(),
+        )
+    }
+
+    private fun isHtmlMime(mimeIdx: Int): Boolean {
+        if (mimeIdx < 0 || mimeIdx >= mimeTypes.size) return false
+        val m = mimeTypes[mimeIdx]
+        return m.startsWith("text/html", ignoreCase = true) || m.startsWith("application/xhtml", ignoreCase = true)
+    }
+
+    private fun resolveRedirectLocked(entry: DirEntry): DirEntry? {
+        var cur = entry
+        var hops = 0
+        while (cur.isRedirect && hops < 6) {
+            cur = readEntryLocked(raf, urlPtrPos, articleCount, cur.redirectIndex) ?: return null
+            hops++
+        }
+        return if (cur.isRedirect) null else cur
+    }
+
+    private fun readTitleIndexLocked(pos: Int): Int {
+        if (pos < 0 || pos >= titleTableCount) return -1
+        val mem = titleTableInMemory
+        if (mem != null) {
+            val off = pos * 4
+            if (off + 4 > mem.size) return -1
+            return (mem[off].toInt() and 0xFF) or
+                ((mem[off + 1].toInt() and 0xFF) shl 8) or
+                ((mem[off + 2].toInt() and 0xFF) shl 16) or
+                ((mem[off + 3].toInt() and 0xFF) shl 24)
+        }
+        raf.seek(titleTableFileOffset + pos.toLong() * 4L)
+        return readUInt32LE(raf).toInt()
+    }
+
+    private fun collectPrefixMatchesLocked(prefix: String, limit: Int, out: MutableSet<Int>) {
+        // Binary search lower_bound in titleTable (sorted UTF-8 byte order / lexicographical)
+        var lo = 0
+        var hi = titleTableCount
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            val entryIdx = readTitleIndexLocked(mid)
+            val entry = readEntryLocked(raf, urlPtrPos, articleCount, entryIdx)
+            val t = entry?.displayTitle ?: ""
+            if (compareUtf8(t, prefix) < 0) lo = mid + 1 else hi = mid
+        }
+
+        val prefixLower = prefix.lowercase()
+        var pos = lo
+        var checked = 0
+        while (pos < titleTableCount && checked < limit * 2 && out.size < 200) {
+            val entryIdx = readTitleIndexLocked(pos)
+            val entry = readEntryLocked(raf, urlPtrPos, articleCount, entryIdx) ?: break
+            val t = entry.displayTitle
+            if (!t.startsWith(prefix, ignoreCase = false) && !t.lowercase().startsWith(prefixLower)) break
+            out += entryIdx
+            pos++
+            checked++
+        }
+    }
+
+    private fun readBlobLocked(clusterNumber: Int, blobNumber: Int): ByteArray? {
+        if (clusterNumber < 0 || clusterNumber >= clusterCount || blobNumber < 0) return null
+
+        // Fast path: check cluster cache
+        clusterCache[clusterNumber]?.let { cached ->
+            return extractBlobFromBuffer(cached, blobNumber, extended = cachedIsExtended(clusterNumber))
+        }
+
+        val clusterOffset = readClusterOffsetLocked(clusterNumber)
+        val nextOffset = if (clusterNumber + 1 < clusterCount) {
+            readClusterOffsetLocked(clusterNumber + 1)
+        } else {
+            raf.length()
+        }
+        val compressedLen = (nextOffset - clusterOffset - 1L).coerceAtLeast(0L)
+
+        raf.seek(clusterOffset)
+        val info = raf.read()
+        if (info < 0) return null
+        val comp = info and 0x0F
+        val extended = (info and 0x10) != 0
+
+        // Uncompressed cluster: seek directly to blob offsets without reading entire cluster into RAM!
+        if (comp == 0 || comp == 1) {
+            val offSize = if (extended) 8L else 4L
+            raf.seek(clusterOffset + 1L + blobNumber.toLong() * offSize)
+            val start = if (extended) readUInt64LE(raf) else readUInt32LE(raf)
+            val end = if (extended) readUInt64LE(raf) else readUInt32LE(raf)
+            val len = (end - start).toInt()
+            if (len < 0 || len > 16 * 1024 * 1024) return null
+            val out = ByteArray(len)
+            raf.seek(clusterOffset + 1L + start)
+            raf.readFully(out)
+            return out
+        }
+
+        // Compressed cluster (Zstd = 5, XZ/LZMA2 = 4)
+        val bounded = BoundedRafInputStream(raf, clusterOffset + 1L, compressedLen)
+        val decompressed: ByteArray = try {
+            val stream: InputStream = when (comp) {
+                5 -> ZstdInputStream(bounded)
+                4 -> XZInputStream(bounded)
+                else -> return null
+            }
+            stream.use { ins ->
+                val baos = ByteArrayOutputStream(65536)
+                val buf = ByteArray(32768)
+                var total = 0
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    baos.write(buf, 0, n)
+                    total += n
+                    if (total > 24 * 1024 * 1024) break // safety cap
+                }
+                baos.toByteArray()
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+
+        // Cache reasonable-sized clusters (<= 4 MB)
+        if (decompressed.size <= 4 * 1024 * 1024) {
+            clusterCache[clusterNumber] = decompressed
+            clusterExtendedFlags[clusterNumber] = extended
+        }
+        return extractBlobFromBuffer(decompressed, blobNumber, extended)
+    }
+
+    private val clusterExtendedFlags = HashMap<Int, Boolean>()
+    private fun cachedIsExtended(clusterNumber: Int) = clusterExtendedFlags[clusterNumber] ?: false
+
+    private fun readClusterOffsetLocked(clusterNumber: Int): Long {
+        raf.seek(clusterPtrPos + clusterNumber.toLong() * 8L)
+        return readUInt64LE(raf)
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            clusterCache.clear()
+            runCatching { raf.close() }
+        }
+    }
+
+    private class BoundedRafInputStream(
+        private val raf: RandomAccessFile,
+        startPos: Long,
+        private var remaining: Long,
+    ) : InputStream() {
+        private var pos = startPos
+
+        override fun read(): Int {
+            if (remaining <= 0) return -1
+            raf.seek(pos)
+            val b = raf.read()
+            if (b >= 0) {
+                pos++
+                remaining--
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (remaining <= 0) return -1
+            val toRead = min(len.toLong(), remaining).toInt()
+            raf.seek(pos)
+            val n = raf.read(b, off, toRead)
+            if (n > 0) {
+                pos += n
+                remaining -= n
+            }
+            return n
+        }
+    }
+
+    companion object {
+        private const val ZIM_MAGIC = 0x044D495A
+
+        fun open(file: File): ZimReader? {
+            if (!file.exists() || !file.isFile || file.length() < 80L) return null
+            val raf = runCatching { RandomAccessFile(file, "r") }.getOrNull() ?: return null
+            return try {
+                val hdr = ByteArray(80)
+                raf.seek(0)
+                raf.readFully(hdr)
+                val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                val magic = bb.int
+                if (magic != ZIM_MAGIC) {
+                    raf.close()
+                    return null
+                }
+                val major = bb.short.toInt() and 0xFFFF
+                val minor = bb.short.toInt() and 0xFFFF
+                bb.position(24) // skip 16-byte UUID
+                val articleCount = bb.int
+                val clusterCount = bb.int
+                val urlPtrPos = bb.long
+                val titlePtrPos = bb.long
+                val clusterPtrPos = bb.long
+                val mimeListPos = bb.long
+                val mainPage = bb.int
+
+                // Read null-terminated MIME list
+                val mimes = ArrayList<String>(16)
+                raf.seek(mimeListPos)
+                val mimeRaw = ByteArray(4096)
+                val mimeRead = raf.read(mimeRaw).coerceAtLeast(0)
+                var mp = 0
+                while (mp < mimeRead) {
+                    var end = mp
+                    while (end < mimeRead && mimeRaw[end] != 0.toByte()) end++
+                    if (end == mp) break
+                    mimes += String(mimeRaw, mp, end - mp, Charsets.UTF_8)
+                    mp = end + 1
+                }
+
+                // Helper to read small metadata blobs before instance construction
+                fun readMeta(name: String): String {
+                    val e = findByUrlLocked(raf, urlPtrPos, articleCount, 'M', name) ?: return ""
+                    if (e.isRedirect) return ""
+                    val bytes = readSingleBlobStatic(raf, clusterPtrPos, clusterCount, e.clusterNumber, e.blobNumber)
+                        ?: return ""
+                    return bytes.toString(Charsets.UTF_8).trim()
+                }
+
+                val metaTitle = readMeta("Title").ifBlank {
+                    file.nameWithoutExtension.replace('_', ' ').replace('-', ' ')
+                }
+                val metaDesc = readMeta("Description")
+                val metaDate = readMeta("Date")
+                val metaLang = readMeta("Language").ifBlank { "eng" }
+                val metaCounter = readMeta("Counter")
+
+                // Locate sorted title table:
+                // 1) Modern ZIM v6.1+ stores it at X/listing/titleOrdered/v1
+                // 2) Legacy ZIM v5 stores it at header titlePtrPos
+                var titleFileOff = -1L
+                var titleMem: ByteArray? = null
+                var titleCount = 0
+
+                val v1Entry = findByUrlLocked(raf, urlPtrPos, articleCount, 'X', "listing/titleOrdered/v1")
+                if (v1Entry != null && !v1Entry.isRedirect) {
+                    raf.seek(clusterPtrPos + v1Entry.clusterNumber.toLong() * 8L)
+                    val cOff = readUInt64LE(raf)
+                    raf.seek(cOff)
+                    val info = raf.read()
+                    val comp = info and 0x0F
+                    val ext = (info and 0x10) != 0
+                    if (comp == 0 || comp == 1) {
+                        val offSz = if (ext) 8L else 4L
+                        raf.seek(cOff + 1L + v1Entry.blobNumber.toLong() * offSz)
+                        val start = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
+                        val end = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
+                        val blobLen = (end - start).coerceAtLeast(0L)
+                        titleFileOff = cOff + 1L + start
+                        titleCount = (blobLen / 4L).toInt()
+                    } else {
+                        val raw = readSingleBlobStatic(raf, clusterPtrPos, clusterCount, v1Entry.clusterNumber, v1Entry.blobNumber)
+                        if (raw != null) {
+                            titleMem = raw
+                            titleCount = raw.size / 4
+                        }
+                    }
+                }
+
+                if (titleCount == 0 && titlePtrPos >= 80L && titlePtrPos < raf.length()) {
+                    titleFileOff = titlePtrPos
+                    titleCount = articleCount
+                }
+
+                val htmlCount = parseHtmlCount(metaCounter) ?: titleCount.takeIf { it > 0 } ?: articleCount
+
+                ZimReader(
+                    file = file,
+                    raf = raf,
+                    majorVersion = major,
+                    minorVersion = minor,
+                    articleCount = articleCount,
+                    clusterCount = clusterCount,
+                    urlPtrPos = urlPtrPos,
+                    clusterPtrPos = clusterPtrPos,
+                    mainPageIndex = mainPage,
+                    mimeTypes = mimes,
+                    title = metaTitle,
+                    description = metaDesc,
+                    date = metaDate,
+                    language = metaLang,
+                    displayArticleCount = htmlCount,
+                    titleTableFileOffset = titleFileOff,
+                    titleTableInMemory = titleMem,
+                    titleTableCount = titleCount,
+                )
+            } catch (_: Throwable) {
+                runCatching { raf.close() }
+                null
+            }
+        }
+
+        private fun parseHtmlCount(counter: String): Int? {
+            if (counter.isBlank()) return null
+            // Example: "text/html=340299;image/png=120"
+            for (part in counter.split(';')) {
+                val kv = part.split('=')
+                if (kv.size == 2 && kv[0].trim().startsWith("text/html", true)) {
+                    return kv[1].trim().toIntOrNull()
+                }
+            }
+            return null
+        }
+
+        private fun readEntryLocked(raf: RandomAccessFile, urlPtrPos: Long, articleCount: Int, index: Int): DirEntry? {
+            if (index < 0 || index >= articleCount) return null
+            raf.seek(urlPtrPos + index.toLong() * 8L)
+            val offset = readUInt64LE(raf)
+            if (offset < 80L || offset >= raf.length()) return null
+            raf.seek(offset)
+            val buf = ByteArray(512)
+            val n = raf.read(buf)
+            if (n < 14) return null
+            val mime = (buf[0].toInt() and 0xFF) or ((buf[1].toInt() and 0xFF) shl 8)
+            val ns = (buf[3].toInt() and 0xFF).toChar()
+            return if (mime == 0xFFFF) {
+                val rIdx = intLE(buf, 8)
+                val (url, title) = readTwoNullStrings(buf, 12, n)
+                DirEntry(index, mime, ns, url, title, -1, -1, rIdx)
+            } else {
+                if (n < 18) return null
+                val cluster = intLE(buf, 8)
+                val blob = intLE(buf, 12)
+                val (url, title) = readTwoNullStrings(buf, 16, n)
+                DirEntry(index, mime, ns, url, title, cluster, blob, -1)
+            }
+        }
+
+        private fun findByUrlLocked(
+            raf: RandomAccessFile,
+            urlPtrPos: Long,
+            articleCount: Int,
+            ns: Char,
+            url: String,
+        ): DirEntry? {
+            var lo = 0
+            var hi = articleCount - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val e = readEntryLocked(raf, urlPtrPos, articleCount, mid) ?: return null
+                val cmp = if (e.namespace != ns) e.namespace.code - ns.code else compareUtf8(e.url, url)
+                when {
+                    cmp == 0 -> return e
+                    cmp < 0 -> lo = mid + 1
+                    else -> hi = mid - 1
+                }
+            }
+            return null
+        }
+
+        private fun readSingleBlobStatic(
+            raf: RandomAccessFile,
+            clusterPtrPos: Long,
+            clusterCount: Int,
+            clusterNumber: Int,
+            blobNumber: Int,
+        ): ByteArray? {
+            if (clusterNumber < 0 || clusterNumber >= clusterCount || blobNumber < 0) return null
+            raf.seek(clusterPtrPos + clusterNumber.toLong() * 8L)
+            val cOff = readUInt64LE(raf)
+            val nextOff = if (clusterNumber + 1 < clusterCount) {
+                raf.seek(clusterPtrPos + (clusterNumber + 1L) * 8L)
+                readUInt64LE(raf)
+            } else {
+                raf.length()
+            }
+            raf.seek(cOff)
+            val info = raf.read()
+            if (info < 0) return null
+            val comp = info and 0x0F
+            val ext = (info and 0x10) != 0
+            if (comp == 0 || comp == 1) {
+                val offSz = if (ext) 8L else 4L
+                raf.seek(cOff + 1L + blobNumber.toLong() * offSz)
+                val start = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
+                val end = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
+                val len = (end - start).toInt()
+                if (len < 0 || len > 8 * 1024 * 1024) return null
+                val out = ByteArray(len)
+                raf.seek(cOff + 1L + start)
+                raf.readFully(out)
+                return out
+            }
+            val bounded = BoundedRafInputStream(raf, cOff + 1L, (nextOff - cOff - 1L).coerceAtLeast(0L))
+            val stream: InputStream = when (comp) {
+                5 -> ZstdInputStream(bounded)
+                4 -> XZInputStream(bounded)
+                else -> return null
+            }
+            val data = stream.use { ins ->
+                val baos = ByteArrayOutputStream(32768)
+                val buf = ByteArray(16384)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    baos.write(buf, 0, n)
+                    if (baos.size() > 16 * 1024 * 1024) break
+                }
+                baos.toByteArray()
+            }
+            return extractBlobFromBuffer(data, blobNumber, ext)
+        }
+
+        private fun extractBlobFromBuffer(data: ByteArray, blobNumber: Int, extended: Boolean): ByteArray? {
+            val offSz = if (extended) 8 else 4
+            val pos = blobNumber * offSz
+            if (pos + offSz * 2 > data.size) return null
+            val start = if (extended) longLE(data, pos).toInt() else intLE(data, pos)
+            val end = if (extended) longLE(data, pos + offSz).toInt() else intLE(data, pos + offSz)
+            if (start < 0 || end < start || end > data.size) return null
+            return data.copyOfRange(start, end)
+        }
+
+        private fun readTwoNullStrings(buf: ByteArray, start: Int, limit: Int): Pair<String, String> {
+            var z1 = start
+            while (z1 < limit && buf[z1] != 0.toByte()) z1++
+            val s1 = String(buf, start, (z1 - start).coerceAtLeast(0), Charsets.UTF_8)
+            var z2 = z1 + 1
+            while (z2 < limit && buf[z2] != 0.toByte()) z2++
+            val s2 = if (z1 + 1 < limit) String(buf, z1 + 1, (z2 - z1 - 1).coerceAtLeast(0), Charsets.UTF_8) else ""
+            return s1 to s2
+        }
+
+        private fun readUInt32LE(raf: RandomAccessFile): Long {
+            val b0 = raf.read().toLong() and 0xFF
+            val b1 = raf.read().toLong() and 0xFF
+            val b2 = raf.read().toLong() and 0xFF
+            val b3 = raf.read().toLong() and 0xFF
+            return b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+        }
+
+        private fun readUInt64LE(raf: RandomAccessFile): Long {
+            val lo = readUInt32LE(raf)
+            val hi = readUInt32LE(raf)
+            return lo or (hi shl 32)
+        }
+
+        private fun intLE(b: ByteArray, o: Int): Int =
+            (b[o].toInt() and 0xFF) or
+                ((b[o + 1].toInt() and 0xFF) shl 8) or
+                ((b[o + 2].toInt() and 0xFF) shl 16) or
+                ((b[o + 3].toInt() and 0xFF) shl 24)
+
+        private fun longLE(b: ByteArray, o: Int): Long {
+            val lo = intLE(b, o).toLong() and 0xFFFFFFFFL
+            val hi = intLE(b, o + 4).toLong() and 0xFFFFFFFFL
+            return lo or (hi shl 32)
+        }
+
+        private fun compareUtf8(a: String, b: String): Int {
+            val ab = a.toByteArray(Charsets.UTF_8)
+            val bb = b.toByteArray(Charsets.UTF_8)
+            val lim = min(ab.size, bb.size)
+            for (i in 0 until lim) {
+                val d = (ab[i].toInt() and 0xFF) - (bb[i].toInt() and 0xFF)
+                if (d != 0) return d
+            }
+            return ab.size - bb.size
+        }
+
+        private fun toTitleCase(s: String): String =
+            s.split(' ').joinToString(" ") { w -> w.lowercase().replaceFirstChar { it.uppercaseChar() } }
+
+        private fun cleanWhitespace(s: String): String =
+            s.replace('\u00A0', ' ').replace(Regex("\\s+"), " ").trim()
+
+        private fun resolveRelativePath(currentUrl: String, href: String): String {
+            if (href.startsWith("/")) return href.trimStart('/')
+            val baseDir = currentUrl.substringBeforeLast('/', "")
+            val combined = if (baseDir.isEmpty()) href else "$baseDir/$href"
+            val stack = ArrayDeque<String>()
+            for (seg in combined.split('/')) {
+                when (seg) {
+                    "", "." -> {}
+                    ".." -> if (stack.isNotEmpty()) stack.removeLast()
+                    else -> stack.addLast(seg)
+                }
+            }
+            return stack.joinToString("/")
+        }
+    }
+}

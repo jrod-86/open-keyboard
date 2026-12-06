@@ -50,6 +50,7 @@ object Plugins {
         Plugin("app_music", "🎵 Open Waves", "Music player for the songs on your phone"),
         Plugin("app_converter", "🔄 Converter", "Change documents into other types, like Word to PDF (offline)"),
         Plugin("app_torrent", "🧲 Open Torrent", "BitTorrent search & downloader with VPN-only, power saver & custom sources"),
+        Plugin("app_search", "🔍 Open Search", "Offline knowledge search engine (.zim libraries + BrightKB bridge) with Open Read handoff"),
     )
 
     private var prefs: SharedPreferences? = null

@@ -40,3 +40,6 @@
 # Open Torrent (test 430): libtorrent4j SWIG JNI bindings
 -keep class org.libtorrent4j.** { *; }
 -dontwarn org.libtorrent4j.**
+# Open Search (test 455): zstd-jni native bindings for offline .zim archives
+-keep class com.github.luben.zstd.** { *; }
+-dontwarn com.github.luben.zstd.**

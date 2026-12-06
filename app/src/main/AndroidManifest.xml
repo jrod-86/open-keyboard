@@ -206,6 +206,31 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity-alias>
+        <!-- Open Search (test 455, Jarrod): offline .zim knowledge search & BrightKB bridge in isolated :search process -->
+        <activity android:name="helium314.keyboard.search.OpenSearchActivity"
+            android:label="Open Search"
+            android:icon="@mipmap/ic_open_search"
+            android:roundIcon="@mipmap/ic_open_search"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:taskAffinity="io.github.jrod86.openkeyboard.search"
+            android:process=":search"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
+            android:exported="true" />
+        <!-- Open Search's own real launcher icon (test 455, Jarrod): no shortcut badge -->
+        <activity-alias android:name="helium314.keyboard.search.OpenSearchLauncher"
+            android:targetActivity="helium314.keyboard.search.OpenSearchActivity"
+            android:label="Open Search"
+            android:icon="@mipmap/ic_open_search"
+            android:roundIcon="@mipmap/ic_open_search"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <service android:name="helium314.keyboard.torrent.TorrentService"
             android:process=":torrent"
             android:foregroundServiceType="dataSync"
@@ -482,6 +507,17 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/open_chat_icon_widget" />
+        </receiver>
+        <!-- Open Search home screen icon (test 455): 1x1 Samsung squircle widget, zero shortcut badge; survives APK updates -->
+        <receiver android:name="helium314.keyboard.search.OpenSearchIconWidget"
+            android:label="Open Search"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/open_search_icon_widget" />
         </receiver>
         <receiver android:name="SystemBroadcastReceiver"
                 android:exported="true">

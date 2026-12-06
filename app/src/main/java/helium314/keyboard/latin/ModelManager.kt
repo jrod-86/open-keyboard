@@ -36,6 +36,7 @@ object ModelManager {
         Known("ocr-best", "Scan text (best)", "Scan text"),
         Known("sticker_sam", "Sticker cut-out", "Sticker maker"),
         Known("image_maker", "Local Image models", "Local Image"),
+        Known("knowledge-modules", "Open Search libraries", "Open Search"),
     )
 
     // the user's own things or small bits that aren't models

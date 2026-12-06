@@ -31,6 +31,7 @@ object HomeShortcuts {
         "music" to ("helium314.keyboard.music.MusicActivity" to "app_music"),
         "converter" to ("helium314.keyboard.convert.ConverterActivity" to "app_converter"),
         "open torrent" to ("helium314.keyboard.torrent.OpenTorrentActivity" to "app_torrent"),
+        "open search" to ("helium314.keyboard.search.OpenSearchActivity" to "app_search"),
     )
 
     fun canPin(id: String) = id in targets
@@ -44,6 +45,8 @@ object HomeShortcuts {
         if (id == "open torrent") { helium314.keyboard.torrent.OpenTorrentIcon.add(ctx); return }
         // Open Chat gets a badge-free 1x1 Home screen icon widget + real launcher icon, test 451
         if (id == "chat") { OpenChatIcon.add(ctx); return }
+        // Open Search gets a badge-free 1x1 Home screen icon widget + real launcher icon, test 455
+        if (id == "open search") { helium314.keyboard.search.OpenSearchIcon.add(ctx); return }
         val sm = ctx.getSystemService(ShortcutManager::class.java)
         if (sm == null || !sm.isRequestPinShortcutSupported) {
             Toast.makeText(ctx, "Your home screen doesn't take shortcuts", Toast.LENGTH_LONG).show(); return

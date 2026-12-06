@@ -572,6 +572,13 @@ object KeyboardMenu {
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 }.onFailure { android.widget.Toast.makeText(context, "Open Torrent couldn't open", android.widget.Toast.LENGTH_SHORT).show() }
             },
+            Item("Open Search", ownIcon(R.drawable.ic_menu_search), plugin = "app_search", idOverride = "open search") {
+                hide()
+                runCatching {
+                    context.startActivity(android.content.Intent(context, helium314.keyboard.search.OpenSearchActivity::class.java)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                }.onFailure { android.widget.Toast.makeText(context, "Open Search couldn't open", android.widget.Toast.LENGTH_SHORT).show() }
+            },
             Item(tr("Open Chat", R.string.ok_tile_chat), ownIcon(R.drawable.ic_menu_chat), plugin = "app_chat", idOverride = "chat") {
                 hide()
                 runCatching {
