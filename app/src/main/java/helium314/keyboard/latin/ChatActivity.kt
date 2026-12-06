@@ -125,17 +125,26 @@ class ChatActivity : Activity(), Themed {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         actionBar?.hide()
+        OpenChatIconWidget.refreshAll(this)
         speaker = ChatSpeaker(this)
         val pad = dp(14f)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, pad / 2) }
 
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         head.addView(iconButton("☰", "Your chats") { openDrawer() }.apply { setTextColor(t.text) })
-        head.addView(UiKit.shinyTitle(this, "💬 Chat"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        // Borderless transparent Open Chat logo + wordmark (test 451, Jarrod) — no box around the picture
+        val brandLogo = android.widget.ImageView(this).apply {
+            setImageResource(R.drawable.open_chat_header_logo)
+            scaleType = android.widget.ImageView.ScaleType.FIT_START
+            adjustViewBounds = true
+            contentDescription = "Open Chat"
+            setPadding(dp(2f), 0, dp(6f), 0)
+        }
+        head.addView(brandLogo, LinearLayout.LayoutParams(0, dp(36f), 1f))
         head.addView(iconButton("🙂", "Show or hide the picture") { toggleFace() })
         head.addView(iconButton("➕", "New chat") { newChat() })
         head.addView(ImageThemes.button(this, ImageThemes.KEY_CHAT))
-        head.addView(iconButton("ℹ️", "About Chat") { showHelp() })
+        head.addView(iconButton("ℹ️", "About Open Chat") { showHelp() })
         root.addView(head)
 
         // the character's picture: it bounces and glows with the voice (Jarrod's pictures, test 209)
@@ -321,10 +330,31 @@ class ChatActivity : Activity(), Themed {
                     historyText(excludeLast = !greeting))
                 if (out != null && isRefusal(tidy(out))) out = null.also { WritingTools.forgetChat() }
             }
+            // Small local models (e.g. Qwen2.5 1.5B) can fall into a KV-cache copy loop, repeating exact sentences
+            // from their previous turn (Jarrod, test 451). Flush KV cache & regenerate fresh when detected!
+            if (out != null && isRepetitive(tidy(out)) && !destroyed) {
+                Log.i(TAG, "detected repeated reply from prior turn, flushing KV cache and retrying fresh")
+                WritingTools.forgetChat()
+                if (voice != null) { speaker.stop(); speaker.begin(voice) }
+                spokenTo = 0
+                val freshOut = ask(
+                    "$text\n\n(Reply directly to what the user just said using completely new wording. Do NOT repeat any sentences or questions from your earlier replies.)",
+                    historyText(excludeLast = !greeting, dedupe = true),
+                )
+                if (freshOut != null && !isRefusal(tidy(freshOut))) {
+                    out = freshOut
+                    // Clear poisoned KV cache after retry so the next turn also starts clean
+                    if (isRepetitive(tidy(freshOut))) WritingTools.forgetChat()
+                }
+            }
+            // Periodic KV refresh on long chats with the small 1.5B model to prevent attention copy-drift
+            if (messages.size >= 8 && messages.size % 6 == 0 && WritingTools.chatModel(this@ChatActivity)?.id == WritingTools.QUICK.id) {
+                WritingTools.forgetChat()
+            }
             finished = true
             face.thinking = false
             if (destroyed) return@launch
-            val answer = out?.let { tidy(it) }.orEmpty()
+            val answer = out?.let { stripRepeatedSentences(tidy(it)) }.orEmpty()
             Log.i(TAG, "answered ${answer.length} chars in ${System.currentTimeMillis() - started} ms")
             if (answer.isEmpty()) {
                 if (reply.text.isEmpty()) {
@@ -336,7 +366,7 @@ class ChatActivity : Activity(), Themed {
             } else {
                 reply.text = answer
                 setBubbleText(view, answer)
-                if (voice != null && out != null && spokenTo < out.length) speaker.add(out.substring(spokenTo))
+                if (voice != null && spokenTo < answer.length) speaker.add(answer.substring(spokenTo))
             }
             if (reply.text.isNotEmpty()) messages.add(reply)
             save()
@@ -392,19 +422,66 @@ class ChatActivity : Activity(), Themed {
         return "${p.style} ${ChatPersonalities.soul(p)} You live inside the O-Board app as a small AI that runs offline on the user's phone, made for casual chat and fun. " +
             "This is a friendly pretend chat, not a work task: when asked about yourself, your day, how you're going or what it's like where " +
             "you are, play along in character and invent fun little details about your life inside the phone. Never answer ordinary chat " +
-            "with \"I can't assist with that\". Stay in character the whole time. Keep answers short (one to three sentences) unless the user asks for jokes, a story or more, like texting: " +
+            "with \"I can't assist with that\". Stay in character the whole time. Never repeat sentences, stories, catchphrases, or questions " +
+            "you already used in earlier replies — react directly to what the user just said with completely fresh wording every turn. " +
+            "Keep answers short (one to three sentences) unless the user asks for jokes, a story or more, like texting: " +
             "no lists, no headings, no markdown, at most one emoji. Sometimes ask a question back. You can't go online, look things up or do anything " +
             "on the phone. If you don't know something, say so (in character) instead of making it up. It is $day, $time."
     }
 
     /** The last few messages, for when the model starts this chat again (it was freed, or writing help used it). */
-    private fun historyText(excludeLast: Boolean = false): String {
+    private fun historyText(excludeLast: Boolean = false, dedupe: Boolean = false): String {
         // earlier refusals are left out: the model would copy them
-        val recent = (if (excludeLast) messages.dropLast(1) else messages).filterNot { !it.me && isRefusal(it.text) }.takeLast(HISTORY_MESSAGES)
-        if (recent.isEmpty()) return ""
-        val sb = StringBuilder("The conversation so far (continue it naturally):\n")
-        for (m in recent) sb.append(if (m.me) "User: " else "You: ").append(m.text.take(500).replace('\n', ' ')).append('\n')
+        val base = (if (excludeLast) messages.dropLast(1) else messages).filterNot { !it.me && isRefusal(it.text) }.takeLast(HISTORY_MESSAGES)
+        if (base.isEmpty()) return ""
+        val seenSentences = HashSet<String>()
+        val sb = StringBuilder("The conversation so far (continue it naturally without repeating earlier phrasing):\n")
+        for (m in base) {
+            val txt = if (dedupe && !m.me) {
+                splitSentences(m.text).filter { sent ->
+                    val norm = normSentence(sent)
+                    norm.length < 18 || seenSentences.add(norm)
+                }.joinToString(" ").ifBlank { m.text }
+            } else m.text
+            sb.append(if (m.me) "User: " else "You: ").append(txt.take(500).replace('\n', ' ')).append('\n')
+        }
         return sb.toString().trimEnd()
+    }
+
+    private fun splitSentences(s: String): List<String> =
+        s.trim().split(Regex("(?<=[.!?])\\s+")).map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun normSentence(s: String): String =
+        s.lowercase().replace(Regex("[^a-z0-9\\s]"), "").replace(Regex("\\s+"), " ").trim()
+
+    /** True when the model copied a verbatim sentence or 6+ consecutive words from one of its last 5 replies (test 451). */
+    private fun isRepetitive(candidate: String): Boolean {
+        val recentBot = messages.filter { !it.me }.takeLast(5).map { it.text }.filter { it.isNotBlank() }
+        if (recentBot.isEmpty()) return false
+        val prevSentences = recentBot.flatMap { splitSentences(it) }.map { normSentence(it) }.filter { it.length >= 16 }.toSet()
+        val candSentences = splitSentences(candidate).map { normSentence(it) }.filter { it.length >= 16 }
+        if (candSentences.any { it in prevSentences }) return true
+
+        // Also catch verbatim 6-word phrase copy across turns (e.g. "i remember the days when they")
+        val prevNgrams = HashSet<String>()
+        for (prev in recentBot) {
+            val w = normSentence(prev).split(' ').filter { it.isNotEmpty() }
+            for (i in 0..w.size - 6) prevNgrams.add(w.subList(i, i + 6).joinToString(" "))
+        }
+        val cw = normSentence(candidate).split(' ').filter { it.isNotEmpty() }
+        for (i in 0..cw.size - 6) {
+            if (cw.subList(i, i + 6).joinToString(" ") in prevNgrams) return true
+        }
+        return false
+    }
+
+    /** Final safety net: strips any verbatim repeated sentence from an earlier reply while keeping fresh sentences intact. */
+    private fun stripRepeatedSentences(candidate: String): String {
+        val recentBot = messages.filter { !it.me }.takeLast(5).map { it.text }.filter { it.isNotBlank() }
+        if (recentBot.isEmpty()) return candidate
+        val prevSentences = recentBot.flatMap { splitSentences(it) }.map { normSentence(it) }.filter { it.length >= 16 }.toSet()
+        val kept = splitSentences(candidate).filterNot { normSentence(it) in prevSentences }
+        return if (kept.isNotEmpty()) kept.joinToString(" ") else candidate
     }
 
     private val personality get() = ChatPersonalities.byId(chat.personality)
@@ -860,7 +937,7 @@ class ChatActivity : Activity(), Themed {
 
     private fun showHelp() {
         AlertDialog.Builder(this)
-            .setTitle("💬 Chat")
+            .setTitle("💬 Open Chat")
             .setMessage("A small AI to chat with for fun. It runs on your phone, offline, so it's private, but it's nowhere near as clever " +
                 "as the big online AIs: expect wrong facts and silly answers.\n\n" +
                 "• Type, or tap the keyboard's mic and talk.\n" +

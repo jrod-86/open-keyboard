@@ -234,14 +234,29 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             android:windowSoftInputMode="stateAlwaysVisible|adjustResize"
             android:exported="false" />
         <activity android:name="helium314.keyboard.latin.ChatActivity"
-            android:label="Chat"
+            android:label="Open Chat"
+            android:icon="@mipmap/ic_open_chat"
+            android:roundIcon="@mipmap/ic_open_chat"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:theme="@android:style/Theme.DeviceDefault.DayNight"
             android:taskAffinity="io.github.jrod86.openkeyboard.chat"
             android:process=":chat"
             android:launchMode="singleTask"
             android:windowSoftInputMode="stateHidden|adjustResize"
-            android:exported="false" />
+            android:exported="true" />
+        <!-- Open Chat's own real launcher icon (test 451, Jarrod): no shortcut badge -->
+        <activity-alias android:name="helium314.keyboard.latin.OpenChatLauncher"
+            android:targetActivity="helium314.keyboard.latin.ChatActivity"
+            android:label="Open Chat"
+            android:icon="@mipmap/ic_open_chat"
+            android:roundIcon="@mipmap/ic_open_chat"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <!-- Open Keyboard (test 230): home screen shortcuts to app drawer apps open through this -->
         <activity android:name="helium314.keyboard.latin.ShortcutActivity"
             android:theme="@android:style/Theme.NoDisplay"
@@ -456,6 +471,17 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/open_torrent_icon_widget" />
+        </receiver>
+        <!-- Open Chat home screen icon (test 451): 1x1 Samsung squircle widget, zero shortcut badge; survives APK updates -->
+        <receiver android:name="helium314.keyboard.latin.OpenChatIconWidget"
+            android:label="Open Chat"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/open_chat_icon_widget" />
         </receiver>
         <receiver android:name="SystemBroadcastReceiver"
                 android:exported="true">

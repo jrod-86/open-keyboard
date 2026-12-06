@@ -76,4 +76,5 @@
     <color name="open_waves_icon_bg">#01011A</color>
     <color name="open_read_icon_bg">#18212A</color>
     <color name="open_torrent_icon_bg">#12161F</color>
+    <color name="open_chat_icon_bg">#12161F</color>
 </resources>

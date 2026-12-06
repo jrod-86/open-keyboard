@@ -41,7 +41,7 @@ object Plugins {
      * leaves the app drawer and the top bar, and none of its code or models load.
      */
     val apps = listOf(
-        Plugin("app_chat", "💬 Chat", "Chat for fun with an AI that lives on your phone"),
+        Plugin("app_chat", "💬 Open Chat", "Chat for fun with an AI that lives on your phone"),
         Plugin("app_tts", "🔊 TTS", "Read text out loud and make your own voices"),
         Plugin("app_reader", "📖 Open Read", "Offline book & text reader with 27 Kokoro voices"),
         Plugin("app_image", "🖼️ Local Image", "Make pictures on your phone"),

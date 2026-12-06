@@ -572,13 +572,13 @@ object KeyboardMenu {
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 }.onFailure { android.widget.Toast.makeText(context, "Open Torrent couldn't open", android.widget.Toast.LENGTH_SHORT).show() }
             },
-            Item(tr("Chat", R.string.ok_tile_chat), ownIcon(R.drawable.ic_menu_chat), plugin = "app_chat", idOverride = "chat") {
+            Item(tr("Open Chat", R.string.ok_tile_chat), ownIcon(R.drawable.ic_menu_chat), plugin = "app_chat", idOverride = "chat") {
                 hide()
                 runCatching {
                     context.startActivity(android.content.Intent(context, ChatActivity::class.java)
                         // its own task, so Back goes to the app you were in (like Sticker maker, test 192)
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-                }.onFailure { android.widget.Toast.makeText(context, "Chat couldn't open", android.widget.Toast.LENGTH_SHORT).show() }
+                }.onFailure { android.widget.Toast.makeText(context, "Open Chat couldn't open", android.widget.Toast.LENGTH_SHORT).show() }
             },
             Item(tr("Open Waves", R.string.ok_tile_music), ownIcon(R.drawable.open_waves_tile), plugin = "app_music", tint = false, idOverride = "music") {
                 hide()

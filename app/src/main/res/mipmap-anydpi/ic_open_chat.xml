@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Open Chat launcher icon (test 451): Jarrod's cyan-blue & orange O + speech bubble emblem -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/open_chat_icon_bg"/>
+    <foreground android:drawable="@drawable/ic_open_chat_fg"/>
+</adaptive-icon>
