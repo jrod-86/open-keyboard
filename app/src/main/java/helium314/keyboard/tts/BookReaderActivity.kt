@@ -2054,7 +2054,7 @@ private fun OpenReaderApp(
                 if (!engineReady) {
                     Spacer(Modifier.height(8.dp))
                     val isPocketTab = pickerEngine == TextToSpeechActivity.POCKET
-                    val sizeMb = (if (isPocketTab) PocketTts.TOTAL_BYTES else KokoroTts.TOTAL_BYTES) / 1_048_576L
+                    val sizeMb = ((if (isPocketTab) PocketTts.missingBytes(ctx) else KokoroTts.missingBytes(ctx)) + 500_000L) / 1_000_000L
                     val engName = if (isPocketTab) "Velvet (Pocket)" else "Kokoro"
                     Column(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))

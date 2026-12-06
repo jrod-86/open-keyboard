@@ -1323,7 +1323,7 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
             }
             Text(
                 when (voiceEng) {
-                    2 -> "🔋 Low-medium battery · Fast, natural Velvet / Pocket TTS (~206 MB) with 8 DJ voices."
+                    2 -> "🔋 Low-medium battery · Fast, natural Velvet / Pocket TTS (~${(helium314.keyboard.tts.PocketTts.TOTAL_BYTES + 500_000) / 1_000_000} MB) with 8 DJ voices."
                     1 -> "🔋 Low battery · Lightweight Kokoro Heart voice (~155 MB) — ~5× faster and ~80% less battery."
                     else -> "🔋 Higher battery · Richest natural Zonos DJ voice (~1.1 GB)."
                 },
@@ -1386,8 +1386,9 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
                     }
                 }
             } else if (voiceEng == 2 && !pocketReady) {
+                val pocketMb = (helium314.keyboard.tts.PocketTts.missingBytes(ctx) + 500_000) / 1_000_000
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    Text("Needs the Velvet (Pocket) voices (~206 MB, one-time download — shared with TTS & Open Chat).", fontSize = 12.sp, color = Accent)
+                    Text("Needs the Velvet (Pocket) voices (~$pocketMb MB, one-time download — shared with TTS, Open Chat & Open Read).", fontSize = 12.sp, color = Accent)
                     if (pocketDl != null) {
                         androidx.compose.material3.LinearProgressIndicator(progress = { pocketDl ?: 0f }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), color = Accent)
                         Text("Downloading Velvet voices… ${((pocketDl ?: 0f) * 100).toInt()}%", fontSize = 12.sp, color = dim)
@@ -1404,7 +1405,7 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
                                     withContext(kotlinx.coroutines.Dispatchers.Main) { pocketErr = "Download failed: ${e.message}"; pocketDl = null }
                                 }
                             }
-                        }, Modifier.padding(top = 4.dp)) { Text("Download Velvet voices (206 MB)", color = Accent) }
+                        }, Modifier.padding(top = 4.dp)) { Text("Download Velvet voices ($pocketMb MB)", color = Accent) }
                     }
                 }
             }

@@ -685,8 +685,8 @@ class TextToSpeechActivity : Activity(), Themed {
             .setMessage(
                 "• Type or paste words, or open this from the keyboard while writing: what you've written comes along.\n\n" +
                     "• Three engines. ⚡ Kokoro is tiny (${mb(KokoroTts.TOTAL_BYTES)} MB) and super quick: Heart, Bella and Emma (British), " +
-                    "Fenrir, Michael and Puck. 🎙️ Velvet (Pocket TTS) is lightweight (${mb(PocketTts.TOTAL_BYTES)} MB), fast in real time, and natural — " +
-                    "works in TTS, Open Chat, and Open Waves DJ: Alba, Bria, Clara, Elena, Marcus, Arthur, Oliver and Nolan. " +
+                    "Fenrir, Michael and Puck. 🎙️ Velvet (Pocket TTS) is fast in real time and natural (${mb(PocketTts.TOTAL_BYTES)} MB) — " +
+                    "works in TTS, Open Chat, Open Read, and Open Waves DJ: Alba, Bria, Fantine, Eponine, Marius, Javert, Jean and Oliver. " +
                     "✨ Zonos (ZONOS3-Mini) is bigger (${mb(ZonosTts.TOTAL_BYTES)} MB) and ultra-expressive: " +
                     "Savannah, Imogen (British), Wyatt, Rupert (British) and Cillian (Irish), plus fun voices: Willow whispers, Sakura is anime, " +
                     "Morgana is a witch, Jett is energetic and Thaddeus is an announcer.\n\n" +
