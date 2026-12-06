@@ -2,13 +2,18 @@
 package helium314.keyboard.torrent
 
 import android.Manifest
+import android.app.DownloadManager
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -1239,6 +1244,73 @@ private fun sendToOpenRead(ctx: Context, item: TorrentItem) {
     Toast.makeText(ctx, "No eBook or audiobook file found in this download", Toast.LENGTH_SHORT).show()
 }
 
+private fun guessMime(ext: String): String = when (ext.lowercase()) {
+    "pdf" -> "application/pdf"
+    "epub" -> "application/epub+zip"
+    "txt" -> "text/plain"
+    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    "mp3" -> "audio/mpeg"
+    "m4a", "m4b" -> "audio/mp4"
+    "flac" -> "audio/flac"
+    "ogg", "opus" -> "audio/ogg"
+    "wav" -> "audio/wav"
+    "mp4" -> "video/mp4"
+    "mkv" -> "video/x-matroska"
+    "webm" -> "video/webm"
+    "zip" -> "application/zip"
+    "apk" -> "application/vnd.android.package-archive"
+    else -> "application/octet-stream"
+}
+
+/**
+ * Ensures [targetFile] is visible inside public `Download/OpenTorrent/` (via MediaStore.Downloads on Android 10+,
+ * zero extra permissions required!) so Samsung My Files & Android Files can navigate straight into that folder
+ * without hitting Android 14's `/Android/data/` restriction (test 450, Jarrod).
+ */
+private fun ensureInPublicDownloads(ctx: Context, targetFile: File): Pair<String, String> {
+    val pubDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    val pubDir = File(pubDownloads, "OpenTorrent")
+    // Already in public external storage (outside /Android/data/)
+    if (!targetFile.absolutePath.contains("/Android/data/")) {
+        return (targetFile.parent ?: pubDir.absolutePath) to targetFile.absolutePath
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        runCatching {
+            val resolver = ctx.contentResolver
+            val relPath = "${Environment.DIRECTORY_DOWNLOADS}/OpenTorrent/"
+            // Skip duplicate copy if already exported to Download/OpenTorrent/
+            val existing = resolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Downloads._ID),
+                "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
+                arrayOf(targetFile.name, "Download/OpenTorrent%"),
+                null,
+            )?.use { c -> c.moveToFirst() } == true
+            if (!existing) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, targetFile.name)
+                    put(MediaStore.Downloads.MIME_TYPE, guessMime(targetFile.extension))
+                    put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            targetFile.inputStream().use { inp -> inp.copyTo(out) }
+                        }
+                        resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                    } catch (t: Throwable) {
+                        runCatching { resolver.delete(uri, null, null) }
+                    }
+                }
+            }
+            return pubDir.absolutePath to File(pubDir, targetFile.name).absolutePath
+        }
+    }
+    return (targetFile.parent ?: pubDir.absolutePath) to targetFile.absolutePath
+}
+
 private fun openDownloadedItem(ctx: Context, item: TorrentItem) {
     val root = File(item.savePath, item.name)
     val targetFile = when {
@@ -1246,29 +1318,61 @@ private fun openDownloadedItem(ctx: Context, item: TorrentItem) {
         root.isDirectory -> root.walkTopDown().filter { it.isFile }.maxByOrNull { it.length() }
         else -> null
     }
-    if (targetFile == null) {
-        Toast.makeText(ctx, "Saved in: ${item.savePath}", Toast.LENGTH_LONG).show()
-        return
-    }
-    runCatching {
-        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", targetFile)
-        val ext = targetFile.extension.lowercase()
-        val mime = when (ext) {
-            "pdf" -> "application/pdf"
-            "epub" -> "application/epub+zip"
-            "txt" -> "text/plain"
-            "mp3", "m4a", "flac", "ogg", "opus", "wav" -> "audio/*"
-            "mp4", "mkv", "webm" -> "video/*"
-            else -> "*/*"
+    val pubFolderFallback = File(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+        "OpenTorrent",
+    ).absolutePath
+
+    // Copy to public Download/OpenTorrent/ off the UI thread if stored in /Android/data/, then launch Files app straight to it!
+    Thread {
+        val (folderPath, filePath) = if (targetFile != null) {
+            ensureInPublicDownloads(ctx, targetFile)
+        } else {
+            (item.savePath.takeIf { !it.contains("/Android/data/") } ?: pubFolderFallback) to ""
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mime)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            // 1. Samsung My Files native deep-link straight to the folder & file (Galaxy S24 / One UI)
+            val samsungIntent = Intent("samsung.myfiles.intent.action.LAUNCH_MY_FILES").apply {
+                putExtra("samsung.myfiles.intent.extra.START_PATH", folderPath)
+                if (filePath.isNotBlank()) {
+                    putExtra("samsung.myfiles.intent.extra.SELECT_FILE_PATH", filePath)
+                }
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { ctx.startActivity(samsungIntent) }.isSuccess) return@post
+
+            // 2. Standard Android Files / DocumentsUI deep-link directly into Download/OpenTorrent
+            val extRoot = Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+            val relPath = folderPath.removePrefix(extRoot).trim('/').ifBlank { "Download/OpenTorrent" }
+            val docUri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:$relPath")
+            val docsIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { ctx.startActivity(docsIntent) }.isSuccess) return@post
+
+            // 3. System Downloads folder
+            val dlIntent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { ctx.startActivity(dlIntent) }.isSuccess) return@post
+
+            // 4. Last resort: open the file directly with fixed `${packageName}.media` FileProvider
+            if (targetFile != null) {
+                runCatching {
+                    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.media", targetFile)
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, guessMime(targetFile.extension))
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    ctx.startActivity(Intent.createChooser(viewIntent, "Open ${targetFile.name}"))
+                }.onFailure {
+                    Toast.makeText(ctx, "Saved in: $folderPath", Toast.LENGTH_LONG).show()
+                }
+            } else {
+                Toast.makeText(ctx, "Saved in: $folderPath", Toast.LENGTH_LONG).show()
+            }
         }
-        ctx.startActivity(Intent.createChooser(intent, "Open ${targetFile.name}"))
-    }.onFailure {
-        Toast.makeText(ctx, "Saved in: ${targetFile.parent}", Toast.LENGTH_LONG).show()
-    }
+    }.start()
 }
 
 // =========================================================================
