@@ -75,6 +75,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -871,6 +872,10 @@ private fun OpenReaderApp(
     var showUrlDialog by remember { mutableStateOf(false) }
     var renamingBook by remember { mutableStateOf<ReaderBook?>(null) }
     var showChaptersDialog by remember { mutableStateOf(false) }
+    var showCleanDialog by remember { mutableStateOf(false) }
+    var cleanTargetBook by remember { mutableStateOf<ReaderBook?>(null) }
+    val cleanState by BookCleaner.state.collectAsState()
+    LaunchedEffect(Unit) { BookCleaner.load(ctx) }
     var importing by remember { mutableStateOf(false) }
     var downloadingEngine by remember { mutableStateOf<String?>(null) }
     var downloadProgress by remember { mutableFloatStateOf(0f) }
@@ -907,6 +912,27 @@ private fun OpenReaderApp(
             }
             bookmarks = bms
             activeBook = book
+        }
+    }
+
+    // Refresh book list & active book text whenever BookCleaner finishes a chunk, scrub, or restore (test 458)
+    LaunchedEffect(cleanState.revision) {
+        if (cleanState.revision > 0L) {
+            books = withContext(Dispatchers.IO) { BookReaderStore.list(ctx) }
+            val cur = activeBook
+            if (cur != null && !playing) {
+                val loaded = withContext(Dispatchers.IO) { BookReaderStore.loadChapters(ctx, cur.id) }
+                val allParas = ArrayList<String>()
+                val markers = ArrayList<Pair<String, Int>>()
+                for (ci in loaded.indices) {
+                    markers += loaded[ci].title to allParas.size
+                    allParas.addAll(loaded[ci].paragraphs)
+                }
+                val isPagePerChapterSplit = loaded.size > 40 && allParas.size.toFloat() / loaded.size.coerceAtLeast(1) <= 8f
+                chapterMarkers = if (loaded.size > 1 && !isPagePerChapterSplit) markers else emptyList()
+                chapters = if (allParas.isNotEmpty()) listOf(ReaderChapter(cur.title, allParas)) else emptyList()
+                paraIdx = paraIdx.coerceIn(0, (allParas.size - 1).coerceAtLeast(0))
+            }
         }
     }
 
@@ -1377,11 +1403,21 @@ private fun OpenReaderApp(
             onQuickPasteClick = { showPasteDialog = true },
             onOpenBook = ::openBook,
             onRenameBook = { renamingBook = it },
+            onCleanBook = { b ->
+                cleanTargetBook = b
+                showCleanDialog = true
+            },
+            onOpenCleanQueue = {
+                cleanTargetBook = null
+                showCleanDialog = true
+            },
+            cleanState = cleanState,
             onResetBook = { b ->
                 BookReaderStore.updateProgress(ctx, b.id, 0, 0)
                 books = BookReaderStore.list(ctx)
             },
             onDeleteBook = { b ->
+                BookCleaner.onBookDeleted(ctx, b.id)
                 BookReaderStore.delete(ctx, b.id)
                 books = BookReaderStore.list(ctx)
             },
@@ -1449,6 +1485,10 @@ private fun OpenReaderApp(
                 Toast.makeText(ctx, if (added) "Bookmarked!" else "Bookmark removed", Toast.LENGTH_SHORT).show()
             },
             onOpenBookmarks = { showBookmarksDialog = true },
+            onCleanCurrentBook = {
+                cleanTargetBook = book.copy(chapterIndex = chapterIdx, paragraphIndex = paraIdx)
+                showCleanDialog = true
+            },
             onVoiceClick = { showVoicePicker = true },
             onTapParagraph = { idx ->
                 paraIdx = idx
@@ -1883,6 +1923,24 @@ private fun OpenReaderApp(
     }
 
     // ---- BOOKMARKS DIALOG ----
+    if (showCleanDialog) {
+        BookCleanDialog(
+            targetBook = cleanTargetBook,
+            accent = accent,
+            onDismiss = { showCleanDialog = false },
+            onBookTextChanged = { changedId ->
+                scope.launch {
+                    books = withContext(Dispatchers.IO) { BookReaderStore.list(ctx) }
+                    val cur = activeBook
+                    if (cur != null && cur.id == changedId) {
+                        val refreshed = books.firstOrNull { it.id == changedId } ?: cur
+                        openBook(refreshed)
+                    }
+                }
+            },
+        )
+    }
+
     if (showBookmarksDialog && activeBook != null) {
         val bk = activeBook!!
         AlertDialog(
@@ -2328,6 +2386,9 @@ private fun LibraryScreen(
     onQuickPasteClick: () -> Unit,
     onOpenBook: (ReaderBook) -> Unit,
     onRenameBook: (ReaderBook) -> Unit,
+    onCleanBook: (ReaderBook) -> Unit,
+    onOpenCleanQueue: () -> Unit,
+    cleanState: BookCleaner.QueueState,
     onResetBook: (ReaderBook) -> Unit,
     onDeleteBook: (ReaderBook) -> Unit,
 ) {
@@ -2367,13 +2428,44 @@ private fun LibraryScreen(
                         modifier = Modifier.height(42.dp),
                         contentScale = ContentScale.FillHeight,
                     )
-                    Box(
-                        Modifier
-                            .clip(CircleShape)
-                            .clickable { searching = true }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) { Text("🔍", fontSize = 20.sp) }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            Modifier
+                                .clip(CircleShape)
+                                .clickable { searching = true }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) { Text("🔍", fontSize = 19.sp) }
+                        val pendingClean = cleanState.items.count {
+                            it.status == BookCleaner.Status.QUEUED || it.status == BookCleaner.Status.PAUSED || it.status == BookCleaner.Status.CLEANING
+                        }
+                        val hasSchedule = cleanState.scheduledAtMillis > System.currentTimeMillis()
+                        val queueActive = cleanState.running || pendingClean > 0 || hasSchedule
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(if (queueActive) accent.copy(alpha = 0.22f) else Color(0xFF33353C))
+                                .border(
+                                    width = if (queueActive) 1.dp else 0.dp,
+                                    color = if (queueActive) accent.copy(alpha = 0.65f) else Color.Transparent,
+                                    shape = RoundedCornerShape(50),
+                                )
+                                .clickable(onClick = onOpenCleanQueue)
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = when {
+                                    cleanState.running -> "✨ Cleaning"
+                                    pendingClean > 0 -> "🌙 $pendingClean"
+                                    else -> "🌙"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (queueActive) accent else Color.White.copy(alpha = 0.85f),
+                            )
+                        }
+                    }
                     val totalCount = books.size + audiobooks.size
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text("Library", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = Color.White.copy(alpha = 0.90f))
@@ -2422,6 +2514,41 @@ private fun LibraryScreen(
         }
         HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
 
+        // Live Overnight / Background Cleanup Status Banner (tap to manage queue or schedule)
+        val activeCleanItem = cleanState.items.firstOrNull { it.bookId == cleanState.activeBookId }
+        val scheduledFuture = cleanState.scheduledAtMillis > System.currentTimeMillis()
+        if (cleanState.running || scheduledFuture) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(accent.copy(alpha = 0.14f))
+                    .clickable(onClick = onOpenCleanQueue)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                val bannerText = when {
+                    cleanState.running && activeCleanItem != null -> {
+                        val pct = if (activeCleanItem.totalChunks > 0) (activeCleanItem.fraction * 100).toInt() else 0
+                        "✨ Cleaning \"${activeCleanItem.bookTitle}\" · $pct% (${activeCleanItem.doneChunks}/${activeCleanItem.totalChunks})"
+                    }
+                    cleanState.running -> "✨ Cleaning queued books…"
+                    else -> "🌙 Overnight cleanup: ${BookCleaner.formatScheduleTime(cleanState.scheduledAtMillis)}"
+                }
+                Text(
+                    bannerText,
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Queue ›", color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
         // Main content: Tab 0 = Reader Books, Tab 1 = Saved Audiobooks
         if (libraryTab == 0) {
             if (shown.isEmpty()) {
@@ -2457,6 +2584,23 @@ private fun LibraryScreen(
                                         Text("$mins min left", fontSize = 13.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
+                                val cleanBadge = cleanState.items.firstOrNull { it.bookId == b.id }
+                                if (cleanBadge != null) {
+                                    Spacer(Modifier.height(3.dp))
+                                    val badgeText = when (cleanBadge.status) {
+                                        BookCleaner.Status.CLEANING -> "✨ Cleaning ${(cleanBadge.fraction * 100).toInt()}% (${cleanBadge.doneChunks}/${cleanBadge.totalChunks})"
+                                        BookCleaner.Status.QUEUED -> "🌙 Queued for cleanup"
+                                        BookCleaner.Status.PAUSED -> "⏸ Cleanup paused (${cleanBadge.doneChunks}/${cleanBadge.totalChunks})"
+                                        BookCleaner.Status.DONE -> "✓ Cleaned"
+                                        BookCleaner.Status.ERROR -> "⚠ Cleanup needs attention"
+                                    }
+                                    val badgeColor = when (cleanBadge.status) {
+                                        BookCleaner.Status.DONE -> Color(0xFF34D399)
+                                        BookCleaner.Status.ERROR -> Color(0xFFFF6B6B)
+                                        else -> accent
+                                    }
+                                    Text(badgeText, fontSize = 11.5.sp, color = badgeColor, fontWeight = FontWeight.Medium)
+                                }
                             }
                             Box {
                                 Text(
@@ -2464,6 +2608,7 @@ private fun LibraryScreen(
                                     modifier = Modifier.clip(CircleShape).clickable { rowMenu = true }.padding(horizontal = 10.dp, vertical = 6.dp),
                                 )
                                 DropdownMenu(rowMenu, { rowMenu = false }) {
+                                    DropdownMenuItem({ Text("✨ Clean up book", color = accent, fontWeight = FontWeight.SemiBold) }, { rowMenu = false; onCleanBook(b) })
                                     DropdownMenuItem({ Text("Rename") }, { rowMenu = false; onRenameBook(b) })
                                     DropdownMenuItem({ Text("Reset progress") }, { rowMenu = false; onResetBook(b) })
                                     DropdownMenuItem({ Text("Delete", color = Color(0xFFFF6B6B)) }, { rowMenu = false; onDeleteBook(b) })
@@ -2843,6 +2988,7 @@ private fun ReaderScreen(
     onToggleBackgroundPlay: () -> Unit,
     onToggleBookmark: () -> Unit,
     onOpenBookmarks: () -> Unit,
+    onCleanCurrentBook: () -> Unit,
     onVoiceClick: () -> Unit,
     onTapParagraph: (Int) -> Unit,
     onTogglePlay: () -> Unit,
@@ -2926,6 +3072,12 @@ private fun ReaderScreen(
                     Text("Ch ${chapterIdx + 1}/$chapterCount · ${chapter.title} ▾", fontSize = 11.sp, color = accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            // Clean up rough scanned OCR book (Instant scrub, AI Deep Clean, or Overnight Queue)
+            Box(
+                Modifier.clip(CircleShape)
+                    .clickable(onClick = onCleanCurrentBook)
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+            ) { Text("✨", fontSize = 15.sp) }
             // Toggle continuous center-follow scroll (spoken words stay in middle of screen)
             Box(
                 Modifier.clip(CircleShape)

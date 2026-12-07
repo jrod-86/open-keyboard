@@ -175,6 +175,22 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             android:process=":tts"
             android:foregroundServiceType="mediaPlayback"
             android:exported="false" />
+        <!-- Open Read overnight book cleanup queue (test 458, Jarrod): specialUse FGS so long overnight runs never hit Android 15 dataSync limits -->
+        <service android:name="helium314.keyboard.tts.BookCleanService"
+            android:process=":tts"
+            android:foregroundServiceType="specialUse"
+            android:exported="false">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Cleaning OCR errors in user-queued books with local on-device AI, including scheduled overnight runs" />
+        </service>
+        <receiver android:name="helium314.keyboard.tts.BookCleanAlarmReceiver"
+            android:process=":tts"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="helium314.keyboard.tts.CLEAN_ALARM_TRIGGER" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
         <activity android:name="helium314.keyboard.torrent.OpenTorrentActivity"
             android:label="Open Torrent"
             android:icon="@mipmap/ic_open_torrent"

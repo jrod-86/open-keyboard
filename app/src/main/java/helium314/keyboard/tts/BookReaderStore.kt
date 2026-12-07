@@ -78,6 +78,7 @@ object BookReaderStore {
     private fun dir(ctx: Context) = File(ctx.filesDir, "reader").apply { mkdirs() }
     private fun indexFile(ctx: Context) = File(dir(ctx), "library.json")
     private fun contentFile(ctx: Context, id: String) = File(dir(ctx), "book_$id.json")
+    private fun origBackupFile(ctx: Context, id: String) = File(dir(ctx), "book_${id}.orig.json")
     private fun thumbFile(ctx: Context, id: String) = File(dir(ctx), "thumb_$id.jpg")
     private fun bookmarksFile(ctx: Context, id: String) = File(dir(ctx), "bm_$id.json")
 
@@ -245,9 +246,81 @@ object BookReaderStore {
 
     fun delete(ctx: Context, id: String) {
         contentFile(ctx, id).delete()
+        origBackupFile(ctx, id).delete()
         thumbFile(ctx, id).delete()
         bookmarksFile(ctx, id).delete()
         saveIndex(ctx, list(ctx).filter { it.id != id })
+    }
+
+    /** Saves an untouched copy of book_[id].json once before any cleanup so the user can always Restore Original. */
+    fun ensureOriginalBackup(ctx: Context, id: String) {
+        val src = contentFile(ctx, id)
+        val bak = origBackupFile(ctx, id)
+        if (src.isFile && !bak.isFile) {
+            runCatching { src.copyTo(bak, overwrite = false) }
+        }
+    }
+
+    fun hasOriginalBackup(ctx: Context, id: String): Boolean = origBackupFile(ctx, id).isFile
+
+    /** Atomically replaces a book's chapter/paragraph content while preserving its metadata & resume position. */
+    fun replaceBookChapters(ctx: Context, id: String, chapters: List<ReaderChapter>): Boolean {
+        val clean = chapters.map { it.copy(paragraphs = it.paragraphs.filter { p -> p.isNotBlank() }) }
+            .filter { it.paragraphs.isNotEmpty() }
+        if (clean.isEmpty()) return false
+        val arr = JSONArray()
+        var words = 0
+        for (ch in clean) {
+            arr.put(JSONObject().put("t", ch.title).put("p", JSONArray(ch.paragraphs)))
+            for (p in ch.paragraphs) words += p.split(' ').count { it.isNotBlank() }
+        }
+        val target = contentFile(ctx, id)
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        return runCatching {
+            tmp.writeText(arr.toString())
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            val totalParas = clean.sumOf { it.paragraphs.size }
+            val updated = list(ctx).map { b ->
+                if (b.id != id) b
+                else {
+                    val newCh = b.chapterIndex.coerceIn(0, (clean.size - 1).coerceAtLeast(0))
+                    val chLen = clean.getOrNull(newCh)?.paragraphs?.size ?: 1
+                    b.copy(
+                        chapterIndex = newCh,
+                        paragraphIndex = b.paragraphIndex.coerceIn(0, (chLen - 1).coerceAtLeast(0)),
+                        chapterCount = clean.size,
+                        totalParagraphs = totalParas,
+                        totalWords = words,
+                        sizeBytes = target.length(),
+                    )
+                }
+            }
+            saveIndex(ctx, updated)
+            true
+        }.getOrDefault(false)
+    }
+
+    /** Restores a cleaned book back to its exact original imported text. */
+    fun restoreOriginalBackup(ctx: Context, id: String): Boolean {
+        val bak = origBackupFile(ctx, id)
+        if (!bak.isFile) return false
+        val restored = runCatching {
+            val arr = JSONArray(bak.readText())
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val ps = o.getJSONArray("p")
+                ReaderChapter(
+                    title = o.optString("t", "Section ${i + 1}"),
+                    paragraphs = (0 until ps.length()).map { ps.getString(it) },
+                )
+            }
+        }.getOrNull() ?: return false
+        val ok = replaceBookChapters(ctx, id, restored)
+        if (ok) bak.delete()
+        return ok
     }
 
     /** Renders page 1 of a PDF into a crisp 240x240 JPEG cover thumbnail for the NaturalReader-style Library list. */

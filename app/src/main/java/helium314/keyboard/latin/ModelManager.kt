@@ -57,8 +57,8 @@ object ModelManager {
         listOfNotNull(ext, files).distinct().forEach { root ->
             File(root, "llm").listFiles()?.filter { it.isFile && !it.name.endsWith(".ok") && it.length() > 0 }?.forEach { f ->
                 val (name, usedBy) = when {
-                    f.name == WritingTools.QUICK.fileName -> "Writing model (Quick)" to "Smart compose, Writing help, AI writer, Open Chat, Open Waves DJ, Open Search"
-                    f.name == WritingTools.BETTER.fileName -> "Writing model (Better)" to "Smart compose, Writing help, AI writer, Open Chat, Open Waves DJ, Open Search"
+                    f.name == WritingTools.QUICK.fileName -> "Writing model (Quick)" to "Smart compose, Writing help, AI writer, Open Chat, Open Waves DJ, Open Search, Open Read"
+                    f.name == WritingTools.BETTER.fileName -> "Writing model (Better)" to "Smart compose, Writing help, AI writer, Open Chat, Open Waves DJ, Open Search, Open Read"
                     f.name.startsWith("madlad") -> "Khmer translator" to "Translate"
                     else -> f.name to "?"
                 }
