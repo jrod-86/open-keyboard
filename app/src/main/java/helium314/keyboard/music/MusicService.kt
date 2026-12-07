@@ -135,7 +135,8 @@ class MusicService : MediaLibraryService() {
                     if (p !== activeDeck) return
                     if (!isPlaying) {
                         android.util.Log.w("OpenWaves", "player paused/stopped: playWhenReady=${p.playWhenReady} state=${p.playbackState} suppress=${p.playbackSuppressionReason} item=${p.currentMediaItem?.mediaMetadata?.title}")
-                        save(); if (p.playbackState != Player.STATE_BUFFERING) Announcer.hush()
+                        // test 459 (Jarrod): only hush the DJ if playback was genuinely paused or the queue ended, never on transient idle/buffering
+                        save(); if (!p.playWhenReady || p.playbackState == Player.STATE_ENDED) Announcer.hush()
                     } else count(p)
                     PlayerWidget.update(this@MusicService)
                 }

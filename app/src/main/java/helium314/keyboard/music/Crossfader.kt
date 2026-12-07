@@ -139,15 +139,15 @@ class Crossfader(
             standby.repeatMode = active.repeatMode
         }
         active.setAudioAttributes(musicAttrs, false)
-        active.stop()
-        active.clearMediaItems()
-        active.volume = 1f
-
         standby.volume = nextVol
         standby.setAudioAttributes(musicAttrs, true)
         stage = Stage.IDLE
         android.util.Log.w("OpenWaves", "crossfade: seamless dual-deck swap into ${standby.currentMediaItem?.mediaMetadata?.title}")
+        // test 459 (Jarrod): flip activeDeck BEFORE stopping old deck so old deck's STATE_IDLE never triggers Announcer.hush() mid-announcement!
         onSwap(standby, active)
+        active.stop()
+        active.clearMediaItems()
+        active.volume = 1f
     }
 
     private fun cancel() {

@@ -1198,9 +1198,14 @@ object Announcer {
                     if (t.write(audio, i, n, AudioTrack.WRITE_BLOCKING) < 0) break
                     i += n
                 }
-                // let the last bit play out
-                val end = System.currentTimeMillis() + 1500
-                while (track === t && t.playbackHeadPosition < audio.size && System.currentTimeMillis() < end) kotlinx.coroutines.delay(50)
+                // test 459 (Jarrod): pad 220 ms of silence so Bluetooth / car AudioTrack pipelines flush the final syllable cleanly
+                val tailPad = rate / 5
+                if (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive != false && track === t) {
+                    t.write(FloatArray(tailPad), 0, tailPad, AudioTrack.WRITE_BLOCKING)
+                }
+                val targetFrames = audio.size + tailPad
+                val end = System.currentTimeMillis() + 1800
+                while (track === t && t.playbackHeadPosition < targetFrames && System.currentTimeMillis() < end) kotlinx.coroutines.delay(50)
                 // test 317: smooth fade-in into the next song
                 if (track === t) fadeDuck(1f, 1000)
             } catch (_: Exception) {
