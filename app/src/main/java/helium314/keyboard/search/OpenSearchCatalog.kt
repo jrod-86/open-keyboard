@@ -4,18 +4,24 @@ package helium314.keyboard.search
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -25,6 +31,15 @@ import java.util.concurrent.ConcurrentHashMap
 object OpenSearchCatalog {
     private const val UA = "OpenSearch/1.0 (Android; O-Board)"
     private const val OPDS_BASE = "https://library.kiwix.org/catalog/v2/entries"
+    internal const val MAX_OPDS_BYTES = 4 * 1024 * 1024
+
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
 
     data class FeaturedPack(
         val id: String,
@@ -230,39 +245,47 @@ object OpenSearchCatalog {
     suspend fun deleteModule(file: File): Boolean = withContext(Dispatchers.IO) {
         closeReader(file)
         File(file.path + ".part").delete()
+        File(file.path + ".part.meta").delete()
+        File(file.path + ".bak").delete()
         file.delete()
     }
 
     suspend fun importLocalZim(ctx: Context, uri: Uri): Result<InstalledModule> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val rawName = queryDisplayName(ctx, uri) ?: "imported_${System.currentTimeMillis()}.zim"
             val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 .let { if (it.endsWith(".zim", true)) it else "$it.zim" }
             val dest = File(modulesDir(ctx), safeName)
-            val tmp = File(modulesDir(ctx), "$safeName.part")
-            ctx.contentResolver.openInputStream(uri)?.use { ins ->
-                FileOutputStream(tmp).use { outs ->
-                    val buf = ByteArray(65536)
-                    while (true) {
-                        val n = ins.read(buf)
-                        if (n <= 0) break
-                        outs.write(buf, 0, n)
+            // Distinct ".import.tmp" suffix: never collides with the download
+            // manager's "$safeName.part" staging files.
+            val tmp = File(modulesDir(ctx), "$safeName.import.tmp")
+            try {
+                ctx.contentResolver.openInputStream(uri)?.use { ins ->
+                    FileOutputStream(tmp).use { outs ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            outs.write(buf, 0, n)
+                        }
                     }
-                }
-            } ?: error("Couldn't read that file")
+                } ?: error("Couldn't read that file")
 
-            // Verify valid ZIM header before replacing
-            val test = ZimReader.open(tmp)
-            if (test == null) {
-                tmp.delete()
-                error("That file isn't a valid .zim offline knowledge module")
-            }
-            test.close()
-            closeReader(dest)
-            if (dest.exists()) dest.delete()
-            if (!tmp.renameTo(dest)) {
-                tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
+                // Verify valid ZIM header before replacing
+                val test = ZimReader.open(tmp)
+                if (test == null) {
+                    error("That file isn't a valid .zim offline knowledge module")
+                }
+                test.close()
+                replaceModuleSafely(tmp, dest, null)
+            } catch (t: Throwable) {
+                // Clean up the temp file on ANY failure (cancel, IO error, bad header)
+                // and rethrow so runCatchingCancellable surfaces it. On the rare path
+                // where replaceModuleSafely already renamed tmp away, the delete is a
+                // harmless no-op.
+                runCatching { tmp.delete() }
+                throw t
             }
             val reader = getOrOpenReader(dest) ?: error("Couldn't open imported .zim file")
             InstalledModule(
@@ -278,7 +301,7 @@ object OpenSearchCatalog {
 
     /** Live search of the Kiwix OPDS library for any English .zim pack (skips huge video-only archives by default). */
     suspend fun searchKiwixCatalog(query: String, count: Int = 25): Result<List<CatalogPack>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val encoded = URLEncoder.encode(query.trim(), "UTF-8")
             val urlStr = "$OPDS_BASE?lang=eng&q=$encoded&count=$count"
             val xml = httpGetText(urlStr)
@@ -288,7 +311,7 @@ object OpenSearchCatalog {
 
     /** Resolves the freshest live .zim URL for a featured pack via OPDS, falling back to our verified direct URL. */
     suspend fun resolveFeaturedDownloadUrl(pack: FeaturedPack): String = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val hits = searchKiwixCatalog(pack.opdsQuery, count = 10).getOrNull().orEmpty()
             hits.firstOrNull { it.downloadUrl.contains(pack.preferredFilePrefix, ignoreCase = true) }?.downloadUrl
                 ?: hits.firstOrNull()?.downloadUrl
@@ -304,34 +327,103 @@ object OpenSearchCatalog {
         downloadUrl: String,
         localFileName: String,
         onProgress: (DownloadProgress) -> Unit,
+    ): Result<InstalledModule> = downloadPackToDir(
+        dir = modulesDir(ctx),
+        packId = packId,
+        title = title,
+        downloadUrl = downloadUrl,
+        localFileName = localFileName,
+        onProgress = onProgress,
+    )
+
+    internal suspend fun downloadPackToDir(
+        dir: File,
+        packId: String,
+        title: String,
+        downloadUrl: String,
+        localFileName: String,
+        onProgress: (DownloadProgress) -> Unit,
     ): Result<InstalledModule> = withContext(Dispatchers.IO) {
-        val dir = modulesDir(ctx)
+        dir.mkdirs()
         val safeName = localFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
             .let { if (it.endsWith(".zim", true)) it else "$it.zim" }
         val dest = File(dir, safeName)
         val part = File(dir, "$safeName.part")
+        val partMeta = File(dir, "$safeName.part.meta")
 
-        runCatching {
-            var existing = if (part.exists()) part.length() else 0L
-            val conn = openFollowingRedirects(downloadUrl, existing)
+        runCatchingCancellable {
+            var existing = 0L
+            var savedEtag: String? = null
+            if (part.exists() && part.length() > 0L) {
+                val metaLines = runCatching { partMeta.readLines(Charsets.UTF_8) }.getOrNull()
+                val savedUrl = metaLines?.getOrNull(0)?.trim()
+                if (savedUrl == downloadUrl) {
+                    existing = part.length()
+                    savedEtag = metaLines.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+                } else {
+                    // URL changed (e.g. newer monthly ZIM) or metadata missing: wipe stale .part
+                    // so we never stitch bytes from two different archive versions together.
+                    part.delete()
+                    partMeta.delete()
+                }
+            }
+
+            var conn = openFollowingRedirects(downloadUrl, existing, savedEtag)
+            // Bail out BEFORE inspecting the response or touching .part/.part.meta if
+            // the job was cancelled while redirects were being followed.
+            currentCoroutineContext().ensureActive()
+            // Immutable capture: the hook must disconnect exactly the connection it was
+            // registered for, never a later reassigned `conn`.
+            val activeConn = conn
+            var cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) runCatching { activeConn.disconnect() }
+            }
             try {
-                val code = conn.responseCode
+                var code = conn.responseCode
+                if (code == 416 && existing > 0L) {
+                    // Range not satisfiable: stale/oversized .part — reset cleanly and retry once.
+                    cancelHook?.dispose()
+                    conn.disconnect()
+                    part.delete()
+                    partMeta.delete()
+                    existing = 0L
+                    savedEtag = null
+                    conn = openFollowingRedirects(downloadUrl, 0L, null)
+                    currentCoroutineContext().ensureActive()
+                    val retryConn = conn
+                    cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                        if (cause is CancellationException) runCatching { retryConn.disconnect() }
+                    }
+                    code = conn.responseCode
+                }
+
                 val resuming = (code == 206 && existing > 0L)
                 if (!resuming && code !in 200..299) {
                     error("Server returned HTTP $code")
                 }
                 if (!resuming) {
                     existing = 0L
+                    // A fresh (non-resuming) response invalidates the saved ETag: if this
+                    // response carries no ETag of its own, the stale old ETag must NOT be
+                    // written back to .part.meta, or a later Range request would be
+                    // falsely validated against bytes we no longer have.
+                    savedEtag = null
                     if (part.exists()) part.delete()
                 }
+                val etag = conn.getHeaderField("ETag")?.trim().orEmpty()
+                runCatching {
+                    val effectiveEtag = etag.ifBlank { savedEtag.orEmpty() }
+                    partMeta.writeText("$downloadUrl\n$effectiveEtag\n", Charsets.UTF_8)
+                }
+
                 val contentLen = conn.contentLengthLong
-                val totalBytes = if (contentLen > 0) existing + contentLen else -1L
+                val totalBytes = if (contentLen > 0L) existing + contentLen else -1L
                 onProgress(DownloadProgress(packId, title, existing, totalBytes))
 
+                var downloaded = existing
                 conn.inputStream.use { ins ->
                     FileOutputStream(part, resuming).use { outs ->
                         val buf = ByteArray(65536)
-                        var downloaded = existing
                         var lastReport = 0L
                         while (true) {
                             currentCoroutineContext().ensureActive()
@@ -346,10 +438,21 @@ object OpenSearchCatalog {
                             }
                         }
                         outs.flush()
-                        onProgress(DownloadProgress(packId, title, downloaded, totalBytes.coerceAtLeast(downloaded)))
                     }
                 }
+                currentCoroutineContext().ensureActive()
+                if (totalBytes > 0L && downloaded != totalBytes) {
+                    // Keep .part + .part.meta intact so the user can resume cleanly.
+                    throw IOException(
+                        "Download ended early (${formatSize(downloaded)} / ${formatSize(totalBytes)}) — tap Download to resume",
+                    )
+                }
+                onProgress(DownloadProgress(packId, title, downloaded, totalBytes.coerceAtLeast(downloaded)))
+            } catch (io: IOException) {
+                currentCoroutineContext().ensureActive()
+                throw io
             } finally {
+                cancelHook?.dispose()
                 conn.disconnect()
             }
 
@@ -357,16 +460,12 @@ object OpenSearchCatalog {
             val check = ZimReader.open(part)
             if (check == null) {
                 part.delete()
+                partMeta.delete()
                 error("Downloaded file was incomplete or not a valid .zim archive")
             }
             check.close()
 
-            closeReader(dest)
-            if (dest.exists()) dest.delete()
-            if (!part.renameTo(dest)) {
-                part.copyTo(dest, overwrite = true)
-                part.delete()
-            }
+            replaceModuleSafely(part, dest, partMeta)
             val reader = getOrOpenReader(dest) ?: error("Couldn't open downloaded module")
             InstalledModule(
                 file = dest,
@@ -379,16 +478,54 @@ object OpenSearchCatalog {
         }
     }
 
-    private fun openFollowingRedirects(urlStr: String, resumeFrom: Long): HttpURLConnection {
+    internal fun replaceModuleSafely(part: File, dest: File, partMeta: File?) {
+        closeReader(dest)
+        val backup = File(dest.path + ".bak")
+        if (backup.exists()) backup.delete()
+        val backedUp = dest.exists() && dest.renameTo(backup)
+        try {
+            if (dest.exists() && !dest.delete()) {
+                throw IOException("Couldn't replace existing pack ${dest.name}")
+            }
+            if (!part.renameTo(dest)) {
+                part.copyTo(dest, overwrite = true)
+                part.delete()
+            }
+            if (backup.exists()) backup.delete()
+            partMeta?.delete()
+        } catch (t: Throwable) {
+            if (backedUp && backup.exists()) {
+                // Delete any partial copy of dest FIRST so the restore never collides
+                // with a half-written file (e.g. copyTo failed mid-way), then put the
+                // backup back in place.
+                if (dest.exists()) dest.delete()
+                backup.renameTo(dest)
+            }
+            throw t
+        }
+        // dest is installed: close any stale reader that a concurrent search may have
+        // re-opened on the old file during the swap, before returning.
+        closeReader(dest)
+    }
+
+    private suspend fun openFollowingRedirects(urlStr: String, resumeFrom: Long, ifRangeEtag: String? = null): HttpURLConnection {
         var current = urlStr
         var redirects = 0
         while (redirects < 6) {
+            // Cancellation check per hop: a long redirect chain on a cancelled job must
+            // bail out promptly instead of opening every remaining connection.
+            currentCoroutineContext().ensureActive()
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20_000
                 readTimeout = 30_000
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", UA)
-                if (resumeFrom > 0L) setRequestProperty("Range", "bytes=$resumeFrom-")
+                if (resumeFrom > 0L) {
+                    setRequestProperty("Range", "bytes=$resumeFrom-")
+                    if (!ifRangeEtag.isNullOrBlank()) {
+                        setRequestProperty("If-Range", ifRangeEtag)
+                    }
+                }
             }
             val code = conn.responseCode
             if (code in 301..303 || code == 307 || code == 308) {
@@ -404,17 +541,33 @@ object OpenSearchCatalog {
         error("Too many redirects")
     }
 
-    private fun httpGetText(urlStr: String): String {
+    private suspend fun httpGetText(urlStr: String): String {
         val conn = openFollowingRedirects(urlStr, 0L)
         return try {
             if (conn.responseCode !in 200..299) error("HTTP ${conn.responseCode}")
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            conn.inputStream.use { readTextBounded(it, MAX_OPDS_BYTES) }
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun parseOpdsEntries(xml: String): List<CatalogPack> {
+    internal fun readTextBounded(ins: InputStream, maxBytes: Int): String {
+        val baos = ByteArrayOutputStream(minOf(maxBytes, 16384))
+        val buf = ByteArray(16384)
+        var total = 0
+        while (true) {
+            val n = ins.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IOException("Response exceeded $maxBytes-byte safety limit")
+            }
+            baos.write(buf, 0, n)
+        }
+        return baos.toString(Charsets.UTF_8.name())
+    }
+
+    internal fun parseOpdsEntries(xml: String): List<CatalogPack> {
         val out = ArrayList<CatalogPack>()
         val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = false }
         val parser = factory.newPullParser()
@@ -493,14 +646,14 @@ object OpenSearchCatalog {
 
     fun formatSize(bytes: Long): String = when {
         bytes <= 0L -> "—"
-        bytes >= 1_000_000_000L -> "%.2f GB".format(bytes / 1e9)
-        bytes >= 1_000_000L -> "%.1f MB".format(bytes / 1e6)
+        bytes >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", bytes / 1e9)
+        bytes >= 1_000_000L -> String.format(Locale.US, "%.1f MB", bytes / 1e6)
         bytes >= 1_000L -> "${bytes / 1000} KB"
         else -> "$bytes B"
     }
 
     fun formatCount(n: Int): String = when {
-        n >= 1_000_000 -> "%.1fM".format(n / 1e6)
+        n >= 1_000_000 -> String.format(Locale.US, "%.1fM", n / 1e6)
         n >= 1_000 -> "${n / 1000}k"
         else -> "$n"
     }

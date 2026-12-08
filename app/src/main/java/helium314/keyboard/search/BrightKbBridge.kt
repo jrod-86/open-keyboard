@@ -2,12 +2,14 @@
 package helium314.keyboard.search
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 /**
  * Open Search (test 455): BrightKB Live Module Tracker + optional LAN/Local BrightKB Bridge.
@@ -24,6 +26,15 @@ object BrightKbBridge {
     private const val KEY_RECENT_QUERIES = "recent_queries"
     private const val VERSIONS_URL = "https://brightkb.com/files/versions.json"
     private const val UA = "OpenSearch/1.0 (Android; O-Board)"
+    internal const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
 
     data class BrightKbModuleInfo(
         val id: String,
@@ -74,7 +85,7 @@ object BrightKbBridge {
 
     /** Fetches live BrightKB releases from brightkb.com/files/versions.json. */
     suspend fun fetchLiveCatalog(): Result<BrightKbFeed> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val conn = (URL(VERSIONS_URL).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 10_000
                 readTimeout = 12_000
@@ -82,62 +93,66 @@ object BrightKbBridge {
             }
             val body = try {
                 if (conn.responseCode !in 200..299) error("HTTP ${conn.responseCode}")
-                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                conn.inputStream.use { OpenSearchCatalog.readTextBounded(it, MAX_RESPONSE_BYTES) }
             } finally {
                 conn.disconnect()
             }
-            val root = JSONObject(body)
-            val engineVer = root.optJSONObject("engine")?.optString("version").orEmpty()
-                .ifBlank { root.optString("version", "") }
-            val modulesOut = ArrayList<BrightKbModuleInfo>()
+            parseFeedJson(body)
+        }
+    }
 
-            val modsObj = root.optJSONObject("modules")
-            if (modsObj != null) {
-                val keys = modsObj.keys()
-                while (keys.hasNext()) {
-                    val key = keys.next()
-                    val m = modsObj.optJSONObject(key) ?: continue
+    internal fun parseFeedJson(body: String): BrightKbFeed {
+        val root = JSONObject(body)
+        val engineVer = root.optJSONObject("engine")?.optString("version").orEmpty()
+            .ifBlank { root.optString("version", "") }
+        val modulesOut = ArrayList<BrightKbModuleInfo>()
+
+        val modsObj = root.optJSONObject("modules")
+        if (modsObj != null) {
+            val keys = modsObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val m = modsObj.optJSONObject(key) ?: continue
+                val sizeBytes = m.optLong("size", 0L)
+                val sizeMb = m.optDouble("size_mb", 0.0)
+                val sizeStr = when {
+                    sizeBytes > 0L -> OpenSearchCatalog.formatSize(sizeBytes)
+                    sizeMb > 0.0 -> String.format(Locale.US, "%.0f MB", sizeMb)
+                    else -> m.optString("size_label", "")
+                }
+                modulesOut += BrightKbModuleInfo(
+                    id = key,
+                    name = m.optString("name", key.replace('-', ' ').replaceFirstChar { it.uppercaseChar() }),
+                    version = m.optString("version", ""),
+                    sizeLabel = sizeStr,
+                    description = m.optString("description", ""),
+                    fileUrl = m.optString("url", m.optString("file", "")),
+                )
+            }
+        } else {
+            val modsArr = root.optJSONArray("modules")
+            if (modsArr != null) {
+                for (i in 0 until modsArr.length()) {
+                    val m = modsArr.optJSONObject(i) ?: continue
+                    val key = m.optString("id", m.optString("name", "mod_$i"))
                     val sizeBytes = m.optLong("size", 0L)
-                    val sizeMb = m.optDouble("size_mb", 0.0)
-                    val sizeStr = when {
-                        sizeBytes > 0L -> OpenSearchCatalog.formatSize(sizeBytes)
-                        sizeMb > 0.0 -> "%.0f MB".format(sizeMb)
-                        else -> m.optString("size_label", "")
-                    }
                     modulesOut += BrightKbModuleInfo(
                         id = key,
-                        name = m.optString("name", key.replace('-', ' ').replaceFirstChar { it.uppercaseChar() }),
+                        name = m.optString("name", key),
                         version = m.optString("version", ""),
-                        sizeLabel = sizeStr,
+                        sizeLabel = if (sizeBytes > 0L) OpenSearchCatalog.formatSize(sizeBytes) else "",
                         description = m.optString("description", ""),
-                        fileUrl = m.optString("url", m.optString("file", "")),
+                        fileUrl = m.optString("url", ""),
                     )
                 }
-            } else {
-                val modsArr = root.optJSONArray("modules")
-                if (modsArr != null) {
-                    for (i in 0 until modsArr.length()) {
-                        val m = modsArr.optJSONObject(i) ?: continue
-                        val key = m.optString("id", m.optString("name", "mod_$i"))
-                        val sizeBytes = m.optLong("size", 0L)
-                        modulesOut += BrightKbModuleInfo(
-                            id = key,
-                            name = m.optString("name", key),
-                            version = m.optString("version", ""),
-                            sizeLabel = if (sizeBytes > 0L) OpenSearchCatalog.formatSize(sizeBytes) else "",
-                            description = m.optString("description", ""),
-                            fileUrl = m.optString("url", ""),
-                        )
-                    }
-                }
             }
-            BrightKbFeed(engineVersion = engineVer, modules = modulesOut)
         }
+        return BrightKbFeed(engineVersion = engineVer, modules = modulesOut)
     }
 
     /** Checks whether a user-configured BrightKB server (:27495 OpenAI API) is reachable on LAN. */
     suspend fun testConnection(baseUrl: String): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val clean = normalizeBaseUrl(baseUrl)
             val conn = (URL("$clean/v1/models").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 5_000
@@ -146,7 +161,7 @@ object BrightKbBridge {
             }
             try {
                 if (conn.responseCode !in 200..299) error("Server replied HTTP ${conn.responseCode}")
-                val txt = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val txt = conn.inputStream.use { OpenSearchCatalog.readTextBounded(it, MAX_RESPONSE_BYTES) }
                 val count = runCatching { JSONObject(txt).optJSONArray("data")?.length() ?: 0 }.getOrDefault(0)
                 if (count > 0) "Connected ($count BrightKB model${if (count == 1) "" else "s"} ready)"
                 else "Connected to BrightKB server"
@@ -158,7 +173,7 @@ object BrightKbBridge {
 
     /** Queries the connected BrightKB server via its built-in OpenAI-compatible /v1/chat/completions endpoint. */
     suspend fun queryServer(baseUrl: String, query: String): Result<BrightKbAnswer> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val clean = normalizeBaseUrl(baseUrl)
             val payload = JSONObject().apply {
                 put("model", "brightkb")
@@ -183,7 +198,7 @@ object BrightKbBridge {
                 conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val body = stream?.use { OpenSearchCatalog.readTextBounded(it, MAX_RESPONSE_BYTES) }.orEmpty()
                 if (code !in 200..299) error("BrightKB HTTP $code: ${body.take(120)}")
                 body
             } finally {
@@ -203,7 +218,7 @@ object BrightKbBridge {
         }
     }
 
-    private fun normalizeBaseUrl(raw: String): String {
+    internal fun normalizeBaseUrl(raw: String): String {
         val t = raw.trim().trimEnd('/')
         require(t.isNotBlank()) { "Enter a BrightKB server URL first (e.g. http://192.168.1.50:27495)" }
         return if (t.startsWith("http://", true) || t.startsWith("https://", true)) t else "http://$t"

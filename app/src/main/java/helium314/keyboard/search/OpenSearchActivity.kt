@@ -57,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,6 +66,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -135,26 +139,35 @@ class OpenSearchActivity : ComponentActivity() {
     }
 }
 
-private fun sendToOpenRead(ctx: Context, title: String, bodyText: String) {
-    val cleanTitle = title.trim().ifBlank { "Open Search Article" }
+internal fun sanitizeReaderFileName(title: String): String =
+    title.trim()
         .replace(Regex("[\\\\/:*?\"<>|\\r\\n]+"), " ")
-        .trim()
+        .replace(Regex("\\s+"), " ")
+        .trim(' ', '.')
         .take(72)
+        .trim(' ', '.')
+        .ifBlank { "Open Search Article" }
+
+private suspend fun sendToOpenRead(ctx: Context, title: String, bodyText: String) {
+    val cleanTitle = sanitizeReaderFileName(title)
     val cleanBody = bodyText.trim()
     if (cleanBody.isBlank()) {
         Toast.makeText(ctx, "Nothing to read in this article", Toast.LENGTH_SHORT).show()
         return
     }
-    runCatching {
-        val dir = File(ctx.cacheDir, "open_search_reader").apply { mkdirs() }
-        val outFile = File(dir, "$cleanTitle.txt")
-        outFile.writeText(cleanBody, Charsets.UTF_8)
+    try {
+        val outFile = withContext(Dispatchers.IO) {
+            val dir = File(ctx.cacheDir, "open_search_reader").apply { mkdirs() }
+            File(dir, "$cleanTitle.txt").apply { writeText(cleanBody, Charsets.UTF_8) }
+        }
         val intent = Intent(ctx, BookReaderActivity::class.java)
             .putExtra(BookReaderActivity.EXTRA_FILE_PATH, outFile.absolutePath)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         ctx.startActivity(intent)
-    }.onFailure {
-        Toast.makeText(ctx, "Couldn't open Open Read: ${it.message}", Toast.LENGTH_LONG).show()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Toast.makeText(ctx, "Couldn't open Open Read: ${t.message}", Toast.LENGTH_LONG).show()
     }
 }
 
@@ -203,15 +216,20 @@ private fun OpenSearchScreen() {
     var aiResult by remember { mutableStateOf<OpenSearchAi.AiAnswerResult?>(null) }
     var aiError by remember { mutableStateOf<String?>(null) }
     var aiJob by remember { mutableStateOf<Job?>(null) }
+    var aiToken by remember { mutableIntStateOf(0) }
 
     // Article reader stack (supports internal offline wiki links + Back navigation!)
     val articleStack = remember { mutableStateListOf<ZimReader.ArticleContent>() }
     var loadingArticle by remember { mutableStateOf(false) }
+    var articleLoadJob by remember { mutableStateOf<Job?>(null) }
+    var articleLoadToken by remember { mutableIntStateOf(0) }
 
     // Download manager state (active download + sequential queue so other packs stay bright & clickable!)
     var activeDownload by remember { mutableStateOf<OpenSearchCatalog.DownloadProgress?>(null) }
+    var importingZim by remember { mutableStateOf(false) }
     val downloadQueue = remember { mutableStateListOf<QueuedDownload>() }
     var downloadJob by remember { mutableStateOf<Job?>(null) }
+    var downloadToken by remember { mutableIntStateOf(0) }
     var pendingDelete by remember { mutableStateOf<OpenSearchCatalog.InstalledModule?>(null) }
 
     // Live Kiwix catalog search state
@@ -229,6 +247,21 @@ private fun OpenSearchScreen() {
     var brightKbAnswer by remember { mutableStateOf<BrightKbBridge.BrightKbAnswer?>(null) }
     var brightKbAsking by remember { mutableStateOf(false) }
     var brightKbAskError by remember { mutableStateOf<String?>(null) }
+    var brightKbJob by remember { mutableStateOf<Job?>(null) }
+    var brightKbToken by remember { mutableIntStateOf(0) }
+
+    // Refresh Qwen model readiness immediately when returning from model download
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                quickReady = OpenSearchAi.isModelReady(ctx, OpenSearchAi.AiMode.QUICK)
+                betterReady = OpenSearchAi.isModelReady(ctx, OpenSearchAi.AiMode.BETTER)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     fun refreshInstalled() {
         scope.launch {
@@ -257,10 +290,14 @@ private fun OpenSearchScreen() {
         if (tab == 1 && brightKbFeed == null && !brightKbLoadingFeed) {
             brightKbLoadingFeed = true
             brightKbFeedError = null
-            BrightKbBridge.fetchLiveCatalog()
-                .onSuccess { brightKbFeed = it }
-                .onFailure { brightKbFeedError = it.message ?: "Offline — connect to check BrightKB updates" }
-            brightKbLoadingFeed = false
+            try {
+                BrightKbBridge.fetchLiveCatalog()
+                    .onSuccess { brightKbFeed = it }
+                    .onFailure { brightKbFeedError = it.message ?: "Offline — connect to check BrightKB updates" }
+            } finally {
+                // Cancellation-safe: leaving the tab mid-fetch must never freeze the flag true.
+                brightKbLoadingFeed = false
+            }
         }
     }
 
@@ -287,8 +324,12 @@ private fun OpenSearchScreen() {
     fun runNextQueuedDownload() {
         if (downloadJob?.isActive == true || downloadQueue.isEmpty()) return
         val next = downloadQueue.removeAt(0)
+        val myToken = ++downloadToken
+        // Set activeDownload SYNCHRONOUSLY (before the coroutine starts) so a rapid
+        // double-tap on the same pack sees activeDownload?.packId == packId immediately
+        // in startDownload and cannot enqueue a duplicate.
+        activeDownload = OpenSearchCatalog.DownloadProgress(next.packId, next.title, 0L, -1L)
         downloadJob = scope.launch {
-            activeDownload = OpenSearchCatalog.DownloadProgress(next.packId, next.title, 0L, -1L)
             try {
                 val resolvedUrl = next.urlResolver()
                 val res = OpenSearchCatalog.downloadPack(
@@ -297,21 +338,27 @@ private fun OpenSearchScreen() {
                     title = next.title,
                     downloadUrl = resolvedUrl,
                     localFileName = next.localFileName,
-                    onProgress = { prog -> activeDownload = prog },
+                    onProgress = { prog ->
+                        scope.launch {
+                            if (downloadToken == myToken) activeDownload = prog
+                        }
+                    },
                 )
-                res.onSuccess { mod ->
-                    Toast.makeText(ctx, "Installed ${mod.title} (${OpenSearchCatalog.formatCount(mod.articleCount)} articles)", Toast.LENGTH_LONG).show()
-                    refreshInstalled()
-                }.onFailure { err ->
-                    if (err !is CancellationException) {
+                if (downloadToken == myToken) {
+                    res.onSuccess { mod ->
+                        Toast.makeText(ctx, "Installed ${mod.title} (${OpenSearchCatalog.formatCount(mod.articleCount)} articles)", Toast.LENGTH_LONG).show()
+                        refreshInstalled()
+                    }.onFailure { err ->
                         Toast.makeText(ctx, "Download failed: ${err.message}", Toast.LENGTH_LONG).show()
                     }
                 }
             } finally {
-                activeDownload = null
-                downloadJob = null
-                if (downloadQueue.isNotEmpty()) {
-                    runNextQueuedDownload()
+                if (downloadToken == myToken) {
+                    activeDownload = null
+                    downloadJob = null
+                    if (downloadQueue.isNotEmpty()) {
+                        runNextQueuedDownload()
+                    }
                 }
             }
         }
@@ -330,6 +377,9 @@ private fun OpenSearchScreen() {
     }
 
     fun cancelActiveDownload() {
+        // Bump token BEFORE cancelling so the cancelled job's finally block and any
+        // in-flight progress callbacks become no-ops and cannot wipe the next queued job.
+        downloadToken++
         downloadJob?.cancel()
         downloadJob = null
         activeDownload = null
@@ -349,32 +399,46 @@ private fun OpenSearchScreen() {
             BrightKbBridge.addRecentQuery(ctx, query.trim())
             recentQueries = BrightKbBridge.getRecentQueries(ctx)
         }
-        scope.launch {
+        val myToken = ++articleLoadToken
+        articleLoadJob?.cancel()
+        articleLoadJob = scope.launch {
             loadingArticle = true
-            val content = withContext(Dispatchers.IO) {
-                OpenSearchCatalog.getOrOpenReader(hit.moduleFile)?.readArticle(hit.entryIndex)
-            }
-            loadingArticle = false
-            if (content != null) {
-                articleStack.add(content)
-            } else {
-                Toast.makeText(ctx, "Couldn't open that article", Toast.LENGTH_SHORT).show()
+            try {
+                val content = withContext(Dispatchers.IO) {
+                    OpenSearchCatalog.getOrOpenReader(hit.moduleFile)?.readArticle(hit.entryIndex)
+                }
+                if (articleLoadToken == myToken) {
+                    if (content != null) {
+                        articleStack.add(content)
+                    } else {
+                        Toast.makeText(ctx, "Couldn't open that article", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } finally {
+                if (articleLoadToken == myToken) loadingArticle = false
             }
         }
     }
 
     fun openInternalLink(current: ZimReader.ArticleContent, link: ZimReader.ArticleLink) {
-        scope.launch {
+        val myToken = ++articleLoadToken
+        articleLoadJob?.cancel()
+        articleLoadJob = scope.launch {
             loadingArticle = true
-            val next = withContext(Dispatchers.IO) {
-                OpenSearchCatalog.getOrOpenReader(current.moduleFile)
-                    ?.readArticleByHref(current.url, current.namespace, link.targetUrl)
-            }
-            loadingArticle = false
-            if (next != null) {
-                articleStack.add(next)
-            } else {
-                Toast.makeText(ctx, "Linked article isn't included in this compact pack", Toast.LENGTH_SHORT).show()
+            try {
+                val next = withContext(Dispatchers.IO) {
+                    OpenSearchCatalog.getOrOpenReader(current.moduleFile)
+                        ?.readArticleByHref(current.url, current.namespace, link.targetUrl)
+                }
+                if (articleLoadToken == myToken) {
+                    if (next != null) {
+                        articleStack.add(next)
+                    } else {
+                        Toast.makeText(ctx, "Linked article isn't included in this compact pack", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } finally {
+                if (articleLoadToken == myToken) loadingArticle = false
             }
         }
     }
@@ -387,6 +451,7 @@ private fun OpenSearchScreen() {
         keyboard?.hide()
         BrightKbBridge.addRecentQuery(ctx, cleanQ)
         recentQueries = BrightKbBridge.getRecentQueries(ctx)
+        val myToken = ++aiToken
         aiJob?.cancel()
         aiJob = scope.launch {
             aiRunning = true
@@ -395,36 +460,48 @@ private fun OpenSearchScreen() {
             aiTopics = emptyList()
             aiResult = null
             aiError = null
-            val filterFile = selectedModulePath?.let { File(it) }
-            val res = OpenSearchAi.runSmartSearch(
-                ctx = ctx,
-                mode = targetMode,
-                question = cleanQ,
-                filterFile = filterFile,
-                onStage = { stage -> aiStage = stage },
-                onTopicsReady = { topics, expandedHits ->
-                    aiTopics = topics
-                    if (expandedHits.isNotEmpty()) {
-                        searchHits = expandedHits
+            try {
+                val filterFile = selectedModulePath?.let { File(it) }
+                val res = OpenSearchAi.runSmartSearch(
+                    ctx = ctx,
+                    mode = targetMode,
+                    question = cleanQ,
+                    filterFile = filterFile,
+                    onStage = { stage ->
+                        scope.launch { if (aiToken == myToken) aiStage = stage }
+                    },
+                    onTopicsReady = { topics, expandedHits ->
+                        scope.launch {
+                            if (aiToken == myToken) {
+                                aiTopics = topics
+                                if (expandedHits.isNotEmpty()) searchHits = expandedHits
+                            }
+                        }
+                    },
+                    onStreamText = { partial ->
+                        scope.launch { if (aiToken == myToken) aiStreamText = partial }
+                    },
+                )
+                if (aiToken == myToken) {
+                    res.onSuccess { ans ->
+                        aiResult = ans
+                        aiStreamText = ans.answerText
+                        if (ans.expandedHits.isNotEmpty()) searchHits = ans.expandedHits
+                    }.onFailure { err ->
+                        aiError = err.message ?: "Local AI search failed"
                     }
-                },
-                onStreamText = { partial -> aiStreamText = partial },
-            )
-            res.onSuccess { ans ->
-                aiResult = ans
-                aiStreamText = ans.answerText
-                if (ans.expandedHits.isNotEmpty()) searchHits = ans.expandedHits
-            }.onFailure { err ->
-                if (err !is CancellationException) {
-                    aiError = err.message ?: "Local AI search failed"
+                }
+            } finally {
+                if (aiToken == myToken) {
+                    aiRunning = false
+                    aiStage = ""
                 }
             }
-            aiRunning = false
-            aiStage = ""
         }
     }
 
     fun stopLocalAiSearch() {
+        aiToken++
         aiJob?.cancel()
         aiJob = null
         aiRunning = false
@@ -438,28 +515,38 @@ private fun OpenSearchScreen() {
         keyboard?.hide()
         BrightKbBridge.addRecentQuery(ctx, q)
         recentQueries = BrightKbBridge.getRecentQueries(ctx)
-        scope.launch {
+        val myToken = ++brightKbToken
+        brightKbJob?.cancel()
+        brightKbJob = scope.launch {
             brightKbAsking = true
             brightKbAskError = null
-            BrightKbBridge.queryServer(url, q)
-                .onSuccess { brightKbAnswer = it }
-                .onFailure { brightKbAskError = it.message ?: "Couldn't reach BrightKB server" }
-            brightKbAsking = false
+            try {
+                val res = BrightKbBridge.queryServer(url, q)
+                if (brightKbToken == myToken) {
+                    res.onSuccess { brightKbAnswer = it }
+                        .onFailure { brightKbAskError = it.message ?: "Couldn't reach BrightKB server" }
+                }
+            } finally {
+                if (brightKbToken == myToken) brightKbAsking = false
+            }
         }
     }
 
-    // Local .zim file picker
+    // Local .zim file picker (kept separate from activeDownload so imports never clobber downloads)
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            activeDownload = OpenSearchCatalog.DownloadProgress("import", "Importing local .zim file…", 0L, -1L)
-            val res = OpenSearchCatalog.importLocalZim(ctx, uri)
-            activeDownload = null
-            res.onSuccess { mod ->
-                Toast.makeText(ctx, "Imported ${mod.title}", Toast.LENGTH_LONG).show()
-                refreshInstalled()
-            }.onFailure { err ->
-                Toast.makeText(ctx, err.message ?: "Couldn't import .zim file", Toast.LENGTH_LONG).show()
+            importingZim = true
+            try {
+                val res = OpenSearchCatalog.importLocalZim(ctx, uri)
+                res.onSuccess { mod ->
+                    Toast.makeText(ctx, "Imported ${mod.title}", Toast.LENGTH_LONG).show()
+                    refreshInstalled()
+                }.onFailure { err ->
+                    Toast.makeText(ctx, err.message ?: "Couldn't import .zim file", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                importingZim = false
             }
         }
     }
@@ -477,7 +564,9 @@ private fun OpenSearchScreen() {
             canGoBackInHistory = articleStack.size > 1,
             onBack = { articleStack.removeAt(articleStack.lastIndex) },
             onCloseAll = { articleStack.clear() },
-            onSendToOpenRead = { sendToOpenRead(ctx, currentArticle.title, currentArticle.plainTextForReader) },
+            onSendToOpenRead = {
+                scope.launch { sendToOpenRead(ctx, currentArticle.title, currentArticle.plainTextForReader) }
+            },
             onCopy = { copyToClipboard(ctx, currentArticle.title, currentArticle.plainTextForReader) },
             onOpenLink = { link -> openInternalLink(currentArticle, link) },
         )
@@ -564,6 +653,22 @@ private fun OpenSearchScreen() {
                 onCancel = { cancelActiveDownload() },
             )
         }
+        if (importingZim) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(CardElevated)
+                    .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = CrimsonAccent, strokeWidth = 2.dp)
+                Text("Importing local .zim file…", color = InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            }
+        }
 
         Spacer(Modifier.height(10.dp))
 
@@ -580,6 +685,12 @@ private fun OpenSearchScreen() {
                         aiError = null
                         brightKbAnswer = null
                         brightKbAskError = null
+                        // Also cancel any in-flight BrightKB request so a late answer
+                        // cannot land after the query was cleared.
+                        brightKbToken++
+                        brightKbJob?.cancel()
+                        brightKbJob = null
+                        brightKbAsking = false
                     }
                 },
                 onSubmitSearch = {
@@ -626,7 +737,7 @@ private fun OpenSearchScreen() {
                     }
                 },
                 onSendAiToOpenRead = { qTitle, answerBody ->
-                    sendToOpenRead(ctx, qTitle, "$qTitle\n\n$answerBody")
+                    scope.launch { sendToOpenRead(ctx, qTitle, "$qTitle\n\n$answerBody") }
                 },
                 onCopyAiAnswer = { qTitle, answerBody -> copyToClipboard(ctx, qTitle, answerBody) },
                 installedModules = installedModules,
@@ -644,7 +755,7 @@ private fun OpenSearchScreen() {
                 brightKbAskError = brightKbAskError,
                 onAskBrightKb = { askBrightKb(query) },
                 onSendBrightKbToOpenRead = { ans ->
-                    sendToOpenRead(ctx, ans.query, "${ans.query}\n\n${ans.answerText}")
+                    scope.launch { sendToOpenRead(ctx, ans.query, "${ans.query}\n\n${ans.answerText}") }
                 },
                 onCopyBrightKb = { ans -> copyToClipboard(ctx, ans.query, ans.answerText) },
                 onOpenHit = { openArticleFromHit(it) },
@@ -687,10 +798,14 @@ private fun OpenSearchScreen() {
                         scope.launch {
                             catalogSearching = true
                             catalogError = null
-                            OpenSearchCatalog.searchKiwixCatalog(q)
-                                .onSuccess { catalogResults = it }
-                                .onFailure { catalogError = it.message ?: "Couldn't reach Kiwix library" }
-                            catalogSearching = false
+                            try {
+                                OpenSearchCatalog.searchKiwixCatalog(q)
+                                    .onSuccess { catalogResults = it }
+                                    .onFailure { catalogError = it.message ?: "Couldn't reach Kiwix library" }
+                            } finally {
+                                // Cancellation-safe: a cancelled search must never freeze the spinner.
+                                catalogSearching = false
+                            }
                         }
                     }
                 },
@@ -709,10 +824,14 @@ private fun OpenSearchScreen() {
                     scope.launch {
                         brightKbLoadingFeed = true
                         brightKbFeedError = null
-                        BrightKbBridge.fetchLiveCatalog()
-                            .onSuccess { brightKbFeed = it }
-                            .onFailure { brightKbFeedError = it.message ?: "Offline" }
-                        brightKbLoadingFeed = false
+                        try {
+                            BrightKbBridge.fetchLiveCatalog()
+                                .onSuccess { brightKbFeed = it }
+                                .onFailure { brightKbFeedError = it.message ?: "Offline" }
+                        } finally {
+                            // Cancellation-safe: a cancelled refresh must never freeze the flag true.
+                            brightKbLoadingFeed = false
+                        }
                     }
                 },
                 brightKbServerUrl = brightKbServerUrl,
@@ -1853,7 +1972,7 @@ private fun ModulesTabContent(
         // 2. Curated Featured Offline Packs
         item(key = "sec_featured") {
             Spacer(Modifier.height(4.dp))
-            Text("FEATURED OFFLINE PACKS (FREE · OPEN SOURCE)", color = InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text("FEATURED OFFLINE PACKS (FREE · OFFLINE)", color = InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         }
 
         items(OpenSearchCatalog.featuredPacks, key = { "feat_${it.id}" }) { pack ->

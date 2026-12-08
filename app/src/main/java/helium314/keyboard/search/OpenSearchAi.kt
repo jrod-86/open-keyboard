@@ -4,6 +4,7 @@ package helium314.keyboard.search
 import android.content.Context
 import helium314.keyboard.latin.WriterClient
 import helium314.keyboard.latin.WritingTools
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -84,20 +85,24 @@ object OpenSearchAi {
             return Result.failure(IllegalStateException("${m.label} (${m.sizeText}) isn't downloaded yet"))
         }
 
-        return runCatching {
+        return try {
             // Stage 1: Ask Qwen to translate the natural question into 6 crisp lookup topics
             onStage("Understanding your question…")
             val planSystem = "You are an offline encyclopedia search planner. Output ONLY 6 short Wikipedia, medical, or survival handbook article titles (1 to 3 words each), separated by commas. No numbering, no bullets, no explanations."
             val planPrompt = "Question: $cleanQ\nTopics:"
-            val rawTopics = runCatching {
+            val rawTopics = try {
                 WriterClient.ask(
                     ctx = ctx,
                     system = planSystem,
                     prompt = planPrompt,
                     maxTokens = 64,
                     modelId = modelId,
-                )
-            }.getOrNull().orEmpty()
+                ).orEmpty()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                ""
+            }
 
             val aiTopics = parseTopics(stripThinking(rawTopics))
             val fallbackTopics = ZimReader.extractSmartTopics(cleanQ)
@@ -129,22 +134,17 @@ object OpenSearchAi {
             )
             val keywords = ZimReader.extractKeywords(cleanQ) + combinedTopics.flatMap { ZimReader.extractKeywords(it) }
             val excerpts = withContext(Dispatchers.IO) {
-                val sb = StringBuilder(3600)
-                val usedSources = ArrayList<ZimReader.SearchHit>(topSources.size)
+                val candidateExcerpts = ArrayList<Pair<ZimReader.SearchHit, String>>(topSources.size)
                 var budget = 3200
-                for ((idx, hit) in topSources.withIndex()) {
+                for (hit in topSources) {
+                    currentCoroutineContext().ensureActive()
                     if (budget < 300) break
                     val reader = OpenSearchCatalog.getOrOpenReader(hit.moduleFile) ?: continue
                     val snippet = reader.readRelevantExcerpt(hit.entryIndex, keywords, maxChars = budget.coerceAtMost(950))
-                    if (snippet.isNotBlank()) {
-                        usedSources += hit
-                        sb.append("[").append(idx + 1).append("] ").append(hit.title)
-                            .append(" (").append(hit.moduleName).append("):\n")
-                            .append(snippet).append("\n\n")
-                        budget -= snippet.length
-                    }
+                    candidateExcerpts += hit to snippet
+                    if (snippet.isNotBlank()) budget -= snippet.length
                 }
-                sb.toString().trim() to usedSources
+                formatCitedExcerpts(candidateExcerpts)
             }
             val contextBlock = excerpts.first
             val citedSources = excerpts.second
@@ -176,23 +176,59 @@ object OpenSearchAi {
                     val cleaned = stripThinking(sofar)
                     if (cleaned.isNotBlank()) onStreamText(cleaned)
                 },
-            ) ?: error("The local AI model is busy right now — try again in a moment")
+            )
+            // A concurrent cancellation can make WriterClient.ask return null; check the
+            // cancellation state FIRST so the caller sees CancellationException instead
+            // of a misleading IllegalStateException("model is busy").
+            currentCoroutineContext().ensureActive()
+            val finalAnswer = finalRaw ?: error("The local AI model is busy right now — try again in a moment")
 
-            val finalClean = stripThinking(finalRaw).trim()
+            val finalClean = stripThinking(finalAnswer).trim()
             if (finalClean.isBlank()) error("Local AI returned an empty response")
 
-            AiAnswerResult(
-                query = cleanQ,
-                mode = mode,
-                topics = combinedTopics.take(6),
-                answerText = finalClean,
-                sources = citedSources.ifEmpty { expandedHits.take(4) },
-                expandedHits = expandedHits,
+            Result.success(
+                AiAnswerResult(
+                    query = cleanQ,
+                    mode = mode,
+                    topics = combinedTopics.take(6),
+                    answerText = finalClean,
+                    sources = citedSources.ifEmpty { expandedHits.take(4) },
+                    expandedHits = expandedHits,
+                ),
             )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
-    private fun parseTopics(raw: String): List<String> {
+    /**
+     * Formats non-blank excerpts with 1-based citation numbers that strictly match the index of
+     * each entry in the returned `usedSources` list (skipping blank excerpts without leaving gaps).
+     */
+    internal fun formatCitedExcerpts(
+        candidates: List<Pair<ZimReader.SearchHit, String>>,
+        maxTotalChars: Int = 3200,
+    ): Pair<String, List<ZimReader.SearchHit>> {
+        val sb = StringBuilder(maxTotalChars + 256)
+        val usedSources = ArrayList<ZimReader.SearchHit>(candidates.size)
+        var budget = maxTotalChars
+        for ((hit, rawSnippet) in candidates) {
+            if (budget < 300) break
+            val snippet = rawSnippet.trim()
+            if (snippet.isBlank()) continue
+            val clipped = if (snippet.length > budget) snippet.take(budget) else snippet
+            usedSources += hit
+            sb.append("[").append(usedSources.size).append("] ").append(hit.title)
+                .append(" (").append(hit.moduleName).append("):\n")
+                .append(clipped).append("\n\n")
+            budget -= clipped.length
+        }
+        return sb.toString().trim() to usedSources
+    }
+
+    internal fun parseTopics(raw: String): List<String> {
         if (raw.isBlank()) return emptyList()
         return raw.replace('\n', ',')
             .split(',', ';', '|')
@@ -206,7 +242,7 @@ object OpenSearchAi {
     }
 
     /** Strips Qwen3 `<think>...</think>` reasoning blocks cleanly (including mid-stream incomplete tags). */
-    private fun stripThinking(text: String): String {
+    internal fun stripThinking(text: String): String {
         var s = text
         while (true) {
             val start = s.indexOf("<think>")
