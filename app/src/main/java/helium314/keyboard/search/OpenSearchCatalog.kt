@@ -151,7 +151,14 @@ object OpenSearchCatalog {
         val key = file.absolutePath
         openReaders[key]?.let { return it }
         val r = ZimReader.open(file) ?: return null
-        openReaders[key] = r
+        // Atomic insert: if another thread already opened this file first, close the duplicate
+        // reader we just created so its RandomAccessFile descriptor is not leaked, and hand
+        // back the existing shared instance.
+        val existing = openReaders.putIfAbsent(key, r)
+        if (existing != null) {
+            runCatching { r.close() }
+            return existing
+        }
         return r
     }
 

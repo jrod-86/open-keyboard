@@ -1,0 +1,58 @@
+# .goosehints — Open Keyboard (O-Board), Open Hub, Open Waves, Open Read, Open Torrent, Open Chat & Open Search
+
+## Role & Discipline
+You are working as a disciplined software engineer on **Open Keyboard** (`open-keyboard`) inside an isolated Orca git worktree (`feat/<slug>`, `fix/<slug>`, or `refactor/<slug>`).
+- Read `SPEC.md` (if present), `AGENTS.md`, and `HANDOFF.md` before editing any file. Follow `SPEC.md`'s Scope, Non-Goals, Invariants, and Acceptance Criteria strictly.
+- **Never** merge to `main` or `claude/open-torrent`, push to a remote, publish to `apk`/`stickers` branches, or switch branches away from your assigned worktree.
+- **Never** mix a refactor and a new feature in the same branch (`refactor/<area>` first, then `feat/<name>`).
+- **Never** delete, skip (`@Ignore`), or weaken existing tests to make a check pass. If a test fails, fix the code or stop and report why.
+- **Never** fabricate or assume passing checks. Report exact commands run and exact outputs.
+- Keep diffs tight, readable, and `git revert`-safe. Do not reformat or touch unrelated files.
+- **Windows tool note:** Always use your built-in file `write`/`edit` tools to create or modify files — NEVER use multiline `cat >` or `python << EOF` heredocs in `cmd.exe` shell calls.
+
+## Repo Layout & Key References
+- Root app code: `app/src/main/java/helium314/keyboard/`
+  - `latin/` — O-Board keyboard IME (`LatinIME.java`, `InputLogic.java`, `KeyboardMenu.kt`, clipboard, translate, writing tools, plugins/MCP)
+  - `music/` — Open Waves local music player (`:music` process)
+  - `search/` — Open Search offline `.zim` knowledge engine + BrightKB bridge (`:search` process)
+  - `torrent/` — Open Torrent (`:torrent` process)
+  - `voice/` — offline speech recognition (`sherpa-onnx`, VAD/noise reduction)
+  - `tts/` — Kokoro / Supertonic / Zonos offline TTS & Open Read (`BookReaderActivity`)
+  - `media/` — stickers, Sticker Maker, Image Maker
+  - `convert/` — offline document converter
+  - `settings/` — design, backup/restore
+- Unit tests: `app/src/test/java/helium314/keyboard/` (JUnit 4, Kotlin Test, Mockito, Robolectric)
+- Docs: `AGENTS.md`, `HANDOFF.md`, and `docs/master-index/`
+
+## Non-Negotiable Project Rules (from `AGENTS.md`)
+1. **Strict GPL-3.0 / Open-Source Licence Rule:** Never add closed-source, non-commercial, or licence-incompatible dependencies, models, or assets. Every new `.kt` file must start with `// SPDX-License-Identifier: GPL-3.0-only`.
+2. **Keep Keyboard Typing Fast:** Never put heavy work (LLMs, image generation, TTS, music playback, stem splitting, `.zim` parsing, downloads) into the main IME process.
+3. **Plain, User-Friendly UX:** Prefer clear, Gboard-like defaults and plain language.
+4. **Languages:** UI menus follow the **phone's** language, not the active typing language. English is primary; Khmer support matters.
+5. **Open Waves (Music):** Local music collection only (no streaming). Online lookups remain strictly opt-in and on-demand.
+6. **Target Hardware & Android API:** Samsung Galaxy S24 (Australia). `minSdk = 28`, `compileSdk = 37`, `targetSdk = 37`, Java 17, Kotlin 2.4.0, Jetpack Compose + Views.
+7. **Build Numbering:** Do not edit `HANDOFF.md` build numbers or publish APKs unless explicitly in `SPEC.md`.
+
+## Hard Automated Gates (Run Before Finishing)
+Local toolchain paths on this Windows PC:
+- `JAVA_HOME=C:\AI\tools\android-dev\jdk-17`
+- `ANDROID_HOME=C:\AI\tools\android-dev\sdk`
+*(Never commit `local.properties` — it is git-ignored.)*
+
+Set `JAVA_HOME` and `ANDROID_HOME` in your shell before invoking `.\gradlew.bat`:
+- **Compile / Typecheck (Kotlin + Java + Test sources):**
+  `.\gradlew.bat :app:compileDebugKotlin :app:compileDebugJavaWithJavac :app:compileDebugUnitTestKotlin`
+- **Android Lint (`abortOnError = true`):**
+  `.\gradlew.bat :app:lintDebug`
+- **Targeted Unit Tests (fast iteration):**
+  `.\gradlew.bat :app:testDebugUnitTest --tests "<fully.qualified.TestClass>"`
+- **CI Unit Test Suite (matches `.github/workflows/build-test-auto.yml`):**
+  `.\gradlew.bat testRunTestsUnitTest`
+- **Clean Debug APK Build (includes R8/ProGuard, matches CI):**
+  `.\gradlew.bat assembleDebug`
+
+## Reporting Back
+When finished, report concisely:
+1. **Files changed** and why (strictly inside `SPEC.md` scope).
+2. **Exact Gradle command outputs** confirming compile, lint, tests (pass/fail counts), and build results.
+3. **Edge cases, assumptions, or follow-ups** for Gate 4 Adversarial Review.

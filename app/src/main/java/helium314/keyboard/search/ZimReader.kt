@@ -8,6 +8,7 @@ import org.tukaani.xz.XZInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.URLDecoder
@@ -92,13 +93,26 @@ class ZimReader private constructor(
 
     private val lock = Any()
 
+    // Set under `lock` by close(); every public read/search entry point checks it first so
+    // post-close() calls return null / emptyList() instead of touching a closed RandomAccessFile.
+    private var closed = false
+
+    /** Decompressed cluster bytes + the cluster's extended-offset flag, cached together so LRU
+     *  eviction and close() can never desynchronise two parallel maps. */
+    private data class CachedCluster(val data: ByteArray, val extended: Boolean)
+
     // Small LRU cache of decompressed cluster bytes so opening nearby articles is instant
-    private val clusterCache = object : LinkedHashMap<Int, ByteArray>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ByteArray>?): Boolean = size > 5
+    private val clusterCache = object : LinkedHashMap<Int, CachedCluster>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, CachedCluster>?): Boolean = size > 5
     }
 
     fun readEntry(index: Int): DirEntry? = synchronized(lock) {
-        readEntryLocked(raf, urlPtrPos, articleCount, index)
+        if (closed) return@synchronized null
+        try {
+            readEntryLocked(raf, urlPtrPos, articleCount, index)
+        } catch (_: IOException) {
+            null
+        }
     }
 
     fun search(rawQuery: String, maxResults: Int = 25): List<SearchHit> {
@@ -111,7 +125,14 @@ class ZimReader private constructor(
      * natural-language questions ("how to find water if I'm lost in the desert") by probing
      * stop-word-filtered keywords, bigrams, and optional AI-generated encyclopedia topics.
      */
-    fun searchByTopics(rawQuery: String, topics: List<String>, maxResults: Int = 25): List<SearchHit> {
+    fun searchByTopics(rawQuery: String, topics: List<String>, maxResults: Int = 25): List<SearchHit> =
+        try {
+            searchByTopicsGuarded(rawQuery, topics, maxResults)
+        } catch (_: IOException) {
+            emptyList()
+        }
+
+    private fun searchByTopicsGuarded(rawQuery: String, topics: List<String>, maxResults: Int): List<SearchHit> {
         val query = rawQuery.trim()
         if ((query.isEmpty() && topics.isEmpty()) || titleTableCount <= 0) return emptyList()
         val qLower = query.lowercase()
@@ -124,6 +145,7 @@ class ZimReader private constructor(
         val candidateIndices = LinkedHashSet<Int>(maxResults * 5)
 
         synchronized(lock) {
+            if (closed) return emptyList()
             val prefixes = LinkedHashSet<String>()
             // 1. Direct query variants (important for short exact lookups like "Magnesium" or "Vitamin D")
             if (query.isNotEmpty() && !isNaturalQuestion) {
@@ -285,82 +307,97 @@ class ZimReader private constructor(
 
     /** Returns a small sample of interesting starting articles (Main Page + first few readable entries). */
     fun sampleArticles(limit: Int = 8): List<SearchHit> = synchronized(lock) {
-        val out = ArrayList<SearchHit>(limit)
-        val seen = HashSet<Int>()
+        if (closed) return@synchronized emptyList()
+        try {
+            val out = ArrayList<SearchHit>(limit)
+            val seen = HashSet<Int>()
 
-        // Try Main Page first
-        if (mainPageIndex in 0 until articleCount) {
-            val mp = readEntryLocked(raf, urlPtrPos, articleCount, mainPageIndex)
-            val resolved = mp?.let { resolveRedirectLocked(it) }
-            if (resolved != null && isHtmlMime(resolved.mimeType) && seen.add(resolved.index)) {
-                out += SearchHit(file, title, resolved.index, resolved.displayTitle, resolved.url, resolved.namespace, 999)
-            }
-        }
-
-        if (titleTableCount > 0) {
-            val step = (titleTableCount / (limit + 2).coerceAtLeast(1)).coerceAtLeast(1)
-            var pos = step / 2
-            while (pos < titleTableCount && out.size < limit) {
-                val idx = readTitleIndexLocked(pos)
-                val raw = readEntryLocked(raf, urlPtrPos, articleCount, idx)
-                val resolved = raw?.let { resolveRedirectLocked(it) }
-                if (resolved != null &&
-                    (resolved.namespace == 'C' || resolved.namespace == 'A') &&
-                    isHtmlMime(resolved.mimeType) &&
-                    seen.add(resolved.index)
-                ) {
-                    val label = resolved.displayTitle.trim()
-                    if (label.length in 2..80 && !label.startsWith("_")) {
-                        out += SearchHit(file, title, resolved.index, label, resolved.url, resolved.namespace, 500)
-                    }
+            // Try Main Page first
+            if (mainPageIndex in 0 until articleCount) {
+                val mp = readEntryLocked(raf, urlPtrPos, articleCount, mainPageIndex)
+                val resolved = mp?.let { resolveRedirectLocked(it) }
+                if (resolved != null && isHtmlMime(resolved.mimeType) && seen.add(resolved.index)) {
+                    out += SearchHit(file, title, resolved.index, resolved.displayTitle, resolved.url, resolved.namespace, 999)
                 }
-                pos += step
             }
+
+            if (titleTableCount > 0) {
+                val step = (titleTableCount / (limit + 2).coerceAtLeast(1)).coerceAtLeast(1)
+                var pos = step / 2
+                while (pos < titleTableCount && out.size < limit) {
+                    val idx = readTitleIndexLocked(pos)
+                    val raw = readEntryLocked(raf, urlPtrPos, articleCount, idx)
+                    val resolved = raw?.let { resolveRedirectLocked(it) }
+                    if (resolved != null &&
+                        (resolved.namespace == 'C' || resolved.namespace == 'A') &&
+                        isHtmlMime(resolved.mimeType) &&
+                        seen.add(resolved.index)
+                    ) {
+                        val label = resolved.displayTitle.trim()
+                        if (label.length in 2..80 && !label.startsWith("_")) {
+                            out += SearchHit(file, title, resolved.index, label, resolved.url, resolved.namespace, 500)
+                        }
+                    }
+                    pos += step
+                }
+            }
+            out
+        } catch (_: IOException) {
+            emptyList()
         }
-        out
     }
 
     fun readArticle(entryIndex: Int): ArticleContent? = synchronized(lock) {
-        val raw = readEntryLocked(raf, urlPtrPos, articleCount, entryIndex) ?: return null
-        val entry = resolveRedirectLocked(raw) ?: return null
-        val bytes = readBlobLocked(entry.clusterNumber, entry.blobNumber) ?: return null
-        val html = bytes.toString(Charsets.UTF_8)
-        parseHtmlArticle(entry, html)
+        if (closed) return@synchronized null
+        try {
+            val raw = readEntryLocked(raf, urlPtrPos, articleCount, entryIndex) ?: return@synchronized null
+            val entry = resolveRedirectLocked(raw) ?: return@synchronized null
+            val bytes = readBlobLocked(entry.clusterNumber, entry.blobNumber) ?: return@synchronized null
+            val html = bytes.toString(Charsets.UTF_8)
+            parseHtmlArticle(entry, html)
+        } catch (_: IOException) {
+            null
+        }
     }
 
     fun readArticleByHref(currentUrl: String, currentNs: Char, rawHref: String): ArticleContent? = synchronized(lock) {
-        val cleanHref = rawHref.substringBefore('#').substringBefore('?').trim()
-        if (cleanHref.isEmpty() ||
-            cleanHref.startsWith("http://", true) ||
-            cleanHref.startsWith("https://", true) ||
-            cleanHref.startsWith("mailto:", true)
-        ) return null
+        if (closed) return@synchronized null
+        try {
+            val cleanHref = rawHref.substringBefore('#').substringBefore('?').trim()
+            if (cleanHref.isEmpty() ||
+                cleanHref.startsWith("http://", true) ||
+                cleanHref.startsWith("https://", true) ||
+                cleanHref.startsWith("mailto:", true)
+            ) return@synchronized null
 
-        val decoded = runCatching { URLDecoder.decode(cleanHref, "UTF-8") }.getOrDefault(cleanHref)
-        val candidates = LinkedHashSet<Pair<Char, String>>()
+            val decoded = runCatching { URLDecoder.decode(cleanHref, "UTF-8") }.getOrDefault(cleanHref)
+            val candidates = LinkedHashSet<Pair<Char, String>>()
 
-        // Resolve relative path against currentUrl
-        val resolvedRel = resolveRelativePath(currentUrl, decoded)
-        candidates += currentNs to resolvedRel
-        candidates += currentNs to decoded.trimStart('/')
-        candidates += currentNs to resolvedRel.replace(' ', '_')
-        if (decoded.startsWith("../A/") || decoded.startsWith("/A/")) {
-            candidates += 'A' to decoded.substringAfter("/A/")
-        }
-        if (decoded.startsWith("../C/") || decoded.startsWith("/C/")) {
-            candidates += 'C' to decoded.substringAfter("/C/")
-        }
-        if (currentNs == 'C') candidates += 'A' to resolvedRel
-        else candidates += 'C' to resolvedRel
+            // Resolve relative path against currentUrl
+            val resolvedRel = resolveRelativePath(currentUrl, decoded)
+            candidates += currentNs to resolvedRel
+            candidates += currentNs to decoded.trimStart('/')
+            candidates += currentNs to resolvedRel.replace(' ', '_')
+            if (decoded.startsWith("../A/") || decoded.startsWith("/A/")) {
+                candidates += 'A' to decoded.substringAfter("/A/")
+            }
+            if (decoded.startsWith("../C/") || decoded.startsWith("/C/")) {
+                candidates += 'C' to decoded.substringAfter("/C/")
+            }
+            if (currentNs == 'C') candidates += 'A' to resolvedRel
+            else candidates += 'C' to resolvedRel
 
-        for ((ns, target) in candidates) {
-            val found = findByUrlLocked(raf, urlPtrPos, articleCount, ns, target) ?: continue
-            val entry = resolveRedirectLocked(found) ?: continue
-            if (!isHtmlMime(entry.mimeType)) continue
-            val bytes = readBlobLocked(entry.clusterNumber, entry.blobNumber) ?: continue
-            return parseHtmlArticle(entry, bytes.toString(Charsets.UTF_8))
+            for ((ns, target) in candidates) {
+                val found = findByUrlLocked(raf, urlPtrPos, articleCount, ns, target) ?: continue
+                val entry = resolveRedirectLocked(found) ?: continue
+                if (!isHtmlMime(entry.mimeType)) continue
+                val bytes = readBlobLocked(entry.clusterNumber, entry.blobNumber) ?: continue
+                return parseHtmlArticle(entry, bytes.toString(Charsets.UTF_8))
+            }
+            null
+        } catch (_: IOException) {
+            null
         }
-        null
     }
 
     private fun parseHtmlArticle(entry: DirEntry, html: String): ArticleContent {
@@ -534,84 +571,33 @@ class ZimReader private constructor(
     }
 
     private fun readBlobLocked(clusterNumber: Int, blobNumber: Int): ByteArray? {
-        if (clusterNumber < 0 || clusterNumber >= clusterCount || blobNumber < 0) return null
-
         // Fast path: check cluster cache
         clusterCache[clusterNumber]?.let { cached ->
-            return extractBlobFromBuffer(cached, blobNumber, extended = cachedIsExtended(clusterNumber))
+            return extractBlobFromBuffer(cached.data, blobNumber, cached.extended)
         }
 
-        val clusterOffset = readClusterOffsetLocked(clusterNumber)
-        val nextOffset = if (clusterNumber + 1 < clusterCount) {
-            readClusterOffsetLocked(clusterNumber + 1)
-        } else {
-            raf.length()
-        }
-        val compressedLen = (nextOffset - clusterOffset - 1L).coerceAtLeast(0L)
-
-        raf.seek(clusterOffset)
-        val info = raf.read()
-        if (info < 0) return null
-        val comp = info and 0x0F
-        val extended = (info and 0x10) != 0
-
-        // Uncompressed cluster: seek directly to blob offsets without reading entire cluster into RAM!
-        if (comp == 0 || comp == 1) {
-            val offSize = if (extended) 8L else 4L
-            raf.seek(clusterOffset + 1L + blobNumber.toLong() * offSize)
-            val start = if (extended) readUInt64LE(raf) else readUInt32LE(raf)
-            val end = if (extended) readUInt64LE(raf) else readUInt32LE(raf)
-            val len = (end - start).toInt()
-            if (len < 0 || len > 16 * 1024 * 1024) return null
-            val out = ByteArray(len)
-            raf.seek(clusterOffset + 1L + start)
-            raf.readFully(out)
-            return out
-        }
-
-        // Compressed cluster (Zstd = 5, XZ/LZMA2 = 4)
-        val bounded = BoundedRafInputStream(raf, clusterOffset + 1L, compressedLen)
-        val decompressed: ByteArray = try {
-            val stream: InputStream = when (comp) {
-                5 -> ZstdInputStream(bounded)
-                4 -> XZInputStream(bounded)
-                else -> return null
-            }
-            stream.use { ins ->
-                val baos = ByteArrayOutputStream(65536)
-                val buf = ByteArray(32768)
-                var total = 0
-                while (true) {
-                    val n = ins.read(buf)
-                    if (n <= 0) break
-                    baos.write(buf, 0, n)
-                    total += n
-                    if (total > 24 * 1024 * 1024) break // safety cap
+        // Shared bounds-checked cluster reader (companion helper) — also used by the static
+        // path in open(), so there is a single decode implementation for both.
+        return when (val res = readClusterBlob(raf, clusterPtrPos, clusterCount, clusterNumber, blobNumber)
+            ?: return null
+        ) {
+            // Uncompressed cluster: the reader already extracted this single blob, so do NOT
+            // run it through extractBlobFromBuffer a second time.
+            is ClusterReadResult.SingleBlob -> res.bytes
+            // Compressed cluster: cache reasonable-sized clusters (<= 4 MB) and extract the
+            // requested blob; oversized clusters are still returned but never cached.
+            is ClusterReadResult.DecompressedCluster -> {
+                if (res.data.size <= 4 * 1024 * 1024) {
+                    clusterCache[clusterNumber] = CachedCluster(res.data, res.extended)
                 }
-                baos.toByteArray()
+                extractBlobFromBuffer(res.data, blobNumber, res.extended)
             }
-        } catch (_: Throwable) {
-            return null
         }
-
-        // Cache reasonable-sized clusters (<= 4 MB)
-        if (decompressed.size <= 4 * 1024 * 1024) {
-            clusterCache[clusterNumber] = decompressed
-            clusterExtendedFlags[clusterNumber] = extended
-        }
-        return extractBlobFromBuffer(decompressed, blobNumber, extended)
-    }
-
-    private val clusterExtendedFlags = HashMap<Int, Boolean>()
-    private fun cachedIsExtended(clusterNumber: Int) = clusterExtendedFlags[clusterNumber] ?: false
-
-    private fun readClusterOffsetLocked(clusterNumber: Int): Long {
-        raf.seek(clusterPtrPos + clusterNumber.toLong() * 8L)
-        return readUInt64LE(raf)
     }
 
     override fun close() {
         synchronized(lock) {
+            closed = true
             clusterCache.clear()
             runCatching { raf.close() }
         }
@@ -816,26 +802,46 @@ class ZimReader private constructor(
                 var titleCount = 0
 
                 val v1Entry = findByUrlLocked(raf, urlPtrPos, articleCount, 'X', "listing/titleOrdered/v1")
-                if (v1Entry != null && !v1Entry.isRedirect) {
+                if (v1Entry != null && !v1Entry.isRedirect &&
+                    v1Entry.clusterNumber in 0 until clusterCount && v1Entry.blobNumber >= 0
+                ) {
+                    val fileLen = raf.length()
                     raf.seek(clusterPtrPos + v1Entry.clusterNumber.toLong() * 8L)
                     val cOff = readUInt64LE(raf)
-                    raf.seek(cOff)
-                    val info = raf.read()
-                    val comp = info and 0x0F
-                    val ext = (info and 0x10) != 0
-                    if (comp == 0 || comp == 1) {
-                        val offSz = if (ext) 8L else 4L
-                        raf.seek(cOff + 1L + v1Entry.blobNumber.toLong() * offSz)
-                        val start = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
-                        val end = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
-                        val blobLen = (end - start).coerceAtLeast(0L)
-                        titleFileOff = cOff + 1L + start
-                        titleCount = (blobLen / 4L).toInt()
-                    } else {
-                        val raw = readSingleBlobStatic(raf, clusterPtrPos, clusterCount, v1Entry.clusterNumber, v1Entry.blobNumber)
-                        if (raw != null) {
-                            titleMem = raw
-                            titleCount = raw.size / 4
+                    if (cOff >= 80L && cOff < fileLen) {
+                        raf.seek(cOff)
+                        val info = raf.read()
+                        if (info >= 0) {
+                            val comp = info and 0x0F
+                            val ext = (info and 0x10) != 0
+                            if (comp == 0 || comp == 1) {
+                                val offSz = if (ext) 8L else 4L
+                                // Same bounds checks as readClusterBlob: firstOffset lives at table index
+                                // 0; derive the blob count and validate start/end as Long before use.
+                                raf.seek(cOff + 1L)
+                                val firstOffset = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
+                                if (firstOffset >= offSz * 2L && firstOffset % offSz == 0L) {
+                                    val blobCount = (firstOffset / offSz) - 1L
+                                    if (v1Entry.blobNumber.toLong() < blobCount) {
+                                        raf.seek(cOff + 1L + v1Entry.blobNumber.toLong() * offSz)
+                                        val start = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
+                                        val end = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
+                                        if (start >= firstOffset && end >= start &&
+                                            cOff + 1L + end <= fileLen &&
+                                            (end - start) / 4L <= Int.MAX_VALUE.toLong()
+                                        ) {
+                                            titleFileOff = cOff + 1L + start
+                                            titleCount = ((end - start) / 4L).toInt()
+                                        }
+                                    }
+                                }
+                            } else {
+                                val raw = readSingleBlobStatic(raf, clusterPtrPos, clusterCount, v1Entry.clusterNumber, v1Entry.blobNumber)
+                                if (raw != null) {
+                                    titleMem = raw
+                                    titleCount = raw.size / 4
+                                }
+                            }
                         }
                     }
                 }
@@ -891,22 +897,51 @@ class ZimReader private constructor(
             val offset = readUInt64LE(raf)
             if (offset < 80L || offset >= raf.length()) return null
             raf.seek(offset)
-            val buf = ByteArray(512)
-            val n = raf.read(buf)
+            var buf = ByteArray(512)
+            var n = raf.read(buf)
             if (n < 14) return null
             val mime = (buf[0].toInt() and 0xFF) or ((buf[1].toInt() and 0xFF) shl 8)
             val ns = (buf[3].toInt() and 0xFF).toChar()
+            val headerSize = if (mime == 0xFFFF) 12 else 16
+            if (mime != 0xFFFF && n < 18) return null
+            // Long URL+title entries can exceed the initial 512-byte window. If fewer than two
+            // NUL terminators are present after the fixed header, grow the buffer up to a
+            // 4,096-byte safety cap so both strings are read intact instead of being silently
+            // truncated at 512 bytes.
+            if (countNulFrom(buf, headerSize, n) < 2 && n < 4096) {
+                val bigger = ByteArray(4096)
+                buf.copyInto(bigger)
+                raf.seek(offset + n)
+                // A single read() may return short, so keep accumulating until EOF, two NUL
+                // terminators are found, or the 4,096-byte safety cap is reached.
+                while (n < 4096 && countNulFrom(bigger, headerSize, n) < 2) {
+                    val more = raf.read(bigger, n, 4096 - n)
+                    if (more <= 0) break
+                    n += more
+                }
+                buf = bigger
+            }
             return if (mime == 0xFFFF) {
                 val rIdx = intLE(buf, 8)
                 val (url, title) = readTwoNullStrings(buf, 12, n)
                 DirEntry(index, mime, ns, url, title, -1, -1, rIdx)
             } else {
-                if (n < 18) return null
                 val cluster = intLE(buf, 8)
                 val blob = intLE(buf, 12)
                 val (url, title) = readTwoNullStrings(buf, 16, n)
                 DirEntry(index, mime, ns, url, title, cluster, blob, -1)
             }
+        }
+
+        /** Counts up to two NUL terminators in `buf` starting at [from]. */
+        private fun countNulFrom(buf: ByteArray, from: Int, limit: Int): Int {
+            var count = 0
+            var i = from
+            while (i < limit && count < 2) {
+                if (buf[i] == 0.toByte()) count++
+                i++
+            }
+            return count
         }
 
         private fun findByUrlLocked(
@@ -931,6 +966,153 @@ class ZimReader private constructor(
             return null
         }
 
+        /** Decompressed-size safety cap for a single article cluster (24 MB). */
+        private const val MAX_DECOMPRESSED_CLUSTER_BYTES = 24L * 1024 * 1024
+
+        /** Decompressed-size safety cap for a compressed `X/listing/titleOrdered/v1` title table (32 MB). */
+        private const val MAX_DECOMPRESSED_TITLE_TABLE_BYTES = 32L * 1024 * 1024
+
+        /**
+         * Result of [readClusterBlob]. Distinguishes:
+         *  - [SingleBlob]: an uncompressed cluster whose requested blob is already extracted
+         *    (the caller must NOT extract it again).
+         *  - [DecompressedCluster]: a fully decompressed compressed cluster; the caller must
+         *    extract the requested blob from it (and may cache it).
+         */
+        private sealed class ClusterReadResult {
+            /** An already-extracted single blob (uncompressed cluster path). */
+            class SingleBlob(val bytes: ByteArray) : ClusterReadResult()
+
+            /** A fully decompressed cluster plus its extended-offset flag (compressed path). */
+            class DecompressedCluster(val data: ByteArray, val extended: Boolean) : ClusterReadResult()
+        }
+
+        /**
+         * Shared, bounds-checked reader for one blob from one cluster. Used by both the instance
+         * path ([readBlobLocked]) and the static open() path ([readSingleBlobStatic]), so there is
+         * a single decode implementation. Returns a [ClusterReadResult.SingleBlob] (already-extracted
+         * blob) for uncompressed clusters, or a [ClusterReadResult.DecompressedCluster] (fully
+         * decompressed cluster + extended-offset flag) for compressed clusters, or null for ANY
+         * corrupt / truncated / out-of-bounds input.
+         *
+         * Validation performed:
+         *  - `clusterNumber in 0 until clusterCount`, `blobNumber >= 0`
+         *  - `clusterOffset >= 80 && clusterOffset < fileLen`
+         *  - `nextOffset >= clusterOffset + 1 && nextOffset <= fileLen`
+         *  - Uncompressed: `firstOffset >= offSize * 2`, `firstOffset % offSize == 0`,
+         *    `blobNumber < (firstOffset / offSize) - 1`, `start >= firstOffset`, `end >= start`,
+         *    `clusterOffset + 1 + end <= nextOffset`, and `(end - start)` validated as Long
+         *    (>= 0 and <= cap) BEFORE converting to Int.
+         *  - Compressed (Zstd/XZ): decompressed with an explicit byte cap; exceeding the cap
+         *    returns null cleanly (never partial bytes).
+         */
+        private fun readClusterBlob(
+            raf: RandomAccessFile,
+            clusterPtrPos: Long,
+            clusterCount: Int,
+            clusterNumber: Int,
+            blobNumber: Int,
+            maxDecompressedBytes: Long = MAX_DECOMPRESSED_CLUSTER_BYTES,
+        ): ClusterReadResult? {
+            if (clusterNumber < 0 || clusterNumber >= clusterCount || blobNumber < 0) return null
+            val fileLen = runCatching { raf.length() }.getOrNull() ?: return null
+
+            val clusterOffset = try {
+                raf.seek(clusterPtrPos + clusterNumber.toLong() * 8L)
+                readUInt64LE(raf)
+            } catch (_: IOException) {
+                return null
+            }
+            val nextOffset = try {
+                if (clusterNumber + 1 < clusterCount) {
+                    raf.seek(clusterPtrPos + (clusterNumber + 1L) * 8L)
+                    readUInt64LE(raf)
+                } else {
+                    fileLen
+                }
+            } catch (_: IOException) {
+                return null
+            }
+            if (clusterOffset < 80L || clusterOffset >= fileLen) return null
+            if (nextOffset < clusterOffset + 1L || nextOffset > fileLen) return null
+
+            val info = try {
+                raf.seek(clusterOffset)
+                raf.read()
+            } catch (_: IOException) {
+                return null
+            }
+            if (info < 0) return null
+            val comp = info and 0x0F
+            val extended = (info and 0x10) != 0
+            val offSz = if (extended) 8L else 4L
+
+            if (comp == 0 || comp == 1) {
+                // Uncompressed cluster: validate the first offset, derive the blob count, then
+                // read start/end as Long and validate everything BEFORE converting to Int.
+                val firstOffset = try {
+                    raf.seek(clusterOffset + 1L)
+                    if (extended) readUInt64LE(raf) else readUInt32LE(raf)
+                } catch (_: IOException) {
+                    return null
+                }
+                if (firstOffset < offSz * 2L || firstOffset % offSz != 0L) return null
+                val blobCount = (firstOffset / offSz) - 1L
+                if (blobNumber.toLong() >= blobCount) return null
+                val pos = clusterOffset + 1L + blobNumber.toLong() * offSz
+                val start = try {
+                    raf.seek(pos)
+                    if (extended) readUInt64LE(raf) else readUInt32LE(raf)
+                } catch (_: IOException) {
+                    return null
+                }
+                val end = try {
+                    raf.seek(pos + offSz)
+                    if (extended) readUInt64LE(raf) else readUInt32LE(raf)
+                } catch (_: IOException) {
+                    return null
+                }
+                if (start < firstOffset || end < start || clusterOffset + 1L + end > nextOffset) return null
+                val lenLong = end - start
+                if (lenLong < 0L || lenLong > maxDecompressedBytes) return null
+                val out = ByteArray(lenLong.toInt())
+                try {
+                    raf.seek(clusterOffset + 1L + start)
+                    raf.readFully(out)
+                } catch (_: IOException) {
+                    return null
+                }
+                return ClusterReadResult.SingleBlob(out)
+            }
+
+            // Compressed cluster (Zstd = 5, XZ/LZMA2 = 4): decompress under an explicit cap.
+            val data: ByteArray = try {
+                val bounded = BoundedRafInputStream(raf, clusterOffset + 1L, nextOffset - clusterOffset - 1L)
+                val stream: InputStream = when (comp) {
+                    5 -> ZstdInputStream(bounded)
+                    4 -> XZInputStream(bounded)
+                    else -> null
+                } ?: return null
+                stream.use { ins ->
+                    val baos = ByteArrayOutputStream(65536)
+                    val buf = ByteArray(32768)
+                    var total = 0L
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        baos.write(buf, 0, n)
+                        total += n
+                        if (total > maxDecompressedBytes) break
+                    }
+                    // Never return (or cache) truncated bytes when the cap was exceeded.
+                    if (total > maxDecompressedBytes) null else baos.toByteArray()
+                }
+            } catch (_: Throwable) {
+                null
+            } ?: return null
+            return ClusterReadResult.DecompressedCluster(data, extended)
+        }
+
         private fun readSingleBlobStatic(
             raf: RandomAccessFile,
             clusterPtrPos: Long,
@@ -938,60 +1120,35 @@ class ZimReader private constructor(
             clusterNumber: Int,
             blobNumber: Int,
         ): ByteArray? {
-            if (clusterNumber < 0 || clusterNumber >= clusterCount || blobNumber < 0) return null
-            raf.seek(clusterPtrPos + clusterNumber.toLong() * 8L)
-            val cOff = readUInt64LE(raf)
-            val nextOff = if (clusterNumber + 1 < clusterCount) {
-                raf.seek(clusterPtrPos + (clusterNumber + 1L) * 8L)
-                readUInt64LE(raf)
-            } else {
-                raf.length()
+            // Compressed title tables can exceed 16 MB, so use the higher title-table cap here.
+            val res = readClusterBlob(
+                raf, clusterPtrPos, clusterCount, clusterNumber, blobNumber,
+                MAX_DECOMPRESSED_TITLE_TABLE_BYTES,
+            ) ?: return null
+            return when (res) {
+                is ClusterReadResult.SingleBlob -> res.bytes
+                is ClusterReadResult.DecompressedCluster -> extractBlobFromBuffer(res.data, blobNumber, res.extended)
             }
-            raf.seek(cOff)
-            val info = raf.read()
-            if (info < 0) return null
-            val comp = info and 0x0F
-            val ext = (info and 0x10) != 0
-            if (comp == 0 || comp == 1) {
-                val offSz = if (ext) 8L else 4L
-                raf.seek(cOff + 1L + blobNumber.toLong() * offSz)
-                val start = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
-                val end = if (ext) readUInt64LE(raf) else readUInt32LE(raf)
-                val len = (end - start).toInt()
-                if (len < 0 || len > 8 * 1024 * 1024) return null
-                val out = ByteArray(len)
-                raf.seek(cOff + 1L + start)
-                raf.readFully(out)
-                return out
-            }
-            val bounded = BoundedRafInputStream(raf, cOff + 1L, (nextOff - cOff - 1L).coerceAtLeast(0L))
-            val stream: InputStream = when (comp) {
-                5 -> ZstdInputStream(bounded)
-                4 -> XZInputStream(bounded)
-                else -> return null
-            }
-            val data = stream.use { ins ->
-                val baos = ByteArrayOutputStream(32768)
-                val buf = ByteArray(16384)
-                while (true) {
-                    val n = ins.read(buf)
-                    if (n <= 0) break
-                    baos.write(buf, 0, n)
-                    if (baos.size() > 16 * 1024 * 1024) break
-                }
-                baos.toByteArray()
-            }
-            return extractBlobFromBuffer(data, blobNumber, ext)
         }
 
         private fun extractBlobFromBuffer(data: ByteArray, blobNumber: Int, extended: Boolean): ByteArray? {
+            if (blobNumber < 0) return null
             val offSz = if (extended) 8 else 4
-            val pos = blobNumber * offSz
-            if (pos + offSz * 2 > data.size) return null
-            val start = if (extended) longLE(data, pos).toInt() else intLE(data, pos)
-            val end = if (extended) longLE(data, pos + offSz).toInt() else intLE(data, pos + offSz)
-            if (start < 0 || end < start || end > data.size) return null
-            return data.copyOfRange(start, end)
+            if (data.size < offSz * 2) return null
+            val pos = blobNumber.toLong() * offSz
+            if (pos + offSz.toLong() * 2 > data.size.toLong()) return null
+            // firstOffset always lives at table index 0; validate it, derive the blob count,
+            // then validate this blobNumber against it.
+            val firstOffset = if (extended) longLE(data, 0) else intLE(data, 0).toLong() and 0xFFFFFFFFL
+            if (firstOffset < offSz * 2L || firstOffset % offSz != 0L || firstOffset > data.size.toLong()) return null
+            val blobCount = (firstOffset / offSz) - 1L
+            if (blobNumber.toLong() >= blobCount) return null
+            val start = if (extended) longLE(data, pos.toInt()) else intLE(data, pos.toInt()).toLong() and 0xFFFFFFFFL
+            val end = if (extended) longLE(data, (pos + offSz).toInt()) else intLE(data, (pos + offSz).toInt()).toLong() and 0xFFFFFFFFL
+            if (start < firstOffset || end < start || end > data.size.toLong()) return null
+            val lenLong = end - start
+            if (lenLong > Int.MAX_VALUE.toLong()) return null
+            return data.copyOfRange(start.toInt(), end.toInt())
         }
 
         private fun readTwoNullStrings(buf: ByteArray, start: Int, limit: Int): Pair<String, String> {
@@ -1004,14 +1161,20 @@ class ZimReader private constructor(
             return s1 to s2
         }
 
+        /**
+         * Reads a little-endian unsigned 32-bit integer. Uses readFully so a premature EOF
+         * throws EOFException instead of silently masking -1 reads into 0xFF bytes.
+         */
         private fun readUInt32LE(raf: RandomAccessFile): Long {
-            val b0 = raf.read().toLong() and 0xFF
-            val b1 = raf.read().toLong() and 0xFF
-            val b2 = raf.read().toLong() and 0xFF
-            val b3 = raf.read().toLong() and 0xFF
-            return b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+            val b = ByteArray(4)
+            raf.readFully(b)
+            return (b[0].toLong() and 0xFF) or
+                ((b[1].toLong() and 0xFF) shl 8) or
+                ((b[2].toLong() and 0xFF) shl 16) or
+                ((b[3].toLong() and 0xFF) shl 24)
         }
 
+        /** Reads a little-endian unsigned 64-bit integer; EOFException on premature EOF. */
         private fun readUInt64LE(raf: RandomAccessFile): Long {
             val lo = readUInt32LE(raf)
             val hi = readUInt32LE(raf)
