@@ -514,6 +514,37 @@ class OpenSearchHardeningTest {
         assertEquals("Answer: ", OpenSearchAi.stripThinking("Answer: <think>still thinking..."))
     }
 
+    @Test
+    fun answerSystemPromptAllowsGeneralKnowledgeFallbackWhenExcerptsArePartial() {
+        val withExcerpts = OpenSearchAi.buildAnswerSystemPrompt(hasExcerpts = true)
+        assertTrue("Excerpt prompt must instruct citing sources like [1], got:\n$withExcerpts", withExcerpts.contains("[1]"))
+        assertTrue("Excerpt prompt must handle only-partially-relevant excerpts, got:\n$withExcerpts", withExcerpts.contains("partially relevant"))
+        assertTrue("Excerpt prompt must fall back to general offline knowledge instead of refusing, got:\n$withExcerpts",
+            withExcerpts.contains("general offline knowledge") && withExcerpts.contains("Never refuse"))
+        assertTrue("Excerpt prompt must distinguish general knowledge from downloaded packs, got:\n$withExcerpts",
+            withExcerpts.contains("downloaded packs"))
+
+        val noExcerpts = OpenSearchAi.buildAnswerSystemPrompt(hasExcerpts = false)
+        assertTrue("No-excerpt prompt must note the missing downloaded-pack match, got:\n$noExcerpts", noExcerpts.contains("downloaded packs"))
+        assertTrue("No-excerpt prompt must still give a concise practical general-knowledge answer, got:\n$noExcerpts",
+            noExcerpts.contains("general-knowledge") && noExcerpts.contains("practical") && noExcerpts.contains("concise"))
+    }
+
+    @Test
+    fun parseTopicsCapsAtEightDistinctTitles() {
+        val raw = "Wilderness survival, Water purification, Solar still, Rainwater harvesting, Dew, " +
+            "Drinking water, Dehydration, Survival skills, Desert survival, Boiling"
+        val topics = OpenSearchAi.parseTopics(raw)
+        assertEquals("parseTopics must cap the plan at 8 titles", 8, topics.size)
+        assertEquals(
+            listOf(
+                "Wilderness survival", "Water purification", "Solar still", "Rainwater harvesting",
+                "Dew", "Drinking water", "Dehydration", "Survival skills",
+            ),
+            topics,
+        )
+    }
+
     // ---------------------------------------------------------------------------
     // BrightKbBridge JSON parsing, URL normalization, loopback LAN & size cap
     // ---------------------------------------------------------------------------

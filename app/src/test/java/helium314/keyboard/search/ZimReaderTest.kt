@@ -584,6 +584,97 @@ class ZimReaderTest {
         }
     }
 
+    @Test
+    fun extractSmartTopicsHandlesWildWaterAndPracticalDomains() {
+        val wild = ZimReader.extractSmartTopics("how to find water in the wild")
+        assertTrue("wild-water questions must expand to practical survival topics, got: $wild", wild.contains("Wilderness survival"))
+        assertTrue("wild-water questions must expand to water purification, got: $wild", wild.contains("Water purification"))
+        assertTrue("wild-water questions must expand to solar still, got: $wild", wild.contains("Solar still"))
+        assertTrue("take(12) cap must hold, got: $wild", wild.size <= 12)
+
+        val burn = ZimReader.extractSmartTopics("how to treat a minor burn")
+        assertTrue("burn questions must surface first-aid topics, got: $burn", burn.contains("Burn") || burn.contains("First aid"))
+        assertTrue("burn questions must surface the targeted Burns subtopic, got: $burn", burn.contains("Burns"))
+        assertFalse("burn questions must NOT add unrelated Choking/CPR subtopics, got: $burn",
+            burn.contains("Choking") || burn.contains("CPR"))
+
+        val garden = ZimReader.extractSmartTopics("how to start a vegetable garden compost")
+        assertTrue("gardening questions must surface Compost, got: $garden", garden.contains("Compost"))
+        assertTrue("gardening questions must surface Vegetable gardening, got: $garden", garden.contains("Vegetable gardening"))
+        assertFalse("gardening questions must NOT trigger food-preservation or off-grid rules, got: $garden",
+            garden.contains("Food preservation") || garden.contains("Canning") || garden.contains("Off-grid"))
+
+        val preserve = ZimReader.extractSmartTopics("how to preserve meat by drying")
+        assertTrue("food-preservation questions must surface Food preservation, got: $preserve",
+            preserve.contains("Food preservation"))
+
+        // Gate 4 regressions: short factual lookups (kw.size>=2 but NOT natural questions)
+        // must NOT trigger the broad domain-expansion rules.
+        val solar = ZimReader.extractSmartTopics("Solar system")
+        assertFalse("short factual 'Solar system' must not expand to vegetable gardening, got: $solar",
+            solar.contains("Vegetable gardening"))
+        val coldWar = ZimReader.extractSmartTopics("Cold war")
+        assertFalse("short factual 'Cold war' must not expand to hypothermia, got: $coldWar",
+            coldWar.contains("Hypothermia"))
+        val b12 = ZimReader.extractSmartTopics("Vitamin B12")
+        assertFalse("short factual 'Vitamin B12' must not expand to sleep, got: $b12",
+            b12.contains("Sleep"))
+
+        // Short factual queries still get no domain expansions
+        assertTrue(ZimReader.extractSmartTopics("Vitamin D").size <= 2)
+    }
+
+    @Test
+    fun naturalQuestionRanksCloselyRelatedArticlesAboveDisambiguationAndFilm() {
+        val f = newFile("wildwater.zim")
+        buildZim(f, listOf(
+            Spec('C', "Wilderness survival", "Wilderness survival",
+                simpleHtml("Wilderness survival", "Find, collect and purify water in wilderness and bush settings.")),
+            Spec('C', "Water purification", "Water purification",
+                simpleHtml("Water purification", "Purify questionable water by boiling, filtering or solar disinfection.")),
+            Spec('C', "Water (disambiguation)", "Water (disambiguation)",
+                simpleHtml("Water (disambiguation)", "Water may refer to the chemical compound or several other topics.")),
+            Spec('C', "Wild (film)", "Wild (film)",
+                simpleHtml("Wild (film)", "A 2014 biographical drama film about a long-distance hiking trail.")),
+            Spec('C', "Water", "Water",
+                simpleHtml("Water", "Water is an inorganic chemical compound H2O.")),
+            Spec('M', "Title", "Title", "Test Knowledge Wiki".toByteArray(Charsets.UTF_8)),
+            Spec('M', "Description", "Description", "Synthetic test module".toByteArray(Charsets.UTF_8)),
+            Spec('M', "Date", "Date", "2026-01-15".toByteArray(Charsets.UTF_8)),
+            Spec('M', "Language", "Language", "eng".toByteArray(Charsets.UTF_8)),
+            Spec('M', "Counter", "Counter", "text/html=5".toByteArray(Charsets.UTF_8)),
+        ))
+        val reader = ZimReader.open(f)
+        assertNotNull(reader)
+        reader!!.use { r ->
+            val hits = r.search("how to find water in the wild")
+            assertTrue("natural water-in-the-wild question must return results", hits.isNotEmpty())
+            val titles = hits.map { it.title }
+            val wsIdx = titles.indexOf("Wilderness survival")
+            val wpIdx = titles.indexOf("Water purification")
+            assertTrue("Wilderness survival must be found, got: $titles", wsIdx >= 0)
+            assertTrue("Water purification must be found, got: $titles", wpIdx >= 0)
+            // Gate 4 regression: the generic single-word "Water" article must NOT out-rank the
+            // practical multi-word articles (it shares "water" with both query and topics, but
+            // distinct-word counting denies it the natural-question bonus).
+            val waterIdx = titles.indexOf("Water")
+            assertTrue("generic Water article must be found, got: $titles", waterIdx >= 0)
+            assertTrue("generic Water must rank below both practical articles, got: $titles",
+                waterIdx > wsIdx && waterIdx > wpIdx)
+            // Disambiguation/film noise must rank below both practical articles (or be filtered out)
+            val disIdx = titles.indexOf("Water (disambiguation)")
+            val filmIdx = titles.indexOf("Wild (film)")
+            if (disIdx >= 0) {
+                assertTrue("Water (disambiguation) must rank below practical articles, got: $titles",
+                    disIdx > wsIdx && disIdx > wpIdx)
+            }
+            if (filmIdx >= 0) {
+                assertTrue("Wild (film) must rank below practical articles, got: $titles",
+                    filmIdx > wsIdx && filmIdx > wpIdx)
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------------
     // Area 6: long directory entries (>512-byte initial read window) parse intact
     // ---------------------------------------------------------------------------

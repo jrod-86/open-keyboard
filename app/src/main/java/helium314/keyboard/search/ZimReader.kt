@@ -137,10 +137,7 @@ class ZimReader private constructor(
         if ((query.isEmpty() && topics.isEmpty()) || titleTableCount <= 0) return emptyList()
         val qLower = query.lowercase()
         val keywords = extractKeywords(query)
-        val isNaturalQuestion = qLower.split(Regex("\\s+")).size >= 4 ||
-            qLower.startsWith("how ") || qLower.startsWith("what ") ||
-            qLower.startsWith("why ") || qLower.startsWith("where ") ||
-            qLower.startsWith("when ") || qLower.startsWith("can ")
+        val isNaturalQuestion = isNaturalQuestionQuery(qLower)
 
         val candidateIndices = LinkedHashSet<Int>(maxResults * 5)
 
@@ -174,7 +171,7 @@ class ZimReader private constructor(
             for (prefix in prefixes) {
                 if (prefix.isBlank()) continue
                 collectPrefixMatchesLocked(prefix, perPrefixLimit, candidateIndices)
-                if (candidateIndices.size >= maxResults * 8) break
+                if (candidateIndices.size >= maxResults * 10) break
             }
 
             // 4. For compact-to-medium archives (<= 35k titles: Appropedia, Military Medicine, Cooking, WikiVet),
@@ -198,6 +195,9 @@ class ZimReader private constructor(
 
             val topicLowers = topics.map { it.trim().lowercase() }.filter { it.length >= 2 }
             val topicWords = topicLowers.flatMap { extractKeywords(it) }.distinct()
+            // Query and topic keyword lists share words (e.g. "water"); only count DISTINCT words for the
+            // natural-question bonus so a generic 1-word title can't double-count an overlap and win +180.
+            val distinctQueryAndTopicWords = (keywords + topicWords).distinct()
 
             // 5. Filter to HTML content entries & rank by topic/keyword relevance (demoting pop-culture noise on questions)
             val results = ArrayList<SearchHit>(min(candidateIndices.size, maxResults * 3))
@@ -232,6 +232,11 @@ class ZimReader private constructor(
                 val tHits = topicWords.count { containsWordOrStem(dLower, it) }
                 score += qHits * 220 + tHits * 95
                 if (keywords.size >= 2 && qHits >= 2) score += 260
+                // Natural questions: strongly prefer concrete multi-word article matches over single-word titles
+                val distinctWordHits = distinctQueryAndTopicWords.count { containsWordOrStem(dLower, it) }
+                if (isNaturalQuestion && (topicLowers.any { it.contains(' ') && containsWordOrStem(dLower, it) } || distinctWordHits >= 2)) {
+                    score += 180
+                }
 
                 if (score <= 0) continue
 
@@ -649,9 +654,19 @@ class ZimReader private constructor(
 
         private val POP_CULTURE_MARKERS = listOf(
             "(film)", "(song)", "(album)", "(band)", "(tv series)", "(video game)",
-            "(novel)", "(comics)", "(magazine)", "(character)", "desert eagle",
+            "(novel)", "(comics)", "(magazine)", "(character)", "(disambiguation)",
+            "(surname)", "(given name)", "desert eagle",
             "desert storm", "desert fox", "desert rose", "desert island",
         )
+
+        /** True for multi-word practical questions ("how ...", "what ...", 4+ words, trailing "?");
+         *  false for short factual lookups like "Solar system", "Cold war" or "Vitamin B12". */
+        private fun isNaturalQuestionQuery(qLower: String): Boolean =
+            qLower.split(Regex("\\s+")).size >= 4 ||
+                qLower.endsWith("?") ||
+                qLower.startsWith("how ") || qLower.startsWith("what ") ||
+                qLower.startsWith("why ") || qLower.startsWith("where ") ||
+                qLower.startsWith("when ") || qLower.startsWith("can ")
 
         /** Extracts clean meaningful keywords from any natural-language question. */
         fun extractKeywords(rawQuery: String): List<String> {
@@ -677,7 +692,11 @@ class ZimReader private constructor(
 
             // Domain-aware practical expansions for common survival, health, nutrition, off-grid questions
             val kwSet = kw.toSet()
-            if ("water" in kwSet && ("desert" in kwSet || "lost" in kwSet || "survival" in kwSet || "survive" in kwSet || "emergency" in kwSet || "wilderness" in kwSet)) {
+            // Natural-question intent: short factual lookups ("Solar system", "Cold war", "Vitamin B12")
+            // must NOT trigger the broad domain rules below.
+            val isNaturalQ = isNaturalQuestionQuery(qLower)
+            if ("water" in kwSet && ("desert" in kwSet || "lost" in kwSet || "survival" in kwSet || "survive" in kwSet || "emergency" in kwSet || "wilderness" in kwSet ||
+                "wild" in kwSet || "bush" in kwSet || "woods" in kwSet || "forest" in kwSet || "outdoors" in kwSet || "camping" in kwSet || "hiking" in kwSet || "stranded" in kwSet)) {
                 out += "Desert survival"
                 out += "Solar still"
                 out += "Water purification"
@@ -685,6 +704,7 @@ class ZimReader private constructor(
                 out += "Drinking water"
                 out += "Wilderness survival"
                 out += "Survival skills"
+                out += "Rainwater harvesting"
             } else if ("water" in kwSet && ("purify" in kwSet || "filter" in kwSet || "clean" in kwSet || "drink" in kwSet || "boil" in kwSet)) {
                 out += "Water purification"
                 out += "Solar water disinfection"
@@ -715,6 +735,77 @@ class ZimReader private constructor(
                 out += "Snakebite"
                 out += "Venomous snake"
                 out += "First aid"
+            }
+            // Shelter / cold domain (natural questions only; "Cold war" must not trigger)
+            if ((isNaturalQ && ("shelter" in kwSet || "cold" in kwSet || "freezing" in kwSet)) || "hypothermia" in kwSet) {
+                out += "Hypothermia"
+                out += "Shelter"
+                out += "Survival skills"
+            }
+            // Heat / sunstroke domain (natural questions only; "Solar system" must not trigger)
+            if ((isNaturalQ && "heat" in kwSet) || "heatstroke" in kwSet || "sunstroke" in kwSet) {
+                out += "Heat stroke"
+                out += "Dehydration"
+                out += "First aid"
+            }
+            // First aid / medical emergencies with targeted subtopics only
+            if (("first" in kwSet && "aid" in kwSet) || "cpr" in kwSet || "anaphylaxis" in kwSet || "choking" in kwSet ||
+                (isNaturalQ && ("burn" in kwSet || "burns" in kwSet || "fracture" in kwSet || "sprain" in kwSet || "poison" in kwSet ||
+                    "injury" in kwSet || "infection" in kwSet || "fever" in kwSet || "allergy" in kwSet || "bleeding" in kwSet))) {
+                out += "First aid"
+                if ("burn" in kwSet || "burns" in kwSet) { out += "Burns" }
+                if ("choking" in kwSet) { out += "Choking" }
+                if ("cpr" in kwSet) { out += "CPR" }
+                if ("fracture" in kwSet || "sprain" in kwSet) { out += "Fracture" }
+                if ("poison" in kwSet) { out += "Poisoning" }
+                if ("allergy" in kwSet || "anaphylaxis" in kwSet) { out += "Anaphylaxis" }
+                if ("infection" in kwSet) { out += "Infection" }
+                if ("fever" in kwSet) { out += "Fever" }
+            }
+            // Gardening / compost / soil / seeds (natural questions only; off-grid split out below)
+            if (isNaturalQ && ("garden" in kwSet || "gardening" in kwSet || "compost" in kwSet || "soil" in kwSet || "seeds" in kwSet ||
+                ("vegetable" in kwSet && ("grow" in kwSet || "growing" in kwSet || "plant" in kwSet || "planting" in kwSet || "start" in kwSet)))) {
+                out += "Vegetable gardening"
+                out += "Compost"
+                out += "Soil"
+                out += "Seeds"
+            }
+            // Off-grid / solar power (explicit off-grid, or natural solar + electricity context)
+            if ("off-grid" in kwSet || (isNaturalQ && "solar" in kwSet &&
+                ("power" in kwSet || "panel" in kwSet || "panels" in kwSet || "electricity" in kwSet || "battery" in kwSet || "energy" in kwSet || "grid" in kwSet))) {
+                out += "Off-grid"
+                out += "Solar power"
+                out += "Photovoltaics"
+            }
+            // Food preservation / fermentation / canning / drying
+            // (NEVER triggered by bare food/meat/fruit/vegetable; natural questions only)
+            if (isNaturalQ && ("preserve" in kwSet || "preservation" in kwSet || "ferment" in kwSet || "fermentation" in kwSet ||
+                "canning" in kwSet || "dehydrate" in kwSet || "dehydration" in kwSet || "drying" in kwSet ||
+                "pickle" in kwSet || "pickling" in kwSet || "curing" in kwSet ||
+                ("dry" in kwSet && ("food" in kwSet || "meat" in kwSet || "fruit" in kwSet || "vegetable" in kwSet)))) {
+                out += "Food preservation"
+                out += "Fermentation"
+                out += "Canning"
+                out += "Food drying"
+            }
+            // Pets / livestock health (multi-keyword questions only)
+            if (kw.size >= 2 && ("dog" in kwSet || "cat" in kwSet || "horse" in kwSet || "chicken" in kwSet || "livestock" in kwSet) &&
+                ("sick" in kwSet || "injury" in kwSet || "poison" in kwSet || "vaccine" in kwSet || "parasite" in kwSet || "care" in kwSet)) {
+                out += "Dog care"
+                out += "Cat care"
+                out += "Veterinary first aid"
+                out += "Livestock"
+            }
+            // Nutrition / vitamins / minerals / gut / immune / sleep (natural questions only)
+            if (isNaturalQ && ("vitamin" in kwSet || "vitamins" in kwSet || "mineral" in kwSet || "minerals" in kwSet ||
+                "nutrition" in kwSet || "diet" in kwSet || "gut" in kwSet || "immune" in kwSet ||
+                "sleep" in kwSet || "inflammation" in kwSet)) {
+                out += "Nutrition"
+                if ("vitamin" in kwSet || "vitamins" in kwSet) { out += "Vitamin" }
+                if ("mineral" in kwSet || "minerals" in kwSet) { out += "Mineral (nutrient)" }
+                if ("diet" in kwSet || "gut" in kwSet) { out += "Diet (nutrition)" }
+                if ("immune" in kwSet || "inflammation" in kwSet) { out += "Immune system" }
+                if ("sleep" in kwSet) { out += "Sleep" }
             }
 
             // Adjacent keyword bigrams (both orders for natural encyclopedia titles)

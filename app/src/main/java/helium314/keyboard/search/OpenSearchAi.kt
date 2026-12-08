@@ -79,6 +79,9 @@ object OpenSearchAi {
         onStreamText: (String) -> Unit,
     ): Result<AiAnswerResult> {
         val cleanQ = question.trim()
+        runCatching {
+            android.util.Log.d("OpenSearchAi", "runSmartSearch mode=${mode.name} question=$cleanQ")
+        }
         val modelId = mode.modelId ?: return Result.failure(IllegalStateException("Select Quick 1.5B or Better 4B for AI answers"))
         if (!isModelReady(ctx, mode)) {
             val m = modelFor(mode)!!
@@ -86,16 +89,16 @@ object OpenSearchAi {
         }
 
         return try {
-            // Stage 1: Ask Qwen to translate the natural question into 6 crisp lookup topics
+            // Stage 1: Ask Qwen to translate the natural question into up to 8 crisp lookup topics
             onStage("Understanding your question…")
-            val planSystem = "You are an offline encyclopedia search planner. Output ONLY 6 short Wikipedia, medical, or survival handbook article titles (1 to 3 words each), separated by commas. No numbering, no bullets, no explanations."
+            val planSystem = "You are an offline encyclopedia search planner. Output ONLY up to 8 short Wikipedia, medical, or survival handbook article titles (1 to 3 words each), separated by commas. No numbering, no bullets, no explanations. Example: Wilderness survival, Water purification, Solar still, Rainwater harvesting, Dew, Drinking water"
             val planPrompt = "Question: $cleanQ\nTopics:"
             val rawTopics = try {
                 WriterClient.ask(
                     ctx = ctx,
                     system = planSystem,
                     prompt = planPrompt,
-                    maxTokens = 64,
+                    maxTokens = 84,
                     modelId = modelId,
                 ).orEmpty()
             } catch (ce: CancellationException) {
@@ -109,11 +112,14 @@ object OpenSearchAi {
             val combinedTopics = LinkedHashSet<String>().apply {
                 addAll(aiTopics)
                 addAll(fallbackTopics)
-            }.take(10)
+            }.take(12)
 
             currentCoroutineContext().ensureActive()
 
             // Stage 2: Search all installed .zim packs with AI topics + natural-language fallback
+            runCatching {
+                android.util.Log.d("OpenSearchAi", "planned topics (${combinedTopics.size}): $combinedTopics")
+            }
             onStage("Searching offline libraries…")
             val expandedHits = OpenSearchCatalog.searchByTopics(
                 ctx = ctx,
@@ -122,6 +128,9 @@ object OpenSearchAi {
                 filterFile = filterFile,
                 maxTotal = 40,
             )
+            runCatching {
+                android.util.Log.d("OpenSearchAi", "offline search hits: ${expandedHits.size}")
+            }
             onTopicsReady(combinedTopics.take(6), expandedHits)
 
             currentCoroutineContext().ensureActive()
@@ -153,13 +162,7 @@ object OpenSearchAi {
 
             // Stage 4: Stream a clear, practical, grounded answer from Qwen
             onStage("Writing offline answer (${mode.chipLabel})…")
-            val answerSystem = if (contextBlock.isNotBlank()) {
-                "You are Open Search, a helpful offline knowledge assistant. Answer the user's question clearly and practically using the offline library excerpts provided below. " +
-                    "Use short bullet points or clear steps when helpful. Cite source numbers like [1] or [2] when referencing the excerpts. " +
-                    "Do not invent fake statistics or citations. Keep the answer concise, accurate, and easy to listen to."
-            } else {
-                "You are Open Search, a helpful offline knowledge assistant. No directly matching article was found in the user's downloaded packs, so give a concise, practical general-knowledge answer and note briefly that it wasn't found in the downloaded offline packs."
-            }
+            val answerSystem = buildAnswerSystemPrompt(hasExcerpts = contextBlock.isNotBlank())
             val answerPrompt = if (contextBlock.isNotBlank()) {
                 "Offline library excerpts:\n$contextBlock\n\nQuestion: $cleanQ\n\nAnswer:"
             } else {
@@ -228,6 +231,26 @@ object OpenSearchAi {
         return sb.toString().trim() to usedSources
     }
 
+    /**
+     * Builds the system prompt for the final answer. When offline excerpts are available the model
+     * should cite them with [1]/[2] AND still give a clear practical answer from general offline
+     * knowledge when the excerpts only partially match, briefly noting which parts came from
+     * general knowledge vs the downloaded packs (never refusing over loosely related excerpts).
+     */
+    internal fun buildAnswerSystemPrompt(hasExcerpts: Boolean): String {
+        return if (hasExcerpts) {
+            "You are Open Search, a helpful offline knowledge assistant. Answer the user's question clearly and practically using the offline library excerpts provided below. " +
+                "Use the most relevant excerpts and cite them with source numbers like [1] or [2]. " +
+                "If the excerpts are only partially relevant, or don't directly answer the question, STILL give a clear, practical answer from your general offline knowledge, " +
+                "briefly noting which parts came from general knowledge and which came from the downloaded packs. " +
+                "Never refuse just because the excerpts don't contain the answer. " +
+                "Use short bullet points or clear steps when helpful. " +
+                "Do not invent fake statistics or citations. Keep the answer concise, accurate, and easy to listen to."
+        } else {
+            "You are Open Search, a helpful offline knowledge assistant. No directly matching article was found in the user's downloaded packs, so give a concise, practical general-knowledge answer and note briefly that it wasn't found in the downloaded offline packs."
+        }
+    }
+
     internal fun parseTopics(raw: String): List<String> {
         if (raw.isBlank()) return emptyList()
         return raw.replace('\n', ',')
@@ -238,7 +261,7 @@ object OpenSearchAi {
             }
             .filter { it.length in 2..42 && !it.startsWith("topic", ignoreCase = true) }
             .distinctBy { it.lowercase() }
-            .take(7)
+            .take(8)
     }
 
     /** Strips Qwen3 `<think>...</think>` reasoning blocks cleanly (including mid-stream incomplete tags). */
