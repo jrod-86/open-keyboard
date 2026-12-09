@@ -51,7 +51,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -60,6 +63,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Open Waves test 369 (Jarrod): Free, open-source Internet Radio tab powered by Radio Browser (radio-browser.info).
@@ -94,7 +98,8 @@ object InternetRadio {
 
     val favourites = mutableStateListOf<RadioStation>()
     @Volatile private var loadedFavs = false
-    private val cache = HashMap<String, List<RadioStation>>()
+    private val cache = ConcurrentHashMap<String, List<RadioStation>>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private fun favFile(ctx: Context) = File(ctx.filesDir, "music/radio_favs.json")
 
@@ -137,7 +142,7 @@ object InternetRadio {
                     put("codec", s.codec); put("bitrate", s.bitrate); put("favicon", s.favicon)
                 })
             }
-            favFile(ctx).apply { parentFile?.mkdirs() }.writeText(arr.toString())
+            WavesNet.writeTextAtomically(favFile(ctx), arr.toString())
         }
     }
 
@@ -184,14 +189,13 @@ object InternetRadio {
 
     fun pingClick(stationId: String) {
         if (stationId.startsWith("custom_")) return
-        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+        scope.launch {
             runCatching {
                 val conn = (URL("${servers[0]}/json/url/$stationId").openConnection() as HttpURLConnection).apply {
                     connectTimeout = 5000; readTimeout = 5000
                     setRequestProperty("User-Agent", "OpenWaves/1.0 (OpenKeyboard; GPL-3.0)")
                 }
-                conn.inputStream.use { it.read() }
-                conn.disconnect()
+                try { conn.inputStream.use { it.read() } } finally { conn.disconnect() }
             }
         }
     }
@@ -200,14 +204,7 @@ object InternetRadio {
         var lastErr: Throwable? = null
         for (base in servers) {
             try {
-                val conn = (URL(base + path).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 9000; readTimeout = 12000
-                    setRequestProperty("User-Agent", "OpenWaves/1.0 (OpenKeyboard; GPL-3.0)")
-                }
-                val code = conn.responseCode
-                if (code != 200) { conn.disconnect(); throw IllegalStateException("HTTP $code") }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                conn.disconnect()
+                val body = WavesNet.httpGetText(base + path, maxBytes = WavesNet.MAX_TEXT_BYTES, connectMs = 9_000, readMs = 12_000)
                 val arr = JSONArray(body)
                 val out = ArrayList<RadioStation>(arr.length())
                 val seen = HashSet<String>()
@@ -230,6 +227,8 @@ object InternetRadio {
                     )
                 }
                 return Result.success(out)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 lastErr = e
             }

@@ -77,6 +77,7 @@ object TagEdit {
     /** set by the activity: reload the library */
     var afterSave: (() -> Unit)? = null
     private var waiting: Pair<Song, Map<FieldKey, String>>? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val FIELDS = listOf(
         FieldKey.TITLE to "Song name", FieldKey.ARTIST to "Artist", FieldKey.ALBUM to "Album", FieldKey.ALBUM_ARTIST to "Album artist",
@@ -109,7 +110,7 @@ object TagEdit {
 
     private fun writeInBackground(ctx: Context, s: Song, values: Map<FieldKey, String>) {
         val app = ctx.applicationContext
-        CoroutineScope(Dispatchers.IO).launch {
+        scope.launch {
             val err = runCatching { write(app, s, values) }.exceptionOrNull()
             if (err == null) {
                 // the phone re-reads the file in a while: show the new info straight away
@@ -448,7 +449,7 @@ object Announcer {
      * 1) 85 Hz HPF  2) +1.6 dB @ 160 Hz subtle warmth  3) +1.8 dB @ 2.8 kHz vocal clarity/presence
      * 4) -2.0 dB @ 5.8 kHz narrow de-esser  5) +1.0 dB @ 8.5 kHz open air  6) gentle compressor  7) tiny ~3.5% booth ambience.
      */
-    private fun warmBroadcastVoice(samples: FloatArray, rate: Int): FloatArray {
+    internal fun warmBroadcastVoice(samples: FloatArray, rate: Int): FloatArray {
         if (samples.size < 64) return samples
         val sr = rate.toDouble()
         fun applyBiquad(buf: FloatArray, b0: Double, b1: Double, b2: Double, a0: Double, a1: Double, a2: Double) {
@@ -602,9 +603,10 @@ object Announcer {
     private val recentAngles = ArrayDeque<Int>()
     private val recentLines = ArrayDeque<String>()
     private var sinceStationId = 2
+    private val historyLock = Any()
 
-    private fun pickFresh(size: Int, history: ArrayDeque<Int>): Int {
-        if (size <= 1) return 0
+    private fun pickFresh(size: Int, history: ArrayDeque<Int>): Int = synchronized(historyLock) {
+        if (size <= 1) return@synchronized 0
         val keep = (size * 3 / 4).coerceIn(1, 18)
         var idx = rng.nextInt(size)
         for (tries in 0 until 20) {
@@ -613,11 +615,11 @@ object Announcer {
         }
         history.addLast(idx)
         while (history.size > keep) history.removeFirst()
-        return idx
+        idx
     }
 
-    private fun pickFreshTagged(items: List<Pair<String, String>>, history: ArrayDeque<String>): String {
-        if (items.size <= 1) return items.firstOrNull()?.second.orEmpty()
+    private fun pickFreshTagged(items: List<Pair<String, String>>, history: ArrayDeque<String>): String = synchronized(historyLock) {
+        if (items.size <= 1) return@synchronized items.firstOrNull()?.second.orEmpty()
         val keep = (items.size * 3 / 4).coerceIn(1, 14)
         var pick = items[rng.nextInt(items.size)]
         for (tries in 0 until 20) {
@@ -626,7 +628,7 @@ object Announcer {
         }
         history.addLast(pick.first)
         while (history.size > keep) history.removeFirst()
-        return pick.second
+        pick.second
     }
 
     /** What the DJ says. Uses Instant built-in lines, Quick AI (1.1 GB), or Better AI (2.5 GB) with accuracy checks. */
@@ -656,8 +658,11 @@ object Announcer {
         val lenIdx = length(ctx)
         val who = STYLES.getOrElse(styleIdx) { STYLES[0] }.second
         // Drop the station name ("You're listening to Open Waves") naturally every ~3-5 songs, never back-to-back
-        val mentionStation = (sinceStationId >= 3 && rng.nextInt(3) == 0) || sinceStationId >= 5
-        sinceStationId = if (mentionStation) 0 else sinceStationId + 1
+        val mentionStation = synchronized(historyLock) {
+            val m = (sinceStationId >= 3 && rng.nextInt(3) == 0) || sinceStationId >= 5
+            sinceStationId = if (m) 0 else sinceStationId + 1
+            m
+        }
 
         val stationRule = if (mentionStation)
             "Naturally mention the station name 'Open Waves' once (e.g. 'You're listening to Open Waves')."
@@ -785,9 +790,11 @@ object Announcer {
                 )
             }
         }
-        val avoidRecent = if (recentLines.isEmpty()) "" else
-            " Recent lines you ALREADY said (DO NOT reuse their opening, structure, jokes, or phrasing): " +
-            recentLines.joinToString(" | ") { "\"${it.take(85)}\"" } + "."
+        val avoidRecent = synchronized(historyLock) {
+            if (recentLines.isEmpty()) "" else
+                " Recent lines you ALREADY said (DO NOT reuse their opening, structure, jokes, or phrasing): " +
+                recentLines.joinToString(" | ") { "\"${it.take(85)}\"" } + "."
+        }
         // Only show a verbatim example to Quick AI (1.5B); Better AI (4B) copies verbatim examples word-for-word!
         val exampleHint = if (mode == 2) "" else " Example: \"${example as String}\""
         val system = "You are $who. Current local time is $timeOfDay. Reply with ONLY what you say out loud: ${lenSpec as String}. " +
@@ -848,8 +855,10 @@ object Announcer {
                     ((titleWord == null || titleWord in low) || (artistWord == null || artistWord in low))
             }
         if (written != null) {
-            recentLines.addLast(written)
-            while (recentLines.size > 4) recentLines.removeFirst()
+            synchronized(historyLock) {
+                recentLines.addLast(written)
+                while (recentLines.size > 4) recentLines.removeFirst()
+            }
             return written
         }
         // test 350 (Jarrod): 5-hour zero-repeat persistent Fisher-Yates shuffle-bag engine for Instant mode & AI fallback
@@ -1179,13 +1188,16 @@ object Announcer {
 
     /** Plays it now (also the settings' "Hear a sample"). Smoothly fades the music down under the DJ voice, then fades back up. */
     fun say(audio: FloatArray, rate: Int = helium314.keyboard.tts.ZonosTts.RATE) {
+        if (rate <= 0 || audio.isEmpty()) return
         hush()
         speaking = scope.launch(Dispatchers.IO) {
             val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
             val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
             val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+            if (min <= 0) return@launch
             val t = runCatching { AudioTrack.Builder().setAudioAttributes(attrs).setAudioFormat(format).setBufferSizeInBytes(maxOf(min, rate * 4 / 2))
                 .setTransferMode(AudioTrack.MODE_STREAM).build() }.getOrNull() ?: return@launch
+            if (t.state != AudioTrack.STATE_INITIALIZED) { runCatching { t.release() }; return@launch }
             track = t
             try {
                 // test 319 (Jarrod): smooth fade-out down to 10% so Savannah is crystal clear over the music
