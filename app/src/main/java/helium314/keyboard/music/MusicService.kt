@@ -55,6 +55,7 @@ class MusicService : MediaLibraryService() {
     private var blender: Crossfader? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val handler = Handler(Looper.getMainLooper())
+    @Volatile private var destroyed = false // test 462: set in onDestroy so delayed callbacks never touch released decks
     private val saveTick = object : Runnable {
         // test 355: save every 60 s only while playing (already saves on pause/transition/destroy)
         override fun run() { if (session?.player?.isPlaying == true) save(); handler.postDelayed(this, 60_000) }
@@ -66,6 +67,7 @@ class MusicService : MediaLibraryService() {
             session?.player?.let { p -> runCatching { Announcer.tick(this@MusicService, p) } }
             val at = MusicState.sleepAt.value
             if (at > 0 && System.currentTimeMillis() >= at) {
+                blender?.cancelBlend() // test 462: stop any in-progress crossfade before the sleep pause
                 session?.player?.pause(); MusicState.sleepAt.value = 0
             }
             handler.postDelayed(this, 1000)
@@ -170,9 +172,10 @@ class MusicService : MediaLibraryService() {
         Leveler.load(this)
         leveler = LevelApplier(this, deckA).also { deckA.addListener(it.listener) }
         Tuning.load(this)
-        scope.launch { Tuning.hz.collect { activeDeck?.let { Tuning.apply(it) } } }
+        // test 462: tuning and speed changes reach the standby deck too while a crossfade is running
+        scope.launch { Tuning.hz.collect { activeDeck?.let { Tuning.apply(it) }; if (blender?.isBlending() == true) standbyDeck?.let { Tuning.apply(it) } } }
         Playback.load(this)
-        scope.launch { Playback.speed.collect { activeDeck?.let { Tuning.apply(it) } } }
+        scope.launch { Playback.speed.collect { activeDeck?.let { Tuning.apply(it) }; if (blender?.isBlending() == true) standbyDeck?.let { Tuning.apply(it) } } }
         scope.launch { Library.load(this@MusicService); handler.post { runCatching { Stems.songChanged(this@MusicService) } }; kotlinx.coroutines.flow.combine(Leveler.mode, Leveler.level, Leveler.custom) { a, b, c -> Triple(a, b, c) }.collect { leveler?.apply() } }
         restore(deckA)
         MusicSettings.load(this)
@@ -187,6 +190,8 @@ class MusicService : MediaLibraryService() {
                 activeDeck = newActive
                 standbyDeck = oldActive
                 MusicState.audioSession = newActive.audioSessionId
+                // test 462: a crossfaded song still counts as played for the no-repeat ShuffleBag
+                if (newActive.shuffleModeEnabled) newActive.currentMediaItem?.mediaId?.toLongOrNull()?.let { ShuffleBag.markPlayed(this@MusicService, it) }
                 leveler?.swapPlayer(newActive)
                 applyTracks(newActive, newActive.currentTracks)
                 PlayerWidget.player = newActive
@@ -222,13 +227,21 @@ class MusicService : MediaLibraryService() {
             val heard = added.orEmpty().any { it.type in listOf(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
                 android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET, android.media.AudioDeviceInfo.TYPE_USB_HEADSET) || (android.os.Build.VERSION.SDK_INT >= 31 && it.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET) }
             val p = session?.player ?: return
-            if (heard && !p.isPlaying && p.mediaItemCount > 0) handler.postDelayed({ if (!p.isPlaying) { p.prepare(); p.play() } }, 1500)
+            if (heard && !p.isPlaying && p.mediaItemCount > 0) handler.postDelayed({
+                // test 462: re-read the live player: the deck may have swapped or the service may be destroyed by now
+                if (destroyed) return@postDelayed
+                val cur = session?.player ?: return@postDelayed
+                if (!cur.isPlaying) { cur.prepare(); cur.play() }
+            }, 1500)
         }
         override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>?) { Eq.deviceChanged(this@MusicService) }
     }
 
     override fun onDestroy() {
+        destroyed = true
         runCatching { (getSystemService(AUDIO_SERVICE) as android.media.AudioManager).unregisterAudioDeviceCallback(devices) }
+        // test 462: hush the DJ before the decks are torn down underneath it
+        runCatching { Announcer.hush() }
         save()
         handler.removeCallbacksAndMessages(null)
         scope.cancel()
@@ -285,7 +298,8 @@ class MusicService : MediaLibraryService() {
             val items = ids.mapNotNull { lib.byId[it]?.toMediaItem() }
             if (items.isEmpty()) return@launch
             val index = p.getInt("index", 0).coerceIn(0, items.size - 1)
-            player.setMediaItems(items, index, p.getLong("pos", 0))
+            // test 462: a negative/corrupted saved position must never crash setMediaItems
+            player.setMediaItems(items, index, p.getLong("pos", 0).coerceAtLeast(0L))
             player.shuffleModeEnabled = p.getBoolean("shuffle", false)
             player.repeatMode = p.getInt("repeat", Player.REPEAT_MODE_OFF)
             player.prepare()

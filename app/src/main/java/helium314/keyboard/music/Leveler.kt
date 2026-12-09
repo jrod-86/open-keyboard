@@ -52,6 +52,8 @@ object Leveler {
     /** "Measure all my music": done / total, null when not running */
     val scan = MutableStateFlow<Pair<Int, Int>?>(null)
     private var scanJob: Job? = null
+    /** test 462: songs whose loudness analysis is already running, mapped to the callbacks waiting on them, so rapid skipping never spawns duplicate parallel decoders and never drops a caller's callback. */
+    private val inFlight = HashMap<Long, MutableList<() -> Unit>>()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("music", Context.MODE_PRIVATE)
@@ -68,7 +70,8 @@ object Leveler {
 
     fun tags(list: List<Metadata>): Tags {
         var t: Float? = null; var a: Float? = null
-        fun db(v: String) = v.trim().removeSuffix("dB").removeSuffix("db").trim().replace(',', '.').toFloatOrNull()
+        // test 462: strip "dB"/"DB"/"Db" case-insensitively and reject NaN/Infinity tags
+        fun db(v: String) = v.trim().replace(Regex("(?i)db$"), "").trim().replace(',', '.').toFloatOrNull()?.takeIf { it.isFinite() }
         for (md in list) for (i in 0 until md.length()) {
             val e = md[i]
             val (k, v) = when (e) {
@@ -104,7 +107,8 @@ object Leveler {
 
     /** Turn down as much as needed; turn up at most 6 dB (9 dB for the louder levels), the limiter keeps it clean. */
     fun gainFor(lufs: Float?): Float {
-        if (lufs == null) return 0f
+        // test 462: a missing or corrupt measurement must never poison the volume math
+        if (lufs == null || !lufs.isFinite()) return 0f
         val target = target()
         // louder targets need more room to turn quiet songs up; the limiter keeps it clean
         return (target - lufs).coerceIn(-20f, if (target >= -10f) 12f else if (target >= -14f) 9f else 6f)
@@ -112,7 +116,26 @@ object Leveler {
 
     /** Works out the song's loudness if we don't know it yet (a second or two), in the background. */
     fun measure(ctx: Context, song: Song, then: () -> Unit) {
-        scope.launch { BeatMap.analyze(ctx, song); withContext(Dispatchers.Main) { then() } }
+        // test 462: one analysis per song at a time - rapid skips queue their callbacks onto the running analysis
+        val launching = synchronized(inFlight) {
+            val queued = inFlight[song.id]
+            if (queued != null) {
+                queued.add(then)
+                false
+            } else {
+                inFlight[song.id] = mutableListOf(then)
+                true
+            }
+        }
+        if (!launching) return
+        scope.launch {
+            try {
+                BeatMap.analyze(ctx, song)
+            } finally {
+                val callbacks = synchronized(inFlight) { inFlight.remove(song.id) }
+                withContext(Dispatchers.Main) { callbacks?.forEach { cb -> runCatching { cb() } } }
+            }
+        }
     }
 
     /** Test 315: "Measure all now" is the same first listen Moods uses: in the background, keeps the phone awake, and carries on where it stopped. */
@@ -137,25 +160,33 @@ object Leveler {
 object Tuning {
     val choices = listOf(440f, 432f, 444f)
     val hz = MutableStateFlow(440f)
-    fun load(ctx: Context) { hz.value = ctx.getSharedPreferences("music", Context.MODE_PRIVATE).getFloat("tuning_hz", 440f) }
-    fun set(ctx: Context, v: Float) { hz.value = v; ctx.getSharedPreferences("music", Context.MODE_PRIVATE).edit().putFloat("tuning_hz", v).apply() }
-    fun apply(player: Player) { player.playbackParameters = androidx.media3.common.PlaybackParameters(Playback.speed.value, hz.value / 440f) }
+    /** test 462: corrupted prefs can hold NaN/Infinity/garbage — always hand ExoPlayer a sane pitch. */
+    internal fun sanitizeHz(v: Float): Float = if (v.isFinite()) v.coerceIn(400f, 480f) else 440f
+    /** test 462: clamp speed to 0.25..4 (fallback 1) and pitch to sanitizedHz/440, so ExoPlayer can never throw. */
+    internal fun safePlaybackParameters(speed: Float, hz: Float): androidx.media3.common.PlaybackParameters {
+        val s = if (speed.isFinite()) speed.coerceIn(0.25f, 4f) else 1f
+        return androidx.media3.common.PlaybackParameters(s, sanitizeHz(hz) / 440f)
+    }
+    fun load(ctx: Context) { hz.value = sanitizeHz(ctx.getSharedPreferences("music", Context.MODE_PRIVATE).getFloat("tuning_hz", 440f)) }
+    fun set(ctx: Context, v: Float) { hz.value = sanitizeHz(v); ctx.getSharedPreferences("music", Context.MODE_PRIVATE).edit().putFloat("tuning_hz", hz.value).apply() }
+    fun apply(player: Player) { player.playbackParameters = safePlaybackParameters(Playback.speed.value, hz.value) }
 }
 
 /** Applies the volume change to the player. Lives in the music service. */
 class LevelApplier(private val ctx: Context, private var player: ExoPlayer) {
     private var enhancer: LoudnessEnhancer? = null
     private var session = 0
+    @Volatile private var released = false // test 462: after release() nothing may touch the player or enhancer again
     var tags: Leveler.Tags? = null
     /** the volume the leveler wants for this song, before song blending (test 299) fades it */
     private var wanted = 1f
     /** test 299: song blending turns this down at the end of a song and up at the start of the next */
     var fade = 1f
-        set(v) { field = v.coerceIn(0f, 1f); player.volume = wanted * field }
+        set(v) { if (released) return; field = v.coerceIn(0f, 1f); player.volume = wanted * field }
 
     /** test 356: switch to the newly active crossfade deck without interrupting its audio */
     fun swapPlayer(newPlayer: ExoPlayer) {
-        if (player === newPlayer) return
+        if (released || player === newPlayer) return
         player.removeListener(listener)
         runCatching { enhancer?.release() }; enhancer = null; session = 0
         player = newPlayer
@@ -174,6 +205,7 @@ class LevelApplier(private val ctx: Context, private var player: ExoPlayer) {
     }
 
     fun apply() {
+        if (released) return
         val mode = Leveler.mode.value
         val id = player.currentMediaItem?.mediaId?.toLongOrNull()
         val song = id?.let { Library.cached?.byId?.get(it) }
@@ -181,7 +213,7 @@ class LevelApplier(private val ctx: Context, private var player: ExoPlayer) {
         val lufs = Leveler.loudness(ctx, song, tags, mode == Leveler.ALBUM)
         if (lufs == null && song != null && tags?.track == null) {
             // not measured yet: measure now, then set the level (keep the current one meanwhile)
-            Leveler.measure(ctx, song) { if (player.currentMediaItem?.mediaId == id.toString()) apply() }
+            Leveler.measure(ctx, song) { if (!released && player.currentMediaItem?.mediaId == id.toString()) apply() }
             return
         }
         val g = Leveler.gainFor(lufs)
@@ -191,6 +223,7 @@ class LevelApplier(private val ctx: Context, private var player: ExoPlayer) {
 
     /** Measure the next song in the queue ahead of time, so it starts at the right level. */
     fun prepareNext() {
+        if (released) return
         if (Leveler.mode.value == Leveler.OFF) return
         val i = player.nextMediaItemIndex
         if (i == androidx.media3.common.C.INDEX_UNSET) return
@@ -214,9 +247,14 @@ class LevelApplier(private val ctx: Context, private var player: ExoPlayer) {
         }
     }
 
-    fun release() { runCatching { enhancer?.release() }; enhancer = null }
+    fun release() {
+        released = true
+        runCatching { player.removeListener(listener) }
+        runCatching { enhancer?.release() }; enhancer = null; session = 0
+    }
 
     val listener = object : Player.Listener {
-        override fun onAudioSessionIdChanged(audioSessionId: Int) { enhancer?.release(); enhancer = null; apply() }
+        // test 462: a late session-id callback after release() must never recreate the enhancer
+        override fun onAudioSessionIdChanged(audioSessionId: Int) { if (released) return; runCatching { enhancer?.release() }; enhancer = null; apply() }
     }
 }

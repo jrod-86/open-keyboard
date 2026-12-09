@@ -66,7 +66,8 @@ class Crossfader(
                 if (nextIndex == C.INDEX_UNSET) return 1000L
                 val item = active.getMediaItemAt(nextIndex)
                 val next = item.mediaId.toLongOrNull()?.let { Library.cached?.byId?.get(it) }
-                if (cur != null && next != null && cur.albumId == next.albumId && next.track == cur.track + 1 && cur.album != "Unknown album") return 1000L
+                // test 462: podcasts, audiobooks and internet radio streams are never crossfaded; gapless same-album tracks don't either
+                if (shouldSkipBlend(active.currentMediaItem?.mediaId, item.mediaId, cur, next)) return 1000L
                 fromIndex = active.currentMediaItemIndex
                 nextId = item.mediaId
                 nextVol = leveler()?.volumeFor(next) ?: 1f
@@ -93,7 +94,12 @@ class Crossfader(
                 }
                 if (!active.playWhenReady) { if (standby.isPlaying) standby.pause(); return 250L }
                 else if (!standby.playWhenReady) standby.play()
-                val remaining = (active.duration - active.currentPosition).coerceAtLeast(0)
+                // test 462: mid-blend speed or tuning (e.g. 432 Hz) changes apply to both decks
+                if (standby.playbackParameters != active.playbackParameters) standby.playbackParameters = active.playbackParameters
+                // test 462: an error/reset mid-blend must never force a corrupt completeSwap
+                val dur = active.duration
+                if (dur == C.TIME_UNSET || dur <= 0L) { cancel(); return 500L }
+                val remaining = (dur - active.currentPosition).coerceAtLeast(0)
                 val t = (1f - remaining.toFloat() / blendMs()).coerceIn(0f, 1f)
                 leveler()?.fade = cos(t * PI / 2).toFloat()
                 standby.volume = nextVol * sin(t * PI / 2).toFloat()
@@ -114,8 +120,8 @@ class Crossfader(
     private fun completeSwap(active: ExoPlayer, standby: ExoPlayer) {
         val count = active.mediaItemCount
         if (count > 0) {
-            val resolvedIdx = (0 until count).firstOrNull { active.getMediaItemAt(it).mediaId == nextId }
-                ?: nextIndex.coerceIn(0, count - 1)
+            // test 462: resolve the exact upcoming slot even when the queue contains duplicate song IDs
+            val resolvedIdx = resolveSwapIndex((0 until count).map { active.getMediaItemAt(it).mediaId }, nextIndex, nextId)
             val before = (0 until resolvedIdx).map { active.getMediaItemAt(it) }
             val after = ((resolvedIdx + 1) until count).map { active.getMediaItemAt(it) }
             if (before.isNotEmpty()) standby.addMediaItems(0, before)
@@ -158,5 +164,33 @@ class Crossfader(
         }
         leveler()?.fade = 1f
         stage = Stage.IDLE
+    }
+
+    /** test 462: true while the two decks are crossfading. */
+    fun isBlending(): Boolean = stage == Stage.BLEND
+
+    /** test 462: stop a blend early (sleep timer, service teardown) without waiting for the next tick. */
+    fun cancelBlend() { if (stage != Stage.IDLE) cancel() }
+
+    companion object {
+        /** Podcasts, audiobooks and internet radio streams never crossfade into music. */
+        internal fun isNonMusicMediaId(mediaId: String?): Boolean =
+            mediaId != null && (mediaId.startsWith("pod:") || mediaId.startsWith("book:") || mediaId.startsWith("radio:"))
+
+        /** Skip the blend for non-music media, or for gapless same-album consecutive tracks. */
+        internal fun shouldSkipBlend(curMediaId: String?, nextMediaId: String?, cur: Song?, next: Song?): Boolean {
+            if (isNonMusicMediaId(curMediaId) || isNonMusicMediaId(nextMediaId)) return true
+            // albums made to play without gaps (live albums, DJ mixes): the songs already run into each other
+            return cur != null && next != null && cur.albumId == next.albumId && next.track == cur.track + 1 && cur.album != "Unknown album"
+        }
+
+        /** test 462: find the exact upcoming slot, even when the queue contains duplicate song IDs. */
+        internal fun resolveSwapIndex(mediaIds: List<String>, nextIndex: Int, nextId: String): Int {
+            if (nextIndex in mediaIds.indices && mediaIds[nextIndex] == nextId) return nextIndex
+            val found = mediaIds.indexOf(nextId)
+            if (found >= 0) return found
+            if (mediaIds.isEmpty()) return 0
+            return nextIndex.coerceIn(0, mediaIds.lastIndex)
+        }
     }
 }
