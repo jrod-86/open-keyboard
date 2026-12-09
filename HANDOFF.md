@@ -3,8 +3,8 @@
 - **Last updated:** 2026-12-09 by Gemini (Antigravity)
 - **Brand suite:** **O-Board** (keyboard) + **Open Hub** (built-in mini app store / plugins) + **Open Waves** (music player) + **Open Read** (offline book reader) + **Open Torrent** (BitTorrent search & downloader) + **Open Chat** (offline local AI chat) + **Open Search** (offline knowledge search engine)
 - **Active branch:** `claude/open-torrent` (branched from `main` after merging PR #19 `claude/book-reader`)
-- **Latest APK:** **test 461** (GitHub Pre-Release `test-461` → `OBoard-test461.apk`, signed with shared `app/debug.keystore`)
-- **Next build number:** **test 462**
+- **Latest APK:** **test 462** (GitHub Pre-Release `test-462` → `OBoard-test462.apk`, signed with shared `app/debug.keystore`)
+- **Next build number:** **test 463**
 
 ## Confirmed Working on S24 (23–28 Nov)
 - ✅ Custom volume level, Hide any tab, Measure All
