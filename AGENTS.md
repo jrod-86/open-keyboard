@@ -1,15 +1,21 @@
 # Open Keyboard (O-Board) & Open Waves — Agent Instructions
 
-This repo is worked on by **two AIs taking turns**:
-- **Claude** (typically Fri–Sun)
-- **Gemini / Antigravity** (typically Mon–Thu)
+This repo is run full-time by **Gemini (Antigravity)** (with Jarrod's local dual-GPU Goose workers). The old Mon–Thu / Fri–Sun Claude rotation is retired.
 
 GitHub is the **single source of truth** — never rely on private chat memory.
+
+## Separate Parallel Workflows (Do Not Cross Streams)
+Jarrod runs **two separate chats / workspaces** on this repo at the same time:
+1. **Main Software Development chat (active dev branch, currently `claude/open-torrent`):**
+   - Owns all Android app code (`app/`), hardening passes, unit tests, `HANDOFF.md`, `docs/master-index/06-test-log.md`, and test APK builds/releases.
+2. **Sticker Pack Pipeline chat (separate workspace, e.g. `100-pack-sticker`):**
+   - Dedicated to building and publishing sticker packs (`stickers-src/` → `origin/stickers` branch).
+   - Keep separate from app coding: do **not** edit Android app code (`app/`), build/publish APKs, or rebase onto `claude/open-torrent` unless Jarrod explicitly asks.
 
 ## Session Start & End Routine
 1. **Start of every session:** `git pull` on the active branch, then read **`HANDOFF.md`** first.
 2. **End of every session:** Commit and push all changes, update **`HANDOFF.md`** (and `docs/master-index/06-test-log.md` if a new test APK was built), and leave the working tree clean.
-3. **Branch rule:** While Claude Code web shares a branch, keep the active branch named `claude/*` (e.g. `claude/project-thread-1y9nzr` until PR #12 is merged), or merge finished work to `main` before switching AIs.
+3. **Branch rule:** Keep active app development on `claude/open-torrent` (or feature worktrees branched from it and fast-forward merged back) until Jarrod is ready to merge to `main`. Keep sticker pack publishing on `origin/stickers`.
 
 ## Where Documentation Lives
 - `HANDOFF.md` — live relay baton (latest `testN`, what changed, what needs S24 phone testing, next priorities)
@@ -30,6 +36,6 @@ GitHub is the **single source of truth** — never rely on private chat memory.
 - **Test device:** Samsung Galaxy S24 (Australia).
 
 ## Test APK Numbering & Publishing
-- Always check `HANDOFF.md` and `origin/apk` before picking a build number — never reuse a number.
-- Build: `./gradlew assembleDebug` → publish as `OpenKeyboard-testN.apk` on branch `apk`, keeping ~15 recent APKs.
-- Download URL format: `https://github.com/jrod-86/open-keyboard/raw/apk/OpenKeyboard-testN.apk`
+- Always check `HANDOFF.md` and `gh release list -R jrod-86/open-keyboard` before picking a build number — never reuse a number.
+- Build: `./gradlew assembleDebug` (signed with shared `app/debug.keystore`) → publish as GitHub Pre-Release `test-N` with asset `OBoard-testN.apk`.
+- Download URL format: `https://github.com/jrod-86/open-keyboard/releases/download/test-N/OBoard-testN.apk`
