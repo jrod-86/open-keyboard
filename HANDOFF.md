@@ -37,3 +37,9 @@
 ## Outstanding S24 Phone Testing
 - [ ] **Open Waves optional extras (if desired):** Lyrics editor, Year in music. *(Android Auto skipped for now — car head unit connection issues.)*
 - [ ] **Keyboard remaining items:** Khmer tile names (native-speaker check), full animated sticker packs (PC pipeline).
+
+## Sticker Packs — 100-pack-sticker chat (2026-12-10)
+- **Pack #14 "Medusa"** PUBLISHED to `origin/stickers` (commit e287647): `medusa` (Free 50) + `medusa-pro` (Pro 50) WebP zips, WhatsApp zips, `medusa-alt/` GIFs, icons + previews; catalog.json v1 entries `medusa` / `medusa-pro`.
+- Pack sources kept at `C:\AI\tools\open-keyboard\01-stickers\14-medusa` (stills v1, animated v1, medusa_base.png). All 100 clips passed vision audit (the one `qc_error` timeout on #088 was verified clean manually).
+- Pipeline learning: MiniMax H3 prompts must be **POSITIVE-ONLY** — naming an unwanted object summons it ("no trench coat" summoned the coat). Use per-clip `--species` variants for coat-less / tail-less shots and set the manifest `shot` column per row (bust vs full-body).
+- Next pack: follow `o-board-100-pack-stickers` WORKFLOW-SOP.md; check `origin/apk`/test log for numbering before starting.
