@@ -384,6 +384,42 @@
       "version": 1,
       "whatsapp": "little-stumpy-pro-wa.zip",
       "preview": "little-stumpy-pro-preview.webp"
+    },
+    {
+      "id": "medusa",
+      "name": "Medusa",
+      "author": "jrod",
+      "license": "CC0",
+      "source": "https://github.com/jrod-86/open-keyboard",
+      "credit": "",
+      "count": 50,
+      "featured": true,
+      "tier": "free",
+      "icon": "medusa-icon.png",
+      "zip": "medusa.zip",
+      "alt": "medusa-alt/",
+      "size": 49372152,
+      "version": 1,
+      "whatsapp": "medusa-wa.zip",
+      "preview": "medusa-preview.webp"
+    },
+    {
+      "id": "medusa-pro",
+      "name": "Medusa Pro",
+      "author": "jrod",
+      "license": "CC0",
+      "source": "https://github.com/jrod-86/open-keyboard",
+      "credit": "Top Meme Gags, Swagger, Action & Holiday Specials",
+      "count": 50,
+      "featured": true,
+      "tier": "pro",
+      "icon": "medusa-pro-icon.png",
+      "zip": "medusa-pro.zip",
+      "alt": "medusa-alt/",
+      "size": 48757222,
+      "version": 1,
+      "whatsapp": "medusa-pro-wa.zip",
+      "preview": "medusa-pro-preview.webp"
     }
   ]
 }
