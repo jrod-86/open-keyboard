@@ -54,3 +54,4 @@
   - `character.template.json` adds `anim_prefix`, `max_attempts: 6`, `auto_shot_switch_min_attempt: 3`. WORKFLOW-SOP.md, 03-CHANGELOG.md, 01-CURRENT-STATE.md all updated to v7.
 - **Pack #15 Bowling Pin** (built on v6) remains at the user review gate: 100/100 stills + webms at `C:\AI\tools\open-keyboard\01-stickers\15-Bowling-pin`, audit 98/100 with advisory #13/#66 accepted. Tidy + publish ONLY after explicit user approval. v7 applies from pack #16 onward.
 - **Next:** pack #16 via `run_pipeline.py --config <character.json>` after user supplies the base-image target.
+- **Vision QC reality check (2026-12-11):** `8094` verified live serving **Qwen4-35B-A3B** (vision-capable); Inkling 2 Mini on `8092` is **not running**. Docs corrected to name Qwen4-35B as the primary Vision QC (`01-CURRENT-STATE.md`, `WORKFLOW-SOP.md` Step 1/3 + manual audit command, `ask_vision.py` example). Scripts already auto-detect `8092 → 8094`, so no code change needed.
