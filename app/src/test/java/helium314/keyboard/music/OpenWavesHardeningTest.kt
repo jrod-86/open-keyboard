@@ -21,6 +21,8 @@ import org.junit.Test
  * Job 9c (App 9): unit tests for the hardened Open Waves helpers:
  *  - [WavesHttp.resolveRedirect]: http/https-only targets, blank rejection,
  *    https -> http downgrade rejection (also with requireHttps),
+ *  - [WavesHttp.normalizeUrl]: bare/http -> https upgrade, loopback kept, scheme rejection
+ *    (Decision 1 d1-cleartext-http),
  *  - [WavesHttp.readBounded]: 8 KB-chunked size cap (at-cap, under-cap, empty, over-cap),
  *  - [WavesHttp.openFollowRedirects] / [WavesHttp.httpGetText]: end-to-end against a local
  *    com.sun.net.httpserver.HttpServer (redirect following, non-200 handling, declared and
@@ -66,9 +68,48 @@ class OpenWavesHardeningTest {
     }
 
     @Test
+    fun resolveRedirect_downgradeMessageMentionsHttps() {
+        val e = assertThrows(IOException::class.java) { WavesHttp.resolveRedirect("https://example.com/a", "http://example.com/b", false) }
+        assertTrue(e.message!!.contains("HTTPS"))
+    }
+
+    @Test
     fun resolveRedirect_rejectsPlainHttpWhenRequireHttps() {
         assertThrows(IOException::class.java) { WavesHttp.resolveRedirect("http://example.com/a", "http://example.com/b", true) }
         assertThrows(IOException::class.java) { WavesHttp.resolveRedirect("https://example.com/a", "http://example.com/b", true) }
+    }
+
+    // ---------------------------------------------------------------- normalizeUrl (Decision 1)
+
+    @Test
+    fun normalizeUrl_upgradesBareDomainsToHttps() {
+        assertEquals("https://example.com", WavesHttp.normalizeUrl("example.com"))
+        assertEquals("https://example.com/path?q=1", WavesHttp.normalizeUrl("  example.com/path?q=1  "))
+        // Ports are kept (the colon is a port, not a foreign scheme).
+        assertEquals("https://example.com:8080/feed", WavesHttp.normalizeUrl("example.com:8080/feed"))
+    }
+
+    @Test
+    fun normalizeUrl_upgradesNonLocalhostHttpToHttps() {
+        assertEquals("https://example.com/x", WavesHttp.normalizeUrl("http://example.com/x"))
+        assertEquals("https://EXAMPLE.com", WavesHttp.normalizeUrl("HTTP://EXAMPLE.com"))
+    }
+
+    @Test
+    fun normalizeUrl_keepsLocalhostCleartext() {
+        assertEquals("http://localhost:8080/mcp", WavesHttp.normalizeUrl("http://localhost:8080/mcp"))
+        assertEquals("http://127.0.0.1:9000/say", WavesHttp.normalizeUrl("http://127.0.0.1:9000/say"))
+    }
+
+    @Test
+    fun normalizeUrl_passesThroughHttps() {
+        assertEquals("https://example.com/x", WavesHttp.normalizeUrl("https://example.com/x"))
+    }
+
+    @Test
+    fun normalizeUrl_rejectsNonHttpSchemesAndBlank() {
+        for (raw in listOf("", "   ", "file:///etc/passwd", "ftp://example.com/f", "javascript:alert(1)"))
+            assertThrows("should reject: '$raw'", IOException::class.java) { WavesHttp.normalizeUrl(raw) }
     }
 
     // ---------------------------------------------------------------- readBounded
