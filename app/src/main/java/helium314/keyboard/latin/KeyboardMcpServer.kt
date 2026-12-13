@@ -88,7 +88,7 @@ object KeyboardMcpServer {
         }
     }
 
-    private fun handle(ctx: Context, s: Socket) {
+    internal fun handle(ctx: Context, s: Socket) {
         s.soTimeout = 15_000
         val input = BufferedInputStream(s.getInputStream())
         val requestLine = readLine(input) ?: return

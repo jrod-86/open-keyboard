@@ -110,7 +110,7 @@ object McpServers {
     }
 
     /** Turns what was typed after the command into the tool's arguments. */
-    private fun arguments(tool: Tool, typed: String): JSONObject {
+    internal fun arguments(tool: Tool, typed: String): JSONObject {
         val args = JSONObject()
         val pairs = Regex("(\\w+)=(\"[^\"]*\"|\\S+)").findAll(typed).toList()
         val props = tool.schema?.optJSONObject("properties")
