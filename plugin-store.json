@@ -9,6 +9,7 @@
       "author": "Open Keyboard",
       "source": "https://github.com/jrod-86/open-keyboard/tree/claude/project-thread-t657j2/installer-plugin",
       "download": "https://github.com/jrod-86/open-keyboard/raw/apk/OpenKeyboard-plugin-installer.apk",
+      "sha256": "291e2b516adf62f0451048a808b220ab89fb306e27dc19953b6e05e31924e15c",
       "offline": false,
       "size": "1 MB"
     },
@@ -20,6 +21,7 @@
       "author": "Open Keyboard",
       "source": "https://github.com/jrod-86/open-keyboard/tree/claude/project-thread-t657j2/plugin-starter",
       "download": "https://github.com/jrod-86/open-keyboard/raw/apk/OpenKeyboard-plugin-hello.apk",
+      "sha256": "0d9ea21a41b0119092f3730728a30822fda05ed25d2f30a9d1d880c8ff60c9f6",
       "offline": true,
       "size": "1 MB"
     }
