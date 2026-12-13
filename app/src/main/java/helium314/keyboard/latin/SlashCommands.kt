@@ -121,9 +121,13 @@ object SlashCommands {
         return Match(0, options.joinToString("   ") { "/" + it.name }, null)
     }
 
+    /** Open Keyboard: privacy gate — no slash-command chip while in incognito mode. */
+    internal fun chipAllowed(mIncognitoModeEnabled: Boolean): Boolean = !mIncognitoModeEnabled
+
     /** The chip for the suggestion bar, or null if no command is being typed. */
     fun chip(ime: LatinIME, parent: ViewGroup): View? {
         if (!Plugins.isOn(ime, "slash")) return null
+        if (!chipAllowed(ime.mSettings.current.mIncognitoModeEnabled)) return null
         if (ime.currentInputConnection == null) return null
         // Open Keyboard: runs after every key press; the keyboard's own copy of the text avoids asking the app
         val match = match(ime.mInputLogic.mConnection.getTextBeforeCursor(200, 0), ime) ?: return null

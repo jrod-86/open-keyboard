@@ -416,4 +416,56 @@ class KeyboardCorePrivacyTest {
         assertNull(ClipboardHistoryManager.codeIn("123456 and 789012"))
         assertNull(ClipboardHistoryManager.codeIn("a".repeat(301)))
     }
+    // ---------- Incognito privacy gates (Job 3c) ----------
+
+    @Test
+    fun textShortcutsExpandOnSpaceIncognitoRefusesToExpand() {
+        val ic = mockIc()
+        Mockito.`when`(ic.getTextBeforeCursor(64, 0)).thenReturn("omw")
+        assertFalse(TextShortcuts.expandOnSpace(ctx, ic, {}, { _, _ -> }, incognito = true))
+        Mockito.verify(ic, Mockito.never()).commitText(Mockito.anyString(), Mockito.anyInt())
+        Mockito.verify(ic, Mockito.never()).deleteSurroundingText(Mockito.anyInt(), Mockito.anyInt())
+    }
+
+    @Test
+    fun textShortcutsExpandOnSpaceNotIncognitoStillExpands() {
+        val ic = mockIc()
+        Mockito.`when`(ic.getTextBeforeCursor(64, 0)).thenReturn("omw")
+        assertTrue(TextShortcuts.expandOnSpace(ctx, ic, {}, { _, _ -> }, incognito = false))
+        Mockito.verify(ic).commitText("On my way! ", 1)
+    }
+
+    @Test
+    fun fancyTextHandleIncognitoRefusesEvenWithStyleActive() {
+        FancyText.style = styleNamed("Bold")
+        val ic = mockIc()
+        assertFalse(FancyText.handle(ic, 'a'.code, false, {}, { _, _ -> }, incognito = true))
+        Mockito.verify(ic, Mockito.never()).commitText(Mockito.anyString(), Mockito.anyInt())
+        // the style itself is left alone — onStartInput still decides when it resets
+        assertNotNull(FancyText.style)
+    }
+
+    @Test
+    fun myInfoChipAllowedFalseWhenIncognitoOrPassword() {
+        assertTrue(MyInfo.chipAllowed(false, false))
+        assertFalse(MyInfo.chipAllowed(true, false))
+        assertFalse(MyInfo.chipAllowed(false, true))
+        assertFalse(MyInfo.chipAllowed(true, true))
+    }
+
+    @Test
+    fun slashCommandsChipAllowedFalseWhenIncognito() {
+        assertTrue(SlashCommands.chipAllowed(false))
+        assertFalse(SlashCommands.chipAllowed(true))
+    }
+
+    // ---------- Fixed-length password clip mask (Job 3c) ----------
+
+    @Test
+    fun passwordClipMaskIsFixedLengthAndHidesContent() {
+        assertEquals(ClipboardHistoryManager.PASSWORD_CLIP_MASK, ClipboardHistoryManager.maskSensitiveClip("ab", true))
+        assertEquals(ClipboardHistoryManager.PASSWORD_CLIP_MASK, ClipboardHistoryManager.maskSensitiveClip("a".repeat(200), true))
+        assertEquals(ClipboardHistoryManager.maskSensitiveClip("ab", true), ClipboardHistoryManager.maskSensitiveClip("a".repeat(200), true))
+        assertEquals("hello world", ClipboardHistoryManager.maskSensitiveClip("hello world", false))
+    }
 }

@@ -153,7 +153,10 @@ object FancyText {
      * Called for every key. Returns true when it typed the key itself (a letter or digit in the chosen style).
      * [resync] tells the keyboard where the cursor is now, so its own idea of the text stays right.
      */
-    fun handle(ic: InputConnection?, codePoint: Int, isDelete: Boolean, finishComposing: () -> Unit, resync: (Int, Int) -> Unit): Boolean {
+    fun handle(ic: InputConnection?, codePoint: Int, isDelete: Boolean, finishComposing: () -> Unit, resync: (Int, Int) -> Unit, incognito: Boolean = false): Boolean {
+        // Open Keyboard: privacy gate — no fancy styling while in incognito mode
+        // (always-incognito, IME_FLAG_NO_PERSONALIZED_LEARNING or a password/PIN field).
+        if (incognito) return false
         val s = style ?: return false
         if (!Plugins.isOn("app_fancy_text")) { style = null; return false } // switched off in Plugins (test 218)
         ic ?: return false

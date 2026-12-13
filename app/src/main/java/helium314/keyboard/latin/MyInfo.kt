@@ -222,11 +222,15 @@ object MyInfo {
         return token to item.text.trim()
     }
 
+    /** Open Keyboard: privacy gate — no personal-info chips in incognito mode or in a password field. */
+    internal fun chipAllowed(mIncognitoModeEnabled: Boolean, isPasswordField: Boolean): Boolean =
+        !mIncognitoModeEnabled && !isPasswordField
+
     /** A chip for the top bar: the start of something saved here was typed, or the empty box asks for it. */
     fun chip(ime: LatinIME, parent: ViewGroup): View? {
         if (!Plugins.isOn(ime, "shortcuts")) return null
         val ei = ime.currentInputEditorInfo
-        if (isPassword(ei)) return null
+        if (!chipAllowed(ime.mSettings.current.mIncognitoModeEnabled, isPassword(ei))) return null
         if (ime.currentInputConnection == null) return null
         // Open Keyboard: this runs after every key press, so read the keyboard's own copy of the text
         // and only ask the app (slow when the app is busy) when a chip may really show
