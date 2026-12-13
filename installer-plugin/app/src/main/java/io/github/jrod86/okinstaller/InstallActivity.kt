@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 package io.github.jrod86.okinstaller
 
 import android.app.Activity
@@ -83,15 +84,40 @@ class InstallActivity : Activity() {
         if (requestCode == PICK && resultCode == RESULT_OK) data?.data?.let { load(it) }
     }
 
-    /** Copies the APK here first, so what gets checked is exactly what gets installed. */
+    /** Copies the APK here first, so what gets checked is exactly what gets installed. Capped at 250 MB. */
     private fun load(uri: Uri) {
         say("Reading the file…")
         thread {
             val out = File(cacheDir, "picked.apk")
-            val ok = runCatching { contentResolver.openInputStream(uri)!!.use { i -> out.outputStream().use { i.copyTo(it) } } }.isSuccess
-            runOnUiThread { if (ok) show(out) else say("Couldn't read that file.") }
+            val error = runCatching {
+                contentResolver.openInputStream(uri)!!.use { i -> out.outputStream().use { o -> copyCapped(i, o) } }
+            }.exceptionOrNull()
+            if (error != null) runCatching { out.delete() } // no partial (or oversized) copy left behind
+            runOnUiThread {
+                when {
+                    error == null -> show(out)
+                    error is TooBigException -> say("That file is bigger than 250 MB — too big to install.")
+                    else -> say("Couldn't read that file.")
+                }
+            }
         }
     }
+
+    /** Copies [input] to [output], failing with [TooBigException] once more than [MAX_APK_BYTES] bytes have passed. */
+    private fun copyCapped(input: java.io.InputStream, output: java.io.OutputStream): Long {
+        val buf = ByteArray(64 * 1024)
+        var done = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            done += n
+            if (done > MAX_APK_BYTES) throw TooBigException()
+            output.write(buf, 0, n)
+        }
+        return done
+    }
+
+    private class TooBigException : Exception("bigger than ${MAX_APK_BYTES / (1024 * 1024)} MB")
 
     private fun download(url: String, sha256: String?) {
         say("Downloading…")
@@ -115,12 +141,15 @@ class InstallActivity : Activity() {
                     val buf = ByteArray(64 * 1024); var done = 0L; var shown = 0L
                     while (true) {
                         val n = input.read(buf); if (n < 0) break
-                        o.write(buf, 0, n); done += n
+                        done += n
+                        if (done > MAX_APK_BYTES) error("the file is bigger than 250 MB") // stop before writing more
+                        o.write(buf, 0, n)
                         if (total > 0 && done - shown > 512 * 1024) { shown = done; val pct = done * 100 / total; runOnUiThread { say("Downloading… $pct%") } }
                     }
                 } }
                 if (sha256 != null && !sha256.equals(hash(out), true)) error("the download doesn't match what the store expected")
             }.exceptionOrNull()
+            if (error != null) runCatching { out.delete() } // overflow or failed check: no partial file left in cache
             runOnUiThread { if (error == null) show(out) else say("Couldn't download it: ${error.message}") }
         }
     }
@@ -200,6 +229,8 @@ class InstallActivity : Activity() {
 
     companion object {
         const val ACTION_INSTALL = "io.github.jrod86.openkeyboard.INSTALL"
+        /** Hard cap on any APK we pick or download: 250 MB, so a huge file can't fill the cache. */
+        const val MAX_APK_BYTES = 250L * 1024 * 1024
         private const val PICK = 1
         @Volatile var lastResult: String? = null
     }
