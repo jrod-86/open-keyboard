@@ -27,3 +27,11 @@
 1. **Your voice privacy baseline was already strong:** Spoken text is never logged and the mic button is already hidden in password fields — adding the incognito guard on kept tuning recordings closes the last edge case.
 2. **Always guard `AudioRecord.read() < 0` with an error counter:** On Android, revoking mic permission or losing audio focus mid-session returns negative error codes immediately on every iteration, which turns `if (n <= 0) continue` into a 100% CPU spin loop.
 3. **Check `https` on every redirect hop, not just the starting URL:** Hugging Face model downloads redirect to CDN URLs; validating each hop ensures a compromised or misconfigured redirect can never silently downgrade to cleartext `http://`.
+
+---
+
+## Round 5 — Part 2 Refactor Pass (2026-12-14)
+- **What was tidied:** Extracted `private fun openAudioRecord(source: Int): MicCapture?` and `private class MicCapture(record, suppressor)` out of the ~192-line `listen()` method in `app/src/main/java/helium314/keyboard/voice/VoiceInputController.kt`, leaving the capture loop, VAD windowing, and `finally` release order byte-identical. All 39/39 voice unit tests (`VoiceUnitTest` 28 + `VoiceHardeningTest` 11) passed before and after.
+- **Lessons for Jarrod:**
+  1. **Smaller, clearer `listen()`:** Separating microphone + noise-suppressor setup into `openAudioRecord()` makes the main recording loop much easier to read without touching delicate VAD timing.
+  2. **Same failure & cleanup path:** If the mic fails to initialize, it still shows the exact same `"Microphone is not available"` toast, calls `stop()`, and releases the `AudioRecord` immediately.
