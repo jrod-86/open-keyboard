@@ -173,6 +173,7 @@ public final class InputLogic {
         }
         mWordComposer.restartCombining(combiningSpec);
         resetComposingState(true /* alsoResetLastComposedWord */);
+        mSuppressAutoCorrectForCurrentWord = false; // a new input session starts with autocorrect enabled
         mDeleteCount = 0;
         mSpaceState = SpaceState.NONE;
         mRecapitalizeStatus.disable(); // Do not perform recapitalize until the cursor is moved once
