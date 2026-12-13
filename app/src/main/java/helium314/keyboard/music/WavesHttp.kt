@@ -18,6 +18,10 @@ import java.net.URL
  *    cannot exhaust memory,
  *  - a known Content-Length above the cap is rejected before reading; chunked responses
  *    (contentLengthLong == -1) fall through to readBounded, which still enforces the cap.
+ *
+ * Decision 1 (d1-cleartext-http): cleartext HTTP is blocked app-wide by
+ * network_security_config.xml, so [normalizeUrl] upgrades bare and non-loopback `http://`
+ * URLs to `https://` before we connect; only localhost/127.0.0.1 keep plain http.
  */
 internal object WavesHttp {
 
@@ -44,7 +48,7 @@ internal object WavesHttp {
             throw IOException("Redirect to disallowed scheme '$scheme://': $location")
         val startedSecure = currentUrl.startsWith("https://", ignoreCase = true)
         if (scheme == "http" && (startedSecure || requireHttps))
-            throw IOException("Redirect downgrades to http: $location")
+            throw IOException("Redirect downgrades to http (HTTPS required): $location")
         return target.toString()
     }
 
@@ -61,6 +65,62 @@ internal object WavesHttp {
             out.write(buf, 0, n)
         }
         return out.toByteArray()
+    }
+
+    /**
+     * Normalizes a user-supplied or saved URL for Decision 1 (d1-cleartext-http):
+     *  - trims whitespace and rejects blank input,
+     *  - upgrades bare domains ("example.com", "example.com:8080/feed") to `https://`,
+     *  - upgrades non-loopback `http://` to `https://` (cleartext is blocked app-wide by
+     *    network_security_config.xml),
+     *  - keeps `http://localhost` and `http://127.0.0.1` on http — the MCP server and the
+     *    ZonosTts local server still speak cleartext loopback, which the network security
+     *    config permits for exactly these two hosts,
+     *  - rejects anything that is not http(s) (file://, ftp://, javascript: ...). The colon
+     *    heuristic matches helium314.keyboard.tts.BookReaderStore.normalizeImportUrl: a colon
+     *    only counts as a port when followed by a digit, so "example.com:8080/feed" passes
+     *    while "javascript:alert(1)" is rejected.
+     */
+    internal fun normalizeUrl(raw: String): String {
+        val url = raw.trim()
+        if (url.isEmpty()) throw IOException("Empty URL")
+        var normalized = url
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
+            if ("://" in url) throw IOException("Disallowed scheme in $url")
+            // Reject scheme-like prefixes such as "javascript:alert(1)" (a colon that is not a :port).
+            val colon = url.indexOf(':')
+            if (colon >= 0) {
+                val afterColon = url.substring(colon + 1)
+                if (afterColon.isEmpty() || !afterColon[0].isDigit())
+                    throw IOException("Disallowed scheme in $url")
+            }
+            normalized = "https://$url"
+        }
+        val target = try {
+            URL(normalized)
+        } catch (e: Exception) {
+            throw IOException("Unparseable URL: $url", e)
+        }
+        val scheme = target.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") throw IOException("Disallowed scheme '$scheme://' in $url")
+        val host = target.host.lowercase()
+        if (scheme == "http" && host != "localhost" && host != "127.0.0.1")
+            return "https://" + normalized.substring(normalized.indexOf(':') + 3)
+        return target.toString()
+    }
+
+    /**
+     * Wraps transport failures that mean "this host has no usable HTTPS" — a TLS handshake
+     * failure ([javax.net.ssl.SSLException]) or Android's network-security-config CLEARTEXT
+     * block — into one clear, user-facing [IOException]; other IOExceptions pass through.
+     */
+    private fun noHttpsIfInsecure(e: IOException, attempted: String, requested: String): IOException {
+        val insecure = e is javax.net.ssl.SSLException || e.message.orEmpty().contains("CLEARTEXT", ignoreCase = true)
+        if (!insecure) return e
+        return IOException(
+            "This site does not support HTTPS (insecure HTTP links are not supported): $requested (tried $attempted)",
+            e,
+        )
     }
 
     /**
@@ -89,7 +149,7 @@ internal object WavesHttp {
                 conn.responseCode
             } catch (e: IOException) {
                 conn.disconnect()
-                throw e
+                throw noHttpsIfInsecure(e, current, url)
             }
             if (code in 300..399) {
                 val loc = conn.getHeaderField("Location")
@@ -131,14 +191,9 @@ internal object WavesHttp {
     }
 
     private fun validateInitialUrl(url: String, requireHttps: Boolean): String {
-        val target = try {
-            URL(url)
-        } catch (e: Exception) {
-            throw IOException("Unparseable URL: $url", e)
-        }
-        val scheme = target.protocol.lowercase()
-        if (scheme != "http" && scheme != "https") throw IOException("Disallowed scheme '$scheme://' in $url")
-        if (scheme == "http" && requireHttps) throw IOException("https required, but $url is http")
-        return target.toString()
+        val target = normalizeUrl(url)
+        if (requireHttps && target.startsWith("http://", ignoreCase = true))
+            throw IOException("https required, but $url is http")
+        return target
     }
 }

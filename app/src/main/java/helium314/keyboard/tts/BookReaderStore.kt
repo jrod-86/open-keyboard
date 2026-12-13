@@ -320,7 +320,7 @@ object BookReaderStore {
     /**
      * Normalizes a user-typed web link for [importUrl]:
      * - trims whitespace,
-     * - prepends `https://` to bare domains,
+     * - prepends `https://` to bare domains and upgrades non-loopback `http://` links to `https://`,
      * - rejects non-HTTP(S) schemes (`file://`, `ftp://`, `javascript:` ...) so nothing but
      *   real web links can sneak in, and re-checks the scheme case-insensitively via [java.net.URI].
      * @throws IllegalStateException for blank input or non-HTTP(S) schemes.
@@ -342,26 +342,52 @@ object BookReaderStore {
         val normalized = if (url.startsWith("http://", true) || url.startsWith("https://", true)) url else "https://$url"
         val scheme = runCatching { java.net.URI(normalized).scheme?.lowercase(Locale.US) }.getOrNull()
         if (scheme != "http" && scheme != "https") throw IllegalStateException("Only HTTP/HTTPS web links are supported")
+        // Decision 1 (d1-cleartext-http): plain http:// is upgraded to https:// so the app never
+        // sends cleartext, except for loopback hosts used by KeyboardMcpServer/ZonosTts/unit-test servers.
+        if (scheme == "http") {
+            val host = runCatching { java.net.URI(normalized).host?.lowercase(Locale.US) }.getOrNull()
+            if (host != "localhost" && host != "127.0.0.1") {
+                return "https://" + normalized.substring(normalized.indexOf(':') + 3)
+            }
+        }
         return normalized
     }
 
     /** Imports a webpage article cleanly via Jsoup (strips nav/ads/scripts). */
     fun importUrl(ctx: Context, rawUrl: String): ReaderBook {
         val url = normalizeImportUrl(rawUrl)
-        val res = Jsoup.connect(url)
+        val res = try {
+            Jsoup.connect(url)
             .userAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
             .timeout(20_000)
             .maxBodySize(MAX_WEB_PAGE_BYTES) // a huge web page cannot OOM the process
             .followRedirects(true)
             .execute()
+        } catch (e: Exception) {
+            // Decision 1 (d1-cleartext-http): TLS failures / NSC cleartext blocks get a clear message.
+            throw noHttpsError(e, url)
+        }
         // Refuse a silent https:// -> http:// downgrade (a MITM could strip TLS on redirect).
         if (url.startsWith("https://", true) && res.url().protocol.equals("http", true)) {
-            throw IllegalStateException("Refused insecure HTTP redirect")
+            throw IllegalStateException("This site does not support HTTPS (insecure HTTP links are not supported): $url redirected to http")
         }
         val doc = res.parse()
         val title = doc.title().trim().ifBlank { url.substringAfter("://").substringBefore('/') }
         val paras = splitLongParagraphs(extractJsoupParagraphs(doc))
         return addBook(ctx, title, url.substringAfter("://").substringBefore('/'), listOf(ReaderChapter(title, paras)))
+    }
+
+    /** Decision 1 (d1-cleartext-http): turns TLS/cleartext failures into a clear user-facing message. */
+    private fun noHttpsError(e: Exception, attempted: String): IllegalStateException {
+        val insecure = e is javax.net.ssl.SSLException ||
+            e.message.orEmpty().contains("CLEARTEXT", ignoreCase = true)
+        return if (insecure) {
+            IllegalStateException(
+                "This site does not support HTTPS (insecure HTTP links are not supported): $attempted", e,
+            )
+        } else {
+            IllegalStateException("Couldn't import that page: ${e.message.orEmpty().ifBlank { e.javaClass.simpleName }}", e)
+        }
     }
 
     // ---- parsers: PDF, EPUB, DOCX, RTF, HTML, TXT/MD, pasted text ----

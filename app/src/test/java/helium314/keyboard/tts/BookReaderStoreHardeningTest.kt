@@ -166,10 +166,13 @@ class BookReaderStoreHardeningTest {
     @Test
     fun normalizeImportUrlAcceptsHttpAndHttps() {
         assertEquals("https://example.com/x", BookReaderStore.normalizeImportUrl("https://example.com/x"))
-        assertEquals("http://example.com/x", BookReaderStore.normalizeImportUrl("http://example.com/x"))
-        // Case-insensitive scheme acceptance.
+        assertEquals("https://example.com/x", BookReaderStore.normalizeImportUrl("http://example.com/x"))
+        // Case-insensitive scheme handling; plain http upgrades to https (Decision 1).
         assertEquals("HTTPS://example.com", BookReaderStore.normalizeImportUrl("HTTPS://example.com"))
-        assertEquals("http://EXAMPLE.com", BookReaderStore.normalizeImportUrl("http://EXAMPLE.com"))
+        assertEquals("https://EXAMPLE.com", BookReaderStore.normalizeImportUrl("http://EXAMPLE.com"))
+        // Loopback hosts stay on http:// (KeyboardMcpServer, ZonosTts, unit-test HTTP servers).
+        assertEquals("http://localhost:8080/feed", BookReaderStore.normalizeImportUrl("http://localhost:8080/feed"))
+        assertEquals("http://127.0.0.1:9000/book", BookReaderStore.normalizeImportUrl("http://127.0.0.1:9000/book"))
     }
 
     @Test

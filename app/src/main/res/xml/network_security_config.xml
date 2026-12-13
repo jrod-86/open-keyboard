@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-3.0-only
+
+  Decision 1 (d1-cleartext-http): cleartext HTTP is blocked app-wide. The only exceptions are
+  the loopback hosts used by KeyboardMcpServer (http://127.0.0.1:$PORT/mcp) and the ZonosTts
+  local server (http://127.0.0.1:$p/...), which stay on plain HTTP.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>
