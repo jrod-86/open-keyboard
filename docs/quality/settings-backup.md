@@ -27,3 +27,11 @@
 1. **Your crypto design was already solid:** `BackupCrypto` used encrypt-then-MAC with PBKDF2-SHA256 (200k rounds) and fresh random salt+IV — our tests verified tamper detection on both ciphertext and HMAC tag. Zeroing key material in `finally` simply tightens the remaining window.
 2. **Always cap decompressed bytes, not just compressed file size:** A tiny 50 KB zip can decompress to gigabytes; `copyStreamCapped` + a running total budget stops zip bombs cleanly and rolls back to the pre-restore state.
 3. **Characterisation tests pay for themselves immediately:** Writing `SettingsBackupUnitTest` caught a latent edge case with base-dir zip entries and gave us 39 automated checks covering crypto, restore, and `AppProfiles`.
+
+---
+
+## Round 5 — Part 2 Refactor Pass (2026-12-14)
+- **What was tidied:** Extracted `internal fun putAllFromMap(editor, map)` in `app/src/main/java/helium314/keyboard/settings/preferences/BackupRestorePreference.kt`, replacing the two identical `when (value)` rollback loops in `doRestore`'s error handler (`oldPrefs` and `oldProtectedPrefs`). Added 1 unit test (`putAllFromMapWritesAllSixValueTypes`) in `SettingsBackupUnitTest.kt`; all 40/40 settings tests passed before and after.
+- **Lessons for Jarrod:**
+  1. **Single rollback path:** Both normal and device-protected SharedPreferences now share one typed-copy helper, so future preference types only need to be updated once.
+  2. **Pure helpers are easy to pin:** Extracting a 12-line map-copy helper out of a UI/file-I/O function let us unit-test all 6 SharedPreferences types (including mixed-type set filtering) directly without needing a full restore UI.
