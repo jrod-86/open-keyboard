@@ -372,6 +372,7 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
         <!-- Open Waves home screen icon (test 286): 1x1 widget, no badge; refreshes automatically after APK updates -->
         <receiver android:name="helium314.keyboard.music.OpenWavesIconWidget"
             android:label="Open Waves"
+            android:process=":music"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
