@@ -734,6 +734,10 @@ class InputLogicTest {
         // reset settings
         latinIME.prefs().edit { clear() }
 
+        // drop messages captured by previous tests / O-Board background threads
+        messages.clear()
+        delayedMessages.clear()
+
         setText("") // (re)sets selection and composing word
     }
 
@@ -909,24 +913,43 @@ class InputLogicTest {
 
     // always need to handle messages for proper simulation
     private fun handleMessages() {
-        while (messages.isNotEmpty()) {
-            latinIME.mHandler.handleMessage(messages.first())
-            messages.removeAt(0)
-        }
-        while (delayedMessages.isNotEmpty()) {
-            val msg = delayedMessages.first()
-            if (msg.what != 2) // MSG_UPDATE_SUGGESTION_STRIP, we want to ignore it because it's irrelevant and has a 500 ms timeout
-                latinIME.mHandler.handleMessage(delayedMessages.first())
-            delayedMessages.removeAt(0)
-            // delayed messages may post further messages, handle before next delayed message
+        // Drain-until-quiescent in a bounded loop: O-Board background threads
+        // (CommandPlugins, McpServers, WritingTools, AutoBackup, ...) post
+        // Runnables to the main Handler asynchronously, so messages may appear
+        // while we are draining.
+        var rounds = 0
+        while (rounds < 10 && (messages.isNotEmpty() || delayedMessages.isNotEmpty())) {
+            rounds++
             while (messages.isNotEmpty()) {
-                latinIME.mHandler.handleMessage(messages.first())
-                messages.removeAt(0)
+                dispatchOrDrainBackground(messages.removeAt(0))
+            }
+            while (delayedMessages.isNotEmpty()) {
+                val msg = delayedMessages.removeAt(0)
+                if (msg.what == 2) continue // MSG_UPDATE_SUGGESTION_STRIP, irrelevant with its 500 ms timeout
+                dispatchOrDrainBackground(msg)
+                // delayed messages may post further messages, handle before next delayed message
+                while (messages.isNotEmpty()) {
+                    dispatchOrDrainBackground(messages.removeAt(0))
+                }
             }
         }
-        assertEquals(0, messages.size)
-        assertEquals(0, delayedMessages.size)
+        // All real UIHandler messages must have been dispatched and removed;
+        // leftover what == 0 posts with a callback are O-Board background noise.
+        assertEquals(0, messages.count { !isBackgroundRunnablePost(it) })
+        assertEquals(0, delayedMessages.count { !isBackgroundRunnablePost(it) })
     }
+
+    // Handler.post()/postDelayed() create what == 0 messages carrying a Runnable
+    // callback; real UIHandler messages are created via obtainMessage/sendToTarget
+    // and have no callback. UIHandler.handleMessage would never run such a
+    // Runnable anyway (no case executes msg.callback), so background posts are
+    // drained (removed) without dispatching.
+    private fun dispatchOrDrainBackground(msg: Message) {
+        if (isBackgroundRunnablePost(msg)) return
+        latinIME.mHandler.handleMessage(msg)
+    }
+
+    private fun isBackgroundRunnablePost(msg: Message) = msg.what == 0 && msg.callback != null
 
 }
 
