@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.FloatBuffer
@@ -179,17 +180,50 @@ class PaddleOcr private constructor(dir: File) : Closeable {
         private fun download(m: Model, dir: File) {
             val tmp = File(dir, m.name + ".part")
             val digest = MessageDigest.getInstance("SHA-256")
-            (URL(m.url).openConnection() as HttpURLConnection).run {
-                connectTimeout = 10000; readTimeout = 30000
-                inputStream.use { input -> tmp.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) { val n = input.read(buf); if (n < 0) break; digest.update(buf, 0, n); out.write(buf, 0, n) }
-                } }
-                disconnect()
+            var url = m.url
+            var redirects = 0
+            while (true) {
+                val conn = URL(url).openConnection() as HttpURLConnection
+                try {
+                    conn.connectTimeout = 10000; conn.readTimeout = 30000
+                    conn.instanceFollowRedirects = false
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        url = resolveHttpsRedirect(url, conn.getHeaderField("Location"))
+                        redirects++
+                        if (redirects > 6) throw IOException("Too many redirects.")
+                        continue
+                    }
+                    if (conn.contentLengthLong > MAX_DOWNLOAD_BYTES) throw IOException("The download is too big.")
+                    conn.inputStream.use { input -> tmp.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var size = 0L
+                        while (true) {
+                            val n = input.read(buf); if (n < 0) break
+                            size += n
+                            if (size > MAX_DOWNLOAD_BYTES) throw IOException("The download is too big.")
+                            digest.update(buf, 0, n); out.write(buf, 0, n)
+                        }
+                    } }
+                } finally {
+                    conn.disconnect()
+                }
+                break
             }
             val hex = digest.digest().joinToString("") { "%02x".format(it) }
             if (hex != m.sha256 || tmp.length() != m.size) { tmp.delete(); throw IllegalStateException("bad download") }
             tmp.renameTo(File(dir, m.name))
         }
+
+        /** Follows a redirect only if the new address is https; rejects blank, null, downgrade and file:// URLs. */
+        internal fun resolveHttpsRedirect(currentUrl: String, location: String?): String {
+            val loc = location?.trim().orEmpty()
+            if (loc.isEmpty()) throw IOException("The download moved, but no new address was given.")
+            val target = URL(URL(currentUrl), loc).toString()
+            if (!target.startsWith("https://")) throw IOException("Refusing to follow the download to $target (only https is allowed).")
+            return target
+        }
+
+        private const val MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024
     }
 }

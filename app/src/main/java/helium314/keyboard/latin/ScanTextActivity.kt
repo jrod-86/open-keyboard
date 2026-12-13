@@ -461,6 +461,12 @@ class ScanTextActivity : Activity() {
         return paras.joinToString("\n\n")
     }
 
+    /** The photo can hold sensitive documents; don't leave it sitting in the cache. */
+    override fun onDestroy() {
+        super.onDestroy()
+        runCatching { photoFile?.delete() }
+    }
+
     private fun useText() {
         val text = result.text.toString().trim()
         if (text.isEmpty()) return

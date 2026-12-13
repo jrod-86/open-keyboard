@@ -31,18 +31,33 @@ class ConvertProblem(msg: String) : Exception(msg)
 // ---------------------------------------------------------------- small helpers
 
 /** All files of a zip (docx, xlsx, odt, epub… are zips), name -> bytes. Limited so a "zip bomb" can't fill the phone. */
-internal fun unzip(bytes: ByteArray): Map<String, ByteArray> {
+internal fun unzip(
+    bytes: ByteArray,
+    perEntryCapBytes: Long = 200L * 1024 * 1024,
+    totalCapBytes: Long = 600L * 1024 * 1024,
+): Map<String, ByteArray> {
     val out = HashMap<String, ByteArray>()
     var total = 0L
+    val buf = ByteArray(8 * 1024)
     try {
         ZipInputStream(ByteArrayInputStream(bytes)).use { z ->
             while (true) {
                 val e = z.nextEntry ?: break
                 if (e.isDirectory) continue
-                val data = z.readBytes()
-                total += data.size
-                if (total > 600L * 1024 * 1024) throw ConvertProblem("This file is too big to open on the phone.")
-                out[e.name.trimStart('/')] = data
+                // stream the entry in 8 KB chunks, checking both caps as we go, so an oversized
+                // entry is refused before it has been read into RAM
+                val entry = java.io.ByteArrayOutputStream()
+                var size = 0L
+                while (true) {
+                    val n = z.read(buf)
+                    if (n < 0) break
+                    size += n
+                    if (size > perEntryCapBytes) throw ConvertProblem("This file is too big to open safely.")
+                    total += n
+                    if (total > totalCapBytes) throw ConvertProblem("This file is too big to open safely.")
+                    entry.write(buf, 0, n)
+                }
+                out[e.name.trimStart('/')] = entry.toByteArray()
             }
         }
     } catch (e: ConvertProblem) { throw e } catch (e: Exception) {
