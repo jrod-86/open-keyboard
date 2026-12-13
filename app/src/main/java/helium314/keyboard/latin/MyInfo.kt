@@ -30,7 +30,7 @@ import helium314.keyboard.settings.SettingsDestination
  * in the top bar.
  */
 object MyInfo {
-    private enum class Kind { EMAIL, PHONE, ADDRESS, NAME }
+    internal enum class Kind { EMAIL, PHONE, ADDRESS, NAME }
 
     private val emailRe = Regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
     private val phoneRe = Regex("^\\+?[\\d ()-]{6,20}$")
@@ -168,7 +168,7 @@ object MyInfo {
 
     // ---- offering the right detail for the box ----
 
-    private fun kindOf(ei: EditorInfo?): Kind? {
+    internal fun kindOf(ei: EditorInfo?): Kind? {
         ei ?: return null
         val cls = ei.inputType and InputType.TYPE_MASK_CLASS
         val variation = ei.inputType and InputType.TYPE_MASK_VARIATION
@@ -193,7 +193,7 @@ object MyInfo {
         }
     }
 
-    private fun match(ctx: Context, kind: Kind): String? {
+    internal fun match(ctx: Context, kind: Kind): String? {
         val items = TextShortcuts.load(ctx)
         fun named(vararg words: String) = items.firstOrNull { s -> words.any { it in s.trigger.lowercase() } }?.text
         return when (kind) {
@@ -204,7 +204,7 @@ object MyInfo {
         }
     }
 
-    private fun isPassword(ei: EditorInfo?): Boolean {
+    internal fun isPassword(ei: EditorInfo?): Boolean {
         ei ?: return false
         val v = ei.inputType and InputType.TYPE_MASK_VARIATION
         val cls = ei.inputType and InputType.TYPE_MASK_CLASS
@@ -214,7 +214,7 @@ object MyInfo {
     }
 
     /** Saved text that starts with what's being typed (at least 3 letters), e.g. "jro" → your email. */
-    private fun completion(ctx: Context, before: String): Pair<String, String>? {
+    internal fun completion(ctx: Context, before: String): Pair<String, String>? {
         val token = before.takeLastWhile { !it.isWhitespace() }
         if (token.length < 3) return null
         val item = TextShortcuts.load(ctx).firstOrNull { val t = it.text.trim(); t.length > token.length && t.startsWith(token, ignoreCase = true) }

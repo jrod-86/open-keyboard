@@ -143,7 +143,7 @@ object FancyText {
         return parts.joinToString("")
     }
 
-    @Volatile var style: Style? = null; private set
+    @Volatile var style: Style? = null; internal set
     private var stylePkg: String? = null
 
     /** A new app: fancy text stays where it was turned on. */
