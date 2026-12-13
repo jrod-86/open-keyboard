@@ -9,6 +9,7 @@ import helium314.keyboard.latin.settings.Settings
 import helium314.keyboard.settings.preferences.AutoBackup
 import helium314.keyboard.settings.preferences.BackupCrypto
 import helium314.keyboard.settings.preferences.backupFilePatterns
+import helium314.keyboard.settings.preferences.putAllFromMap
 import helium314.keyboard.settings.preferences.restoreEntryToDir
 import helium314.keyboard.settings.preferences.writeBackupZip
 import org.junit.Before
@@ -492,6 +493,32 @@ class SettingsBackupUnitTest {
         AppProfiles.setCustom(ctx, "com.b.app", true)
         AppProfiles.setCustom(ctx, "com.a.app", true)
         assertEquals(listOf("com.a.app", "com.b.app"), AppProfiles.apps(ctx))
+    }
+
+    @Test
+    fun putAllFromMapWritesAllSixValueTypes() {
+        val prefs = ctx.getSharedPreferences("putAllFromMap-test", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val map: Map<String, Any?> = mapOf(
+            "s" to "hello",
+            "i" to 42,
+            "l" to 1234567890123L,
+            "f" to 1.5f,
+            "b" to true,
+            "set" to setOf("a", "b"),
+            "mixedSet" to setOf("a", 2, "b") // non-String set elements are filtered out
+        )
+        val editor = prefs.edit()
+        putAllFromMap(editor, map)
+        editor.apply()
+
+        assertEquals("hello", prefs.getString("s", null))
+        assertEquals(42, prefs.getInt("i", 0))
+        assertEquals(1234567890123L, prefs.getLong("l", 0))
+        assertEquals(1.5f, prefs.getFloat("f", 0f))
+        assertEquals(true, prefs.getBoolean("b", false))
+        assertEquals(setOf("a", "b"), prefs.getStringSet("set", null))
+        assertEquals(setOf("a", "b"), prefs.getStringSet("mixedSet", null))
     }
 
     private fun tempDir(): File =

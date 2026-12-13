@@ -243,29 +243,11 @@ private fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passwo
                 deviceProtectedFilesDir2.renameTo(deviceProtectedFilesDir)
                 ctx.prefs().edit {
                     clear()
-                    oldPrefs.forEach { (key, value) ->
-                        when (value) {
-                            is String -> putString(key, value)
-                            is Int -> putInt(key, value)
-                            is Long -> putLong(key, value)
-                            is Float -> putFloat(key, value)
-                            is Boolean -> putBoolean(key, value)
-                            is Set<*> -> putStringSet(key, value.filterIsInstance<String>().toSet())
-                        }
-                    }
+                    putAllFromMap(this, oldPrefs)
                 }
                 ctx.protectedPrefs().edit {
                     clear()
-                    oldProtectedPrefs.forEach { (key, value) ->
-                        when (value) {
-                            is String -> putString(key, value)
-                            is Int -> putInt(key, value)
-                            is Long -> putLong(key, value)
-                            is Float -> putFloat(key, value)
-                            is Boolean -> putBoolean(key, value)
-                            is Set<*> -> putStringSet(key, value.filterIsInstance<String>().toSet())
-                        }
-                    }
+                    putAllFromMap(this, oldProtectedPrefs)
                 }
                 onError("r" + t.message)
                 Log.w("AdvancedScreen", "error during restore", t)
@@ -328,6 +310,24 @@ private fun readJsonLinesToSettings(list: List<String>, prefs: SharedPreferences
         return true
     } catch (e: Exception) {
         return false
+    }
+}
+
+/**
+ * Open Keyboard (Part 2 refactor): writes every entry of [map] into [editor] with the typed put
+ * method matching each value's runtime type (String set keeps only its String elements).
+ * Used by the [doRestore] rollback to put the old SharedPreferences values back.
+ */
+internal fun putAllFromMap(editor: SharedPreferences.Editor, map: Map<String, Any?>) {
+    map.forEach { (key, value) ->
+        when (value) {
+            is String -> editor.putString(key, value)
+            is Int -> editor.putInt(key, value)
+            is Long -> editor.putLong(key, value)
+            is Float -> editor.putFloat(key, value)
+            is Boolean -> editor.putBoolean(key, value)
+            is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
+        }
     }
 }
 
