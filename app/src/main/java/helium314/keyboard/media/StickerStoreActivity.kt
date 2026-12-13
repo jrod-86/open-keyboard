@@ -178,14 +178,14 @@ class StickerStoreActivity : ComponentActivity() {
     }
 }
 
-private val iconCache = mutableMapOf<String, Bitmap>()
+private val iconCache = android.util.LruCache<String, Bitmap>(64)
 
 @Composable
 private fun RemoteIcon(url: String) {
-    val bmp by produceState(iconCache[url], url) {
+    val bmp by produceState<Bitmap?>(iconCache.get(url), url) {
         if (value == null) value = withContext(Dispatchers.IO) {
             runCatching { Klipy.download(url).let { BitmapFactory.decodeByteArray(it, 0, it.size) } }.getOrNull()
-        }?.also { iconCache[url] = it }
+        }?.also { iconCache.put(url, it) }
     }
     Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
         bmp?.let { Image(it.asImageBitmap(), contentDescription = null, modifier = Modifier.size(56.dp)) }

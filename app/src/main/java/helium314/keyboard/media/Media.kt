@@ -44,6 +44,38 @@ object MediaPrefs {
 
 data class Gif(val id: String, val previewUrl: String, val sendUrl: String, val pngUrl: String?, val width: Int, val height: Int)
 
+/** Hardening cap for every Klipy.download() response body. */
+internal const val MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+
+/**
+ * Resolves a redirect `Location` header against the [current] URL and enforces https-only.
+ * Throws [IllegalStateException] when [location] is null/blank or the resolved URL is not https.
+ */
+internal fun resolveHttpsRedirect(current: String, location: String?): String {
+    val loc = location?.trim().orEmpty()
+    if (loc.isEmpty()) throw IllegalStateException("redirect without a usable Location header")
+    val resolved = if (loc.startsWith("http://") || loc.startsWith("https://")) loc
+    else URL(URL(current), loc).toString()
+    if (!resolved.startsWith("https://")) throw IllegalStateException("redirect left https: $resolved")
+    return resolved
+}
+
+/** Reads at most [maxBytes] bytes from [input]; throws [java.io.IOException] when it holds more. */
+internal fun readBounded(input: java.io.InputStream, maxBytes: Int): ByteArray {
+    require(maxBytes >= 0) { "maxBytes must not be negative" }
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(maxOf(1, minOf(maxBytes, 65536)))
+    while (true) {
+        // Read one byte past the cap so an overflowing stream is detected, not silently truncated.
+        val room = maxBytes - out.size() + 1
+        val n = input.read(buf, 0, minOf(buf.size, room))
+        if (n < 0) break
+        out.write(buf, 0, n)
+        if (out.size() > maxBytes) throw java.io.IOException("more than $maxBytes bytes")
+    }
+    return out.toByteArray()
+}
+
 /** Talks to the KLIPY GIF API (https://docs.klipy.com). Only used when the user turns GIFs on. */
 object Klipy {
     private const val BASE = "https://api.klipy.com/api/v1/"
@@ -70,24 +102,38 @@ object Klipy {
         }
     }
 
+    /** Downloads bytes over https only, following redirects, capped at [MAX_DOWNLOAD_BYTES]. */
     fun download(url: String): ByteArray {
-        var conn = URL(url).openConnection() as HttpURLConnection
+        if (!url.startsWith("https://")) throw java.io.IOException("not an https URL: $url")
+        var current = url
+        var conn = URL(current).openConnection() as HttpURLConnection
         var redirects = 0
         while (true) {
             conn.connectTimeout = 10_000
             conn.readTimeout = 20_000
             conn.instanceFollowRedirects = true
             val code = conn.responseCode
-            if (code in 300..399 && redirects++ < 5) {
-                val next = conn.getHeaderField("Location") ?: break
+            if (code in 300..399) {
+                if (redirects++ >= 5) throw java.io.IOException("too many redirects from $current")
+                val next = resolveHttpsRedirect(current, conn.getHeaderField("Location"))
                 conn.disconnect()
-                conn = URL(URL(url), next).openConnection() as HttpURLConnection
+                conn = URL(next).openConnection() as HttpURLConnection
+                current = next
                 continue
             }
             if (code !in 200..299) throw java.io.IOException("HTTP $code")
             break
         }
-        return conn.inputStream.use { it.readBytes() }.also { conn.disconnect() }
+        val declared = conn.contentLengthLong
+        if (declared > MAX_DOWNLOAD_BYTES) {
+            conn.disconnect()
+            throw java.io.IOException("declared size $declared exceeds the $MAX_DOWNLOAD_BYTES byte cap")
+        }
+        return try {
+            conn.inputStream.use { readBounded(it, MAX_DOWNLOAD_BYTES) }
+        } finally {
+            conn.disconnect()
+        }
     }
 }
 
@@ -272,6 +318,10 @@ object MediaSender {
 object StickerPacks {
     private const val MAX_SIZE = 512
 
+    /** Per-entry and whole-pack unpack caps for importZips, so one huge zip cannot cause OOM. */
+    internal const val MAX_STICKER_ENTRY_BYTES = 20 * 1024 * 1024
+    internal const val MAX_STICKER_PACK_BYTES = 250 * 1024 * 1024
+
     fun root(ctx: Context) = File(ctx.filesDir, "sticker-packs").apply { mkdirs() }
 
     fun packs(ctx: Context): List<File> =
@@ -367,18 +417,26 @@ object StickerPacks {
         if (storeId != null) File(dir, ".store_id").writeText(storeId)
         val stickers = linkedMapOf<String, Pair<String, ByteArray>>() // origBaseName -> (ext, bytes)
         val inlineAlt = hashMapOf<String, ByteArray>()
-        for (input in streams) {
+        var totalUnpacked = 0L
+        streams@ for (input in streams) {
             val zip = java.util.zip.ZipInputStream(input)
             while (true) {
+                if (totalUnpacked >= MAX_STICKER_PACK_BYTES) break@streams
                 val entry = zip.nextEntry ?: break
+                if (entry.isDirectory) continue
                 val ext = entry.name.substringAfterLast('.', "").lowercase()
-                if (entry.name.startsWith("alt/") && ext == "gif") {
-                    inlineAlt[entry.name.substringAfterLast('/').substringBeforeLast('.')] = zip.readBytes()
-                    continue
+                val inlineAltEntry = entry.name.startsWith("alt/") && ext == "gif"
+                val stickerEntry = ext in listOf("png", "webp", "gif", "jpg", "jpeg") && !entry.name.contains("__MACOSX")
+                if (!inlineAltEntry && !stickerEntry) continue
+                // Oversized entries are skipped cleanly; ZipInputStream resyncs at the next entry.
+                val bytes = runCatching { readBounded(zip, MAX_STICKER_ENTRY_BYTES) }.getOrNull() ?: continue
+                totalUnpacked += bytes.size
+                if (inlineAltEntry) {
+                    inlineAlt[entry.name.substringAfterLast('/').substringBeforeLast('.')] = bytes
+                } else {
+                    val origBase = entry.name.substringAfterLast('/').substringBeforeLast('.')
+                    stickers[origBase] = ext to bytes
                 }
-                if (entry.isDirectory || entry.name.contains("__MACOSX") || ext !in listOf("png", "webp", "gif", "jpg", "jpeg")) continue
-                val origBase = entry.name.substringAfterLast('/').substringBeforeLast('.')
-                stickers[origBase] = ext to zip.readBytes()
             }
         }
         var count = 0
