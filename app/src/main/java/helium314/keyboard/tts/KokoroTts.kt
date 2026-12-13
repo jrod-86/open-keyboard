@@ -67,9 +67,9 @@ object KokoroTts {
 
     private const val REPO = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/57adb37fc0e8d4bd430cfc1b8f8c2294945b9af2/"
 
-    private class ModelFile(val name: String, val size: Long, val sha: String)
+    internal class ModelFile(val name: String, val size: Long, val sha: String)
 
-    private val FILES = listOf(
+    internal val FILES = listOf(
         ModelFile("model.int8.onnx", 114202993, "75635ea3b85a32d00094dcdd61a258aba87c160f7c264c304a7b3ae9d734195e"),
         ModelFile("voices.bin", 28200960, "1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29"),
         ModelFile("tokens.txt", 687, "6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425"),

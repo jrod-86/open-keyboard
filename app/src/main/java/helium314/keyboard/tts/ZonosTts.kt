@@ -47,9 +47,9 @@ object ZonosTts {
 
     private const val REPO = "https://huggingface.co/Zyphra/ZONOS3-Mini/resolve/d2d142a86b1e6aeb4252679673c86ecd86177bf8/gguf/"
 
-    private class ModelFile(val name: String, val size: Long, val sha: String)
+    internal class ModelFile(val name: String, val size: Long, val sha: String)
 
-    private val FILES = listOf(
+    internal val FILES = listOf(
         ModelFile("backbone-ptq.gguf", 663150624, "66fceb6d73a8c30bde80249e4112bb308380ab7f3384fa11c8e4048115e4ceec"),
         ModelFile("zac-keep2.gguf", 452325440, "834e5b70b88294afc3c702a478487e0664dcc6b574c16fc6167d72444aabeafd"),
     )
@@ -263,7 +263,7 @@ object ZonosTts {
     }
 
     /** Long texts go in pieces of whole sentences (the model makes up to ~2 minutes per request). */
-    private fun split(text: String): List<String> {
+    internal fun split(text: String): List<String> {
         val sentences = Regex("(?<=[.!?…])\\s+|\\n+").split(text.trim()).filter { it.isNotBlank() }
         val parts = mutableListOf<String>()
         val sb = StringBuilder()
