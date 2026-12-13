@@ -211,30 +211,14 @@ object KeyboardMcpServer {
             "write" -> {
                 val request = args.optString("request").trim()
                 if (request.isEmpty()) return "Say what to write in \"request\"." to true
-                // Job 1d hardening: bounded wait for a generation slot; busy => clean error, never a hang.
-                if (!generationSemaphore.tryAcquire(1, TimeUnit.SECONDS)) return BUSY_MESSAGE to true
-                try {
-                    if (!WritingTools.anyDownloaded(ctx)) return "No writing model is downloaded. Get the Writing pack in O-Board's Settings, Open Hub." to true
-                    val out = runBlocking { withTimeoutOrNull(180_000) { AiWriter.write(ctx, request) } }
-                    (out ?: "Couldn't write that, please try again.") to (out == null)
-                } finally {
-                    generationSemaphore.release() // every path: normal, timeout, exception
-                }
+                generateWithSlot(ctx, "Couldn't write that, please try again.") { AiWriter.write(ctx, request) }
             }
             "rewrite" -> {
                 val text = args.optString("text").trim()
                 val style = args.optString("style").trim()
                 if (text.isEmpty()) return "Give the text to rewrite in \"text\"." to true
                 if (WritingTools.styleNames.none { it.equals(style, true) }) return "Unknown style. Use one of: " + WritingTools.styleNames.joinToString(", ") to true
-                // Job 1d hardening: bounded wait for a generation slot; busy => clean error, never a hang.
-                if (!generationSemaphore.tryAcquire(1, TimeUnit.SECONDS)) return BUSY_MESSAGE to true
-                try {
-                    if (!WritingTools.anyDownloaded(ctx)) return "No writing model is downloaded. Get the Writing pack in O-Board's Settings, Open Hub." to true
-                    val out = runBlocking { withTimeoutOrNull(180_000) { WritingTools.rewrite(ctx, text, style) } }
-                    (out ?: "Couldn't rewrite that, please try again.") to (out == null)
-                } finally {
-                    generationSemaphore.release() // every path: normal, timeout, exception
-                }
+                generateWithSlot(ctx, "Couldn't rewrite that, please try again.") { WritingTools.rewrite(ctx, text, style) }
             }
             "list_models" -> ModelManager.list(ctx).filter { !it.userMade }
                 .joinToString("\n") { "${it.name}: ${ModelManager.sizeText(it.bytes)}, used by ${it.usedBy}" }
@@ -242,4 +226,22 @@ object KeyboardMcpServer {
             else -> "Unknown tool: $name" to true
         }
     }.getOrElse { ("Failed: " + (it.message ?: it.javaClass.simpleName)) to true }
+
+    /**
+     * Shared write/rewrite path (Part 2 dedupe; Job 1d hardening unchanged): bounded wait for a
+     * generation slot, so busy => clean error, never a hang. The model check happens after the slot
+     * is taken, and the permit is always released in a `finally` on every path: normal, timeout and
+     * exception. [generate] runs with a 180 s timeout; a timeout or empty result reports [failMsg].
+     * Returns the tool answer text and whether it is an error.
+     */
+    private fun generateWithSlot(ctx: Context, failMsg: String, generate: suspend () -> String?): Pair<String, Boolean> {
+        if (!generationSemaphore.tryAcquire(1, TimeUnit.SECONDS)) return BUSY_MESSAGE to true
+        try {
+            if (!WritingTools.anyDownloaded(ctx)) return "No writing model is downloaded. Get the Writing pack in O-Board's Settings, Open Hub." to true
+            val out = runBlocking { withTimeoutOrNull(180_000) { generate() } }
+            return (out ?: failMsg) to (out == null)
+        } finally {
+            generationSemaphore.release() // every path: normal, timeout, exception
+        }
+    }
 }
