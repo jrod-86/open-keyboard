@@ -12,8 +12,11 @@ import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
@@ -30,9 +33,39 @@ object KeyboardMcpServer {
     const val ADDRESS = "http://127.0.0.1:$PORT/mcp"
     private const val PREFS = "open_keyboard_mcp_server"
     private const val PROTOCOL = "2025-06-18"
+    private const val BEARER_PREFIX = "Bearer "
 
     @Volatile private var socket: ServerSocket? = null
-    private val workers = Executors.newFixedThreadPool(2)
+
+    /**
+     * Job 1d hardening: 7 daemon worker threads (was 2), so two slow generations (up to 180 s each)
+     * can never starve fast requests like `ping`, `initialize`, `tools/list` and `list_models`.
+     * Daemon threads never keep the process alive at exit.
+     */
+    private val workers = Executors.newFixedThreadPool(7) { r ->
+        Thread(r, "keyboard-mcp-worker").apply { isDaemon = true }
+    }
+
+    /**
+     * Job 1d hardening: at most 2 LLM generations (`write` / `rewrite`) run at once. Bounded wait
+     * only (`tryAcquire(1, TimeUnit.SECONDS)`, never an unbounded `acquire()`); a 3rd concurrent
+     * generation gets a clean busy error instead of hanging the server. The permit is always released
+     * in a `finally` block, on every path: normal completion, timeout and exception.
+     */
+    internal val generationSemaphore = Semaphore(2)
+    private const val BUSY_MESSAGE =
+        "The AI writer is busy: 2 generations are already running. Please try again in a moment."
+
+    /**
+     * Job 1d hardening: constant-time Bearer key check, so comparing the key never leaks its length or
+     * first-difference position through timing. Null-safe; never `==` / `!=` on the secret itself.
+     */
+    internal fun bearerMatches(authorizationHeader: String?, expectedKey: String): Boolean {
+        if (authorizationHeader == null || !authorizationHeader.startsWith(BEARER_PREFIX)) return false
+        return MessageDigest.isEqual(
+            authorizationHeader.substring(BEARER_PREFIX.length).toByteArray(Charsets.UTF_8),
+            expectedKey.toByteArray(Charsets.UTF_8))
+    }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     fun isEnabled(ctx: Context) = prefs(ctx).getBoolean("on", false)
@@ -106,8 +139,8 @@ object KeyboardMcpServer {
             s.getOutputStream().apply { write(head.toByteArray()); write(bytes); flush() }
         }
         if (path.substringBefore('?') != "/mcp") return reply(404, "Not Found")
-        // only apps that know the key
-        if (headers["authorization"] != "Bearer ${key(ctx)}") return reply(401, "Unauthorized", """{"error":"Wrong or missing key. Copy it from O-Board's Settings, Open Hub."}""")
+        // only apps that know the key (constant-time compare, Job 1d)
+        if (!bearerMatches(headers["authorization"], key(ctx))) return reply(401, "Unauthorized", """{"error":"Wrong or missing key. Copy it from O-Board's Settings, Open Hub."}""")
         if (method == "GET") return reply(405, "Method Not Allowed") // no server-sent events
         if (method == "DELETE") return reply(200, "OK")
         if (method != "POST") return reply(405, "Method Not Allowed")
@@ -178,18 +211,30 @@ object KeyboardMcpServer {
             "write" -> {
                 val request = args.optString("request").trim()
                 if (request.isEmpty()) return "Say what to write in \"request\"." to true
-                if (!WritingTools.anyDownloaded(ctx)) return "No writing model is downloaded. Get the Writing pack in O-Board's Settings, Open Hub." to true
-                val out = runBlocking { withTimeoutOrNull(180_000) { AiWriter.write(ctx, request) } }
-                (out ?: "Couldn't write that, please try again.") to (out == null)
+                // Job 1d hardening: bounded wait for a generation slot; busy => clean error, never a hang.
+                if (!generationSemaphore.tryAcquire(1, TimeUnit.SECONDS)) return BUSY_MESSAGE to true
+                try {
+                    if (!WritingTools.anyDownloaded(ctx)) return "No writing model is downloaded. Get the Writing pack in O-Board's Settings, Open Hub." to true
+                    val out = runBlocking { withTimeoutOrNull(180_000) { AiWriter.write(ctx, request) } }
+                    (out ?: "Couldn't write that, please try again.") to (out == null)
+                } finally {
+                    generationSemaphore.release() // every path: normal, timeout, exception
+                }
             }
             "rewrite" -> {
                 val text = args.optString("text").trim()
                 val style = args.optString("style").trim()
                 if (text.isEmpty()) return "Give the text to rewrite in \"text\"." to true
                 if (WritingTools.styleNames.none { it.equals(style, true) }) return "Unknown style. Use one of: " + WritingTools.styleNames.joinToString(", ") to true
-                if (!WritingTools.anyDownloaded(ctx)) return "No writing model is downloaded. Get the Writing pack in O-Board's Settings, Open Hub." to true
-                val out = runBlocking { withTimeoutOrNull(180_000) { WritingTools.rewrite(ctx, text, style) } }
-                (out ?: "Couldn't rewrite that, please try again.") to (out == null)
+                // Job 1d hardening: bounded wait for a generation slot; busy => clean error, never a hang.
+                if (!generationSemaphore.tryAcquire(1, TimeUnit.SECONDS)) return BUSY_MESSAGE to true
+                try {
+                    if (!WritingTools.anyDownloaded(ctx)) return "No writing model is downloaded. Get the Writing pack in O-Board's Settings, Open Hub." to true
+                    val out = runBlocking { withTimeoutOrNull(180_000) { WritingTools.rewrite(ctx, text, style) } }
+                    (out ?: "Couldn't rewrite that, please try again.") to (out == null)
+                } finally {
+                    generationSemaphore.release() // every path: normal, timeout, exception
+                }
             }
             "list_models" -> ModelManager.list(ctx).filter { !it.userMade }
                 .joinToString("\n") { "${it.name}: ${ModelManager.sizeText(it.bytes)}, used by ${it.usedBy}" }
