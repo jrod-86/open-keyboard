@@ -90,12 +90,13 @@ object ZonosTts {
                 conn.connectTimeout = 20_000; conn.readTimeout = 60_000
                 if (have > 0) conn.setRequestProperty("Range", "bytes=$have-")
                 val code = conn.responseCode
-                if (code in 300..399 && redirects++ < 6) { url = URL(url, conn.getHeaderField("Location")); conn.disconnect(); continue }
+                if (code in 300..399 && redirects++ < 6) { url = checkedHttpsRedirect(url, conn.getHeaderField("Location")); conn.disconnect(); continue }
                 if (code == 200 && have > 0) { // server ignored the range: start again
                     part.delete(); digest.reset(); done -= have; have = 0
                 } else if (code != 200 && code != 206) throw IllegalStateException("HTTP $code for ${f.name}")
                 break
             }
+            var wrote = 0L
             try {
                 conn.inputStream.use { input ->
                     java.io.FileOutputStream(part, have > 0).use { out ->
@@ -105,12 +106,14 @@ object ZonosTts {
                             if (cancel()) throw InterruptedException()
                             val n = input.read(buf)
                             if (n < 0) break
-                            out.write(buf, 0, n); digest.update(buf, 0, n); done += n
+                            out.write(buf, 0, n); digest.update(buf, 0, n); done += n; wrote += n
+                            checkNotOversized(have + wrote, f.size, f.name)
                             if (done - last > 1 shl 20) { last = done; onProgress(done.toFloat() / TOTAL_BYTES) }
                         }
                     }
                 }
-            } finally { conn.disconnect() }
+            } catch (e: IllegalStateException) { part.delete(); throw e }
+            finally { conn.disconnect() }
             val hex = digest.digest().joinToString("") { "%02x".format(it) }
             if (hex != f.sha || part.length() != f.size) { part.delete(); throw IllegalStateException("bad download: ${f.name}") }
             if (!part.renameTo(target)) throw IllegalStateException("could not save ${f.name}")

@@ -555,7 +555,7 @@ object Announcer {
             try {
                 val line = line(app, cur, next)
                 if (making != targetId) return@launch
-                android.util.Log.w("OpenWaves", "announcer: line ready in ${System.currentTimeMillis() - t0} ms: $line")
+                android.util.Log.w("OpenWaves", "announcer: line ready in ${System.currentTimeMillis() - t0} ms (${line.length} chars)")
                 val (audio, rate) = speech(app, line) { !on(app) || making != targetId }
                 if (making != targetId) return@launch
                 if (audio.isEmpty()) throw IllegalStateException("no sound")
