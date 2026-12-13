@@ -40,6 +40,8 @@ import helium314.keyboard.settings.filePicker
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -164,39 +166,54 @@ private fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passwo
                 (if (password != null) plainFile.inputStream() else ctx.contentResolver.openInputStream(uri))?.use { inputStream ->
                     ZipInputStream(inputStream).use { zip ->
                         var entry: ZipEntry? = zip.nextEntry
+                        var remainingTotal = MAX_TOTAL_BYTES
                         LayoutUtilsCustom.onLayoutFileChanged()
                         Settings.getInstance().stopListener()
                         while (entry != null) {
                             if (entry.name.startsWith("unprotected${File.separator}")) {
                                 val adjustedName = entry.name.substringAfter("unprotected${File.separator}")
                                 if (backupFilePatterns.any { adjustedName.matches(it) }) {
-                                    if (!restoreEntryToDir(zip, deviceProtectedFilesDir, adjustedName)) {
+                                    // Open Keyboard (Job 2c): per-entry cap against the remaining total budget
+                                    val copied = restoreEntryToDir(zip, deviceProtectedFilesDir, adjustedName, minOf(remainingTotal, MAX_ENTRY_BYTES))
+                                    if (copied < 0)
                                         Log.w("AdvancedScreen", "skipping unsafe backup entry $adjustedName")
-                                    }
+                                    else
+                                        remainingTotal -= copied
                                 }
                                 anyMatch = true
                             } else if (backupFilePatterns.any { entry.name.matches(it) }) {
-                                if (!restoreEntryToDir(zip, filesDir, entry.name)) {
+                                val copied = restoreEntryToDir(zip, filesDir, entry.name, minOf(remainingTotal, MAX_ENTRY_BYTES))
+                                if (copied < 0)
                                     Log.w("AdvancedScreen", "skipping unsafe backup entry ${entry.name}")
-                                }
+                                else
+                                    remainingTotal -= copied
                                 anyMatch = true
                             } else if (entry.name == Database.NAME) {
                                 anyMatch = true
-                                FileUtils.copyStreamToNewFile(zip, restoredDb)
+                                restoredDb.parentFile?.let { if (!it.exists() && !it.mkdirs()) throw IOException("could not create parent folder") }
+                                restoredDb.outputStream().use { out ->
+                                    remainingTotal -= copyStreamCapped(zip, out, minOf(remainingTotal, MAX_ENTRY_BYTES))
+                                }
                             } else if (entry.name == PREFS_FILE_NAME) {
-                                val prefLines = String(zip.readBytes()).split("\n")
+                                val bytes = readBytesCapped(zip, minOf(remainingTotal, MAX_PREFS_BYTES))
+                                remainingTotal -= bytes.size
+                                val prefLines = String(bytes).split("\n")
                                 val prefs = ctx.prefs()
                                 prefs.edit { clear() }
                                 anyMatch = true
                                 readJsonLinesToSettings(prefLines, prefs)
                             } else if (entry.name.startsWith("extra_prefs")) {
                                 BackupCrypto.prefsForEntry(ctx, entry.name)?.let { sp ->
-                                    val lines = String(zip.readBytes()).split("\n")
+                                    val bytes = readBytesCapped(zip, minOf(remainingTotal, MAX_PREFS_BYTES))
+                                    remainingTotal -= bytes.size
+                                    val lines = String(bytes).split("\n")
                                     sp.edit().clear().commit()
                                     readJsonLinesToSettings(lines, sp)
                                 }
                             } else if (entry.name == PROTECTED_PREFS_FILE_NAME) {
-                                val prefLines = String(zip.readBytes()).split("\n")
+                                val bytes = readBytesCapped(zip, minOf(remainingTotal, MAX_PREFS_BYTES))
+                                remainingTotal -= bytes.size
+                                val prefLines = String(bytes).split("\n")
                                 val protectedPrefs = ctx.protectedPrefs()
                                 protectedPrefs.edit { clear() }
                                 readJsonLinesToSettings(prefLines, protectedPrefs)
@@ -314,15 +331,62 @@ private fun readJsonLinesToSettings(list: List<String>, prefs: SharedPreferences
     }
 }
 
-internal fun restoreEntryToDir(zip: ZipInputStream, baseDir: File, entryName: String): Boolean {
+/** Open Keyboard (Job 2c): zip-bomb caps for restore — per-entry and total decompressed limits. */
+internal const val MAX_ENTRY_BYTES = 256L * 1024 * 1024
+internal const val MAX_TOTAL_BYTES = 1024L * 1024 * 1024
+private const val MAX_PREFS_BYTES = 16L * 1024 * 1024
+
+/**
+ * Copies [input] to [output] and throws [IOException] as soon as more than [maxBytes] has been read,
+ * so a zip bomb cannot exhaust memory or disk. Returns the number of bytes copied.
+ */
+internal fun copyStreamCapped(input: InputStream, output: OutputStream, maxBytes: Long): Long {
+    val buf = ByteArray(16384)
+    var total = 0L
+    while (true) {
+        val n = input.read(buf, 0, buf.size)
+        if (n < 0) break
+        total += n
+        if (total > maxBytes) throw IOException("backup entry is too large (limit $maxBytes bytes)")
+        output.write(buf, 0, n)
+    }
+    return total
+}
+
+/** Reads at most [maxBytes] bytes from [input], throwing [IOException] if the entry exceeds that. */
+internal fun readBytesCapped(input: InputStream, maxBytes: Long): ByteArray {
+    val buf = ByteArray(16384)
+    val out = java.io.ByteArrayOutputStream()
+    var total = 0L
+    while (true) {
+        val n = input.read(buf, 0, buf.size)
+        if (n < 0) break
+        total += n
+        if (total > maxBytes) throw IOException("backup entry is too large (limit $maxBytes bytes)")
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
+/**
+ * Copies the current entry of [zip] to [baseDir]/[entryName], rejecting any entry that resolves to the
+ * base directory itself or escapes it (zip-slip), and anything larger than [maxBytes] decompressed.
+ * Returns the number of bytes copied, or -1L if the entry was rejected. The caller must have already
+ * called [ZipInputStream.nextEntry] for [entryName].
+ */
+internal fun restoreEntryToDir(zip: ZipInputStream, baseDir: File, entryName: String, maxBytes: Long = MAX_ENTRY_BYTES): Long {
     val file = File(baseDir, entryName)
     val canonicalBase = baseDir.canonicalFile
     val canonicalTarget = file.canonicalFile
-    if (canonicalTarget.path != canonicalBase.path
-        && !canonicalTarget.path.startsWith(canonicalBase.path + File.separator)
-    ) return false
-    FileUtils.copyStreamToNewFile(zip, file)
-    return true
+    if (canonicalTarget.path == canonicalBase.path
+        || !canonicalTarget.path.startsWith(canonicalBase.path + File.separator)
+    ) return -1L
+    val parent = file.parentFile
+    if (parent != null && !parent.exists() && !parent.mkdirs())
+        throw IOException("could not create parent folder")
+    file.outputStream().use { out ->
+        return copyStreamCapped(zip, out, maxBytes)
+    }
 }
 
 private const val PREFS_FILE_NAME = "preferences.json"
@@ -390,6 +454,10 @@ private fun PasswordDialog(
     )
 }
 
+/** Open Keyboard (Job 2c): true when the device-protected files dir canonicalizes to the same directory. */
+internal fun deviceProtectedWalkIsDuplicate(filesDir: File, protectedFilesDir: File): Boolean =
+    runCatching { filesDir.canonicalFile == protectedFilesDir.canonicalFile }.getOrDefault(false)
+
 /** Open Keyboard: the backup zip itself, used by the Backup button and the weekly automatic backup. */
 internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream) {
     // zip all files matching the backup patterns
@@ -397,8 +465,15 @@ internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream) {
     val filesPath = filesDir.path + File.separator
     val files = filesDir.walk().filter { it.isFile && backupFilePatterns.any { p -> it.path.replace(filesPath, "").matches(p) } }.toList()
     val protectedFilesDir = DeviceProtectedUtils.getFilesDir(ctx)
-    val protectedFilesPath = protectedFilesDir.path + File.separator
-    val protectedFiles = protectedFilesDir.walk().filter { it.isFile && backupFilePatterns.any { p -> it.path.replace(protectedFilesPath, "").matches(p) } }.toList()
+    // Open Keyboard (Job 2c): when the two files dirs are the same directory (no separate
+    // device-protected storage), walking it twice would add every entry twice under two names.
+    // Skip the second walk; restore still accepts bare AND "unprotected/" entries, so old
+    // backups remain readable.
+    val protectedFiles = if (deviceProtectedWalkIsDuplicate(filesDir, protectedFilesDir)) emptyList()
+    else {
+        val protectedFilesPath = protectedFilesDir.path + File.separator
+        protectedFilesDir.walk().filter { it.isFile && backupFilePatterns.any { p -> it.path.replace(protectedFilesPath, "").matches(p) } }.toList()
+    }
     // write files to zip
     val zipStream = ZipOutputStream(os)
     files.forEach {

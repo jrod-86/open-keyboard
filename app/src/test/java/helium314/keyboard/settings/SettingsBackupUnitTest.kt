@@ -18,7 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileNotFoundException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.regex.PatternSyntaxException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -39,8 +39,9 @@ import kotlin.test.assertTrue
  * BackupRestorePreference's zip-restore path (nested entries, zip-slip rejection) and the
  * backupFilePatterns match/reject lists, plus AppProfiles' per-app preference wrapping.
  *
- * Non-goals (Job 2c): zip-bomb caps, key zeroing, AutoBackup.running atomicity and
- * restoreEntryToDir base-dir equality hardening are only characterised here, not fixed.
+ * Job 2c (settings-backup-hardening) updated the characterised behaviours to the hardened
+ * ones: zip-bomb caps, key zeroing, AutoBackup.running as AtomicBoolean, and
+ * restoreEntryToDir rejecting base-dir entries and returning the copied byte count.
  */
 @RunWith(RobolectricTestRunner::class)
 class SettingsBackupUnitTest {
@@ -59,7 +60,8 @@ class SettingsBackupUnitTest {
     fun resetSingletons() {
         for (name in listOf("active", "editing", "storeCache", "wrapped", "lastUsed", "editingOwner"))
             AppProfiles::class.java.getDeclaredField(name).apply { isAccessible = true }.set(null, null)
-        AutoBackup::class.java.getDeclaredField("running").apply { isAccessible = true }.set(null, false)
+        AutoBackup::class.java.getDeclaredField("running").apply { isAccessible = true }
+            .let { (it.get(null) as AtomicBoolean).set(false) }
     }
 
     // ---- helpers ----
@@ -231,10 +233,8 @@ class SettingsBackupUnitTest {
         assertNull(BackupCrypto.prefsForEntry(ctx, "other/foo.json"))
         assertNull(BackupCrypto.prefsForEntry(ctx, "extra_prefs/.json")) // empty leaf name
         assertNull(BackupCrypto.prefsForEntry(ctx, "extra_prefs/a..b.json")) // ".." in the leaf
-        // Characterise (do NOT fix, Job 2c): only the leaf after the last '/' is inspected, so
-        // ".." in the directory part currently passes. Documented here so a future hardening
-        // change is a deliberate test update, not a surprise.
-        assertNotNull(BackupCrypto.prefsForEntry(ctx, "extra_prefs/../../x.json"))
+        // Job 2c hardening: ".." is now rejected anywhere in the entry, not just in the leaf.
+        assertNull(BackupCrypto.prefsForEntry(ctx, "extra_prefs/../../x.json"))
     }
 
     // ---- AutoBackup ----
@@ -320,34 +320,36 @@ class SettingsBackupUnitTest {
     fun restoreEntryToDirCreatesNestedFiles() {
         val base = tempDir()
         val name = "dicts${File.separator}a${File.separator}user.dict"
-        val ok = restoreEntryToDir(zipOf(name to "dict-data"), base, name)
-        assertTrue(ok)
+        val zip = zipOf(name to "dict-data")
+        zip.nextEntry // Job 2c: restoreEntryToDir copies the CURRENT entry, like the doRestore loop does
+        val copied = restoreEntryToDir(zip, base, name)
+        assertEquals("dict-data".length.toLong(), copied)
         val f = File(base, name)
         assertTrue(f.isFile)
-        // Characterise current behaviour: FileUtils.copyStreamToNewFile copies the raw
-        // ZipInputStream WITHOUT calling nextEntry() first, so no entry data is copied and
-        // the restored file ends up empty. Latent bug — only characterised here, not fixed.
-        assertEquals("", f.readText())
+        // Job 2c fix: the entry data is now copied (it used to be an empty file — a latent bug
+        // characterised in Job 2b, fixed as part of the zip-bomb-cap rework).
+        assertEquals("dict-data", f.readText())
     }
 
     @Test
     fun restoreEntryToDirRejectsZipSlip() {
         val base = tempDir()
-        assertFalse(restoreEntryToDir(zipOf("../evil.txt" to "bad"), base, "../evil.txt"))
-        assertFalse(restoreEntryToDir(zipOf("a/../../evil2.txt" to "bad"), base, "a/../../evil2.txt"))
+        // Job 2c: rejected entries now return -1L instead of false.
+        assertEquals(-1L, restoreEntryToDir(zipOf("../evil.txt" to "bad"), base, "../evil.txt"))
+        assertEquals(-1L, restoreEntryToDir(zipOf("a/../../evil2.txt" to "bad"), base, "a/../../evil2.txt"))
         assertFalse(File(base.parentFile, "evil.txt").exists())
         assertFalse(File(base.parentFile, "evil2.txt").exists())
     }
 
     @Test
-    fun restoreEntryToDirNamingBaseDirItselfCharacterised() {
-        // Job 2c will harden this to return false. CURRENT behaviour (characterised, not fixed):
-        // the canonical-path check passes (target == base), then copyStreamToNewFile opens a
-        // FileOutputStream on the directory itself, which throws FileNotFoundException.
+    fun restoreEntryToDirRejectsBaseDirItself() {
+        // Job 2c hardening: an entry naming the base dir itself (".", "") is rejected with -1L
+        // instead of opening a stream on the directory (which used to throw FileNotFoundException).
         val base = tempDir()
-        assertFailsWith<FileNotFoundException> {
-            restoreEntryToDir(zipOf("." to "x"), base, ".")
-        }
+        val zip = zipOf("." to "x")
+        zip.nextEntry
+        assertEquals(-1L, restoreEntryToDir(zip, base, "."))
+        assertEquals(-1L, restoreEntryToDir(ZipInputStream(ByteArrayInputStream(ByteArray(0))), base, ""))
     }
 
     // Returns null when the pattern list fails to compile. Windows-only production bug,
