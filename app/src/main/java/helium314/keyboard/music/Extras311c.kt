@@ -8,6 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.Process
 import android.util.SizeF
 import android.view.KeyEvent
 import android.widget.RemoteViews
@@ -51,6 +52,7 @@ import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionCommands
 import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -160,6 +162,37 @@ object CarLibrary {
     private const val ROOT = "root"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+    // Decision 3 (d3-music-service-caller): MusicService stays exported because Android Auto, Bluetooth and the
+    // lock-screen media controls need it — but only trusted callers get library browsing, search and the
+    // shuffle/repeat commands. Everything else is offered play/pause and skip only.
+    private val systemUiPackages = setOf("android", "com.android.systemui", "com.samsung.android.mdx.quickboard")
+    private val bluetoothPackages = setOf("com.android.bluetooth", "com.google.android.bluetooth", "com.samsung.android.bluetooth")
+    private val carAndAssistantPackages = setOf("com.google.android.projection.gearhead", "com.google.android.autosimulator",
+        "com.android.car.media", "com.google.android.googlequicksearchbox", "com.google.android.gms")
+
+    /**
+     * True if the caller is O-Board itself, the system, System UI / Samsung media output, Bluetooth, or Android Auto /
+     * a voice assistant. Pure function: [myUid] is a parameter (defaulting to this process's UID) so unit tests do not
+     * depend on the host UID.
+     */
+    @JvmOverloads
+    fun isFullAccessCaller(ownPackage: String, callerPackage: String?, callerUid: Int, myUid: Int = Process.myUid()): Boolean =
+        callerUid == myUid || callerPackage == ownPackage || callerUid == Process.SYSTEM_UID || callerPackage in systemUiPackages ||
+            callerUid == Process.BLUETOOTH_UID || callerPackage in bluetoothPackages || callerPackage in carAndAssistantPackages
+
+    /** Convenience overload for the media3 session callbacks. */
+    fun isFullAccessCaller(ctx: Context, controller: MediaSession.ControllerInfo): Boolean =
+        isFullAccessCaller(ctx.packageName, controller.packageName, controller.uid)
+
+    /** Play/pause and skip only — the player commands untrusted callers get on connect. */
+    internal fun restrictedPlayerCommands(): Player.Commands = Player.Commands.Builder()
+        .add(Player.COMMAND_PLAY_PAUSE)
+        .add(Player.COMMAND_SEEK_TO_NEXT)
+        .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+        .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+        .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+        .build()
+
     private fun folder(id: String, title: String, sub: String? = null) = MediaItem.Builder().setMediaId(id)
         .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setSubtitle(sub).setIsBrowsable(true).setIsPlayable(false)
             .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED).build()).build()
@@ -196,34 +229,58 @@ object CarLibrary {
     fun callback(ctx: Context): MediaLibraryService.MediaLibrarySession.Callback {
         val base = SessionButtons.callback()
         return object : MediaLibraryService.MediaLibrarySession.Callback {
-            override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo) = base.onConnect(session, controller)
+            override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
+                val builder = MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                if (isFullAccessCaller(ctx, controller)) {
+                    // trusted: full library browsing + search + our shuffle/repeat custom commands
+                    builder.setAvailableSessionCommands(MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
+                            .add(SessionButtons.SHUFFLE).add(SessionButtons.REPEAT).build())
+                        .setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
+                        .setMediaButtonPreferences(SessionButtons.buttons(session.player))
+                } else {
+                    // untrusted: no session commands at all, play/pause + skip only, no shuffle/repeat buttons
+                    builder.setAvailableSessionCommands(SessionCommands.EMPTY)
+                        .setAvailablePlayerCommands(restrictedPlayerCommands())
+                        .setMediaButtonPreferences(emptyList())
+                }
+                return builder.build()
+            }
             override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle): ListenableFuture<SessionResult> =
-                base.onCustomCommand(session, controller, customCommand, args)
+                if (!isFullAccessCaller(ctx, controller)) Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_PERMISSION_DENIED))
+                else base.onCustomCommand(session, controller, customCommand, args)
 
             override fun onGetLibraryRoot(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo,
                                           params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<MediaItem>> =
-                Futures.immediateFuture(LibraryResult.ofItem(folder(ROOT, "Open Waves"), params))
+                if (!isFullAccessCaller(ctx, browser)) Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_PERMISSION_DENIED))
+                else Futures.immediateFuture(LibraryResult.ofItem(folder(ROOT, "Open Waves"), params))
 
             override fun onGetChildren(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String,
-                                       page: Int, pageSize: Int, params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = later {
+                                       page: Int, pageSize: Int, params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> =
+                if (!isFullAccessCaller(ctx, browser)) Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_PERMISSION_DENIED))
+                else later {
                 val all = children(ctx, ready(ctx), parentId)
                 val from = (page * pageSize).coerceAtMost(all.size)
                 LibraryResult.ofItemList(ImmutableList.copyOf(all.subList(from, (from + pageSize).coerceAtMost(all.size))), params)
             }
 
-            override fun onGetItem(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo, mediaId: String): ListenableFuture<LibraryResult<MediaItem>> = later {
+            override fun onGetItem(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo, mediaId: String): ListenableFuture<LibraryResult<MediaItem>> =
+                if (!isFullAccessCaller(ctx, browser)) Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_PERMISSION_DENIED))
+                else later {
                 val lib = ready(ctx)
                 mediaId.toLongOrNull()?.let { lib.byId[it] }?.let { LibraryResult.ofItem(it.toMediaItem(), null) } ?: LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
             }
 
             override fun onSearch(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String,
                                   params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<Void>> {
+                if (!isFullAccessCaller(ctx, browser)) return Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_PERMISSION_DENIED))
                 session.notifySearchResultChanged(browser, query, 50, params)
                 return Futures.immediateFuture(LibraryResult.ofVoid())
             }
 
             override fun onGetSearchResult(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String,
-                                           page: Int, pageSize: Int, params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = later {
+                                           page: Int, pageSize: Int, params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> =
+                if (!isFullAccessCaller(ctx, browser)) Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_PERMISSION_DENIED))
+                else later {
                 val q = query.lowercase()
                 val hits = ready(ctx).songs.filter { it.title.lowercase().contains(q) || it.artist.lowercase().contains(q) || it.album.lowercase().contains(q) }.take(50)
                 LibraryResult.ofItemList(ImmutableList.copyOf(hits.map { it.toMediaItem() }), params)

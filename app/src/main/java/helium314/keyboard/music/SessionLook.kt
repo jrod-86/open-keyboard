@@ -65,8 +65,9 @@ class CoverBitmapLoader(private val ctx: Context) : BitmapLoader {
 /** Shuffle and repeat buttons on the phone's own player and notification. */
 @UnstableApi
 object SessionButtons {
-    private val SHUFFLE = SessionCommand("ow.shuffle", Bundle.EMPTY)
-    private val REPEAT = SessionCommand("ow.repeat", Bundle.EMPTY)
+    // internal (not private) so CarLibrary.callback can offer them to trusted callers only — see Decision 3.
+    internal val SHUFFLE = SessionCommand("ow.shuffle", Bundle.EMPTY)
+    internal val REPEAT = SessionCommand("ow.repeat", Bundle.EMPTY)
 
     fun buttons(player: Player): List<CommandButton> {
         val shuffle = CommandButton.Builder(if (player.shuffleModeEnabled) CommandButton.ICON_SHUFFLE_ON else CommandButton.ICON_SHUFFLE_OFF)
