@@ -72,13 +72,23 @@ object VoiceClones {
                 val end = minOf(f.size, start + PIECE)
                 if (part.length() >= end) continue
                 val have = part.length() - start // > 0 when this piece was half done
-                val conn = URL(REPO + f.name + ".%02d".format(i)).openConnection() as HttpURLConnection
-                try {
+                var url = URL(REPO + f.name + ".%02d".format(i))
+                var conn: HttpURLConnection
+                var redirects = 0
+                var skip = 0L
+                while (true) { // manual redirects so every hop is checked to stay on https
+                    conn = url.openConnection() as HttpURLConnection
+                    conn.instanceFollowRedirects = false
                     conn.connectTimeout = 20_000; conn.readTimeout = 60_000
                     if (have > 0) conn.setRequestProperty("Range", "bytes=$have-")
                     val code = conn.responseCode
-                    val skip = if (code == 200) have else 0L // server ignored the range
+                    if (code in 300..399 && redirects++ < 6) { url = checkedHttpsRedirect(url, conn.getHeaderField("Location")); conn.disconnect(); continue }
+                    skip = if (code == 200) have else 0L // server ignored the range
                     if (code != 200 && code != 206) throw IllegalStateException("HTTP $code for ${f.name} piece $i")
+                    break
+                }
+                var wrote = 0L
+                try {
                     conn.inputStream.use { input ->
                         java.io.FileOutputStream(part, true).use { out ->
                             var toSkip = skip
@@ -90,12 +100,14 @@ object VoiceClones {
                                 if (n < 0) break
                                 var off = 0
                                 if (toSkip > 0) { val s = minOf(toSkip, n.toLong()).toInt(); toSkip -= s; off = s }
-                                if (n - off > 0) { out.write(buf, off, n - off); done += n - off }
+                                if (n - off > 0) { out.write(buf, off, n - off); done += n - off; wrote += n - off }
+                                checkNotOversized(wrote, end - start, "piece $i of ${f.name}")
                                 if (done - last > 1 shl 20) { last = done; onProgress(done.toFloat() / TOTAL_BYTES) }
                             }
                         }
                     }
-                } finally { conn.disconnect() }
+                } catch (e: IllegalStateException) { part.delete(); throw e }
+                finally { conn.disconnect() }
                 if (part.length() != end) { part.delete(); throw IllegalStateException("short piece $i of ${f.name}") }
             }
             val digest = MessageDigest.getInstance("SHA-256")

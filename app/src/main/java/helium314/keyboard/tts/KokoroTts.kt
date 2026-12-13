@@ -13,6 +13,23 @@ import java.net.URL
 import java.security.MessageDigest
 
 /**
+ * Resolves a redirect Location against [current] and rejects anything that is not plain https,
+ * so a tampered or broken server cannot downgrade a model download to http/file/ftp.
+ */
+internal fun checkedHttpsRedirect(current: URL, location: String?): URL {
+    val loc = location?.trim()
+    if (loc.isNullOrEmpty()) throw IllegalStateException("redirect from $current had no Location header")
+    val next = URL(current, loc)
+    if (next.protocol != "https") throw IllegalStateException("redirect from $current went to ${next.protocol}: $next")
+    return next
+}
+
+/** Aborts a download as soon as the server sends more bytes than the file should have. */
+internal fun checkNotOversized(written: Long, expected: Long, what: String) {
+    if (written > expected) throw IllegalStateException("oversized $what: wrote $written of at most $expected bytes")
+}
+
+/**
  * On-device text to speech with Kokoro-82M v1.0 (Apache-2.0, hexgrad), run by sherpa-onnx (Apache-2.0).
  * The int8 model (k2-fsa export, Apache-2.0) is downloaded once from Hugging Face at a fixed commit, ~155 MB,
  * and every file is checked against its SHA-256.
@@ -103,10 +120,11 @@ object KokoroTts {
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = 20_000; conn.readTimeout = 60_000
                 val code = conn.responseCode
-                if (code in 300..399 && redirects++ < 6) { url = URL(url, conn.getHeaderField("Location")); conn.disconnect(); continue }
+                if (code in 300..399 && redirects++ < 6) { url = checkedHttpsRedirect(url, conn.getHeaderField("Location")); conn.disconnect(); continue }
                 if (code != 200) throw IllegalStateException("HTTP $code for ${f.name}")
                 break
             }
+            var wrote = 0L
             try {
                 conn.inputStream.use { input ->
                     part.outputStream().use { out ->
@@ -116,12 +134,14 @@ object KokoroTts {
                             if (cancel()) throw InterruptedException()
                             val n = input.read(buf)
                             if (n < 0) break
-                            out.write(buf, 0, n); digest.update(buf, 0, n); done += n
+                            out.write(buf, 0, n); digest.update(buf, 0, n); done += n; wrote += n
+                            checkNotOversized(wrote, f.size, f.name)
                             if (done - last > 512 * 1024) { last = done; onProgress(done.toFloat() / TOTAL_BYTES) }
                         }
                     }
                 }
-            } finally { conn.disconnect() }
+            } catch (e: IllegalStateException) { part.delete(); throw e }
+            finally { conn.disconnect() }
             val hex = digest.digest().joinToString("") { "%02x".format(it) }
             if (hex != f.sha || part.length() != f.size) { part.delete(); throw IllegalStateException("bad download: ${f.name}") }
             if (!part.renameTo(target)) throw IllegalStateException("could not save ${f.name}")
