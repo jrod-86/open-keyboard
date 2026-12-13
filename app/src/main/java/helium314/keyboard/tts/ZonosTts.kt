@@ -114,7 +114,7 @@ object ZonosTts {
                 }
             } catch (e: IllegalStateException) { part.delete(); throw e }
             finally { conn.disconnect() }
-            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val hex = sha256Hex(digest)
             if (hex != f.sha || part.length() != f.size) { part.delete(); throw IllegalStateException("bad download: ${f.name}") }
             if (!part.renameTo(target)) throw IllegalStateException("could not save ${f.name}")
         }
