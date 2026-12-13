@@ -289,7 +289,7 @@ object AiWriter {
 
     private val things = "message|messages|text|note|email|e-mail|reply|response|poem|post|caption|card|letter|speech|story|toast|wish|wishes|" +
         "apology|invite|invitation|bio|joke|song|tweet|review|thank you|thank-you|greeting|quote|description|paragraph|list|limerick|rhyme"
-    private val voiceAsk = Regex("^(?:hey keyboard[,.]?\\s+|keyboard[,.]?\\s+)?(?:can you |could you |please )?(?:write|draft|compose)\\s+(?:me\\s+|us\\s+)?" +
+    internal val voiceAsk = Regex("^(?:hey keyboard[,.]?\\s+|keyboard[,.]?\\s+)?(?:can you |could you |please )?(?:write|draft|compose)\\s+(?:me\\s+|us\\s+)?" +
         "(?:a|an|some|the)\\b.*\\b(?:$things)\\b.*", RegexOption.IGNORE_CASE)
 
     /**

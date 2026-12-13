@@ -67,7 +67,7 @@ class ChatActivity : Activity(), Themed {
         }
 
         private const val MAX_REPLY_TOKENS = 220
-        private val REFUSAL = Regex("(?i)\\b(can(no|')?t|unable to|not able to) (assist|help) (you )?with (that|this)|as an ai,? i (don't|do not|can't|cannot)")
+        internal val REFUSAL = Regex("(?i)\\b(can(no|')?t|unable to|not able to) (assist|help) (you )?with (that|this)|as an ai,? i (don't|do not|can't|cannot)")
         /** Hands-free on a new chat: they say hello first, then the mic opens (Jarrod, test 205). */
         private const val GREETING = "(The user has just opened the chat and will talk to you out loud. Say hello and introduce " +
             "yourself in your own style, in one or two short sentences, and ask them something.)"
@@ -82,9 +82,9 @@ class ChatActivity : Activity(), Themed {
         fun isChatBox(editorInfo: EditorInfo?) = editorInfo?.privateImeOptions?.startsWith(CHAT_OPTION) == true
         private const val HISTORY_MESSAGES = 12
         // Open Keyboard (test 217): made once, not again for every word the AI writes
-        private val SENTENCE_END = Regex("[.!?…]+[\"'”’)]*\\s+|\\n+")
-        private val THINK = Regex("(?s)<think>.*?(</think>|$)")
-        private val HEADING = Regex("(?m)^#+\\s*")
+        internal val SENTENCE_END = Regex("[.!?…]+[\"'”’)]*\\s+|\\n+")
+        internal val THINK = Regex("(?s)<think>.*?(</think>|$)")
+        internal val HEADING = Regex("(?m)^#+\\s*")
     }
 
     private class Msg(val me: Boolean, var text: String)

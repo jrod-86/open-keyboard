@@ -325,7 +325,7 @@ object WritingTools {
         }
     }
 
-    private fun verified(file: File, m: Model): Boolean {
+    internal fun verified(file: File, m: Model): Boolean {
         val marker = File(file.path + ".ok")
         if (marker.exists() && marker.lastModified() >= file.lastModified()) return true
         val md = MessageDigest.getInstance("SHA-256")
