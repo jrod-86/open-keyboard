@@ -198,6 +198,41 @@ internal fun YearPage(lib: Library, ui: PlayerUi, open: (Page) -> Unit, onBack: 
 }
 
 // ---------------- backup and restore ----------------
+/**
+ * Job 9c (App 9): bounded backup-zip extraction shared by [Backup.read] and the unit tests.
+ * Caps: [perEntryBytes] per entry, [totalBytes] decompressed in total, [maxEntries] entries.
+ * Entry names containing ".." and directory entries are skipped (as before).
+ * Any breach throws [IllegalStateException]; per-entry breaches wrap the IOException from
+ * [WavesHttp.readBounded]. Default-parameter values let tests verify the caps with tiny zips.
+ */
+internal fun readBackupZip(
+    ins: java.io.InputStream,
+    perEntryBytes: Long = 10L * 1024 * 1024,
+    totalBytes: Long = 256L * 1024 * 1024,
+    maxEntries: Int = 5_000,
+): HashMap<String, ByteArray> {
+    val entries = HashMap<String, ByteArray>()
+    var total = 0L
+    var count = 0
+    ZipInputStream(ins).use { z ->
+        while (true) {
+            val e = z.nextEntry ?: break
+            count++
+            if (count > maxEntries) throw IllegalStateException("Backup has more than $maxEntries entries")
+            if (e.isDirectory || e.name.contains("..")) continue
+            val bytes = try {
+                WavesHttp.readBounded(z, perEntryBytes)
+            } catch (io: java.io.IOException) {
+                throw IllegalStateException("Backup entry '${e.name}' exceeds the $perEntryBytes-byte cap", io)
+            }
+            total += bytes.size
+            if (total > totalBytes) throw IllegalStateException("Backup decompresses past $totalBytes bytes")
+            entries[e.name] = bytes
+        }
+    }
+    return entries
+}
+
 object Backup {
     /** Everything you've made in Open Waves, in one .zip: playlists, ratings, plays, favourites, Moods, fixes, settings. */
     suspend fun write(ctx: Context, to: Uri): String = withContext(Dispatchers.IO) {
@@ -231,12 +266,8 @@ object Backup {
 
     suspend fun read(ctx: Context, from: Uri): String = withContext(Dispatchers.IO) {
         val lib = Library.load(ctx, fresh = true)
-        val entries = HashMap<String, ByteArray>()
-        ctx.contentResolver.openInputStream(from)!!.use { ins ->
-            ZipInputStream(ins).use { z ->
-                while (true) { val e = z.nextEntry ?: break; if (!e.isDirectory && !e.name.contains("..")) entries[e.name] = z.readBytes() }
-            }
-        }
+        // Job 9c: bounded extraction (10 MiB per entry, 256 MiB total, 5,000 entries).
+        val entries = ctx.contentResolver.openInputStream(from)!!.use { readBackupZip(it) }
         val old = JSONArray(String(entries["songs.json"] ?: return@withContext "That isn't an Open Waves backup"))
         // old id -> this phone's id: same file name and length first, then the same title and artist
         val byFile = lib.songs.groupBy { it.path.substringAfterLast('/').lowercase() }

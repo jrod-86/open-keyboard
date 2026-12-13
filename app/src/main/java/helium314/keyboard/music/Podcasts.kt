@@ -71,7 +71,6 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.StringReader
 import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 
 /**
@@ -421,32 +420,15 @@ object PodcastStore {
         }
     }
 
-    private fun openFollowRedirects(rawUrl: String, connectMs: Int, readMs: Int): HttpURLConnection {
-        var url = URL(rawUrl)
-        var redirects = 0
-        while (true) {
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = connectMs; readTimeout = readMs
-                setRequestProperty("User-Agent", "OpenWaves/1.0 (OpenKeyboard; GPL-3.0)")
-            }
-            val code = conn.responseCode
-            if (code in 300..399 && redirects++ < 6) {
-                val loc = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (loc.isNullOrBlank()) throw IllegalStateException("Empty redirect")
-                url = URL(url, loc)
-                continue
-            }
-            if (code != 200) { conn.disconnect(); throw IllegalStateException("HTTP $code") }
-            return conn
-        }
-    }
+    private const val NET_AGENT = "OpenWaves/1.0 (OpenKeyboard; GPL-3.0)"
 
-    private fun httpGet(rawUrl: String): String {
-        val conn = openFollowRedirects(rawUrl, 10_000, 15_000)
-        return try { conn.inputStream.bufferedReader().use { it.readText() } } finally { conn.disconnect() }
-    }
+    /** Job 9c: redirect-following (scheme checks, no https->http downgrade) moved to WavesHttp. */
+    private fun openFollowRedirects(rawUrl: String, connectMs: Int, readMs: Int): HttpURLConnection =
+        WavesHttp.openFollowRedirects(rawUrl, NET_AGENT, connectMs, readMs)
+
+    /** Job 9c: text responses (iTunes JSON, RSS feeds) are capped at 10 MiB via WavesHttp.httpGetText. */
+    private fun httpGet(rawUrl: String): String =
+        WavesHttp.httpGetText(rawUrl, NET_AGENT) ?: throw IllegalStateException("Empty response")
 }
 
 @Composable

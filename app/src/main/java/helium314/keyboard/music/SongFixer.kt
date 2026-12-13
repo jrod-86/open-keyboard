@@ -193,22 +193,10 @@ object SongFixer {
         val f = File(ctx.cacheDir, "rg_thumbs/$groupId.jpg")
         if (!f.isFile) {
             val bytes = runCatching {
-                var url = URL("https://coverartarchive.org/release-group/$groupId/front-250")
-                var result: ByteArray? = null
-                repeat(4) {
-                    if (result != null) return@repeat
-                    val c = url.openConnection() as HttpURLConnection
-                    c.instanceFollowRedirects = false; c.connectTimeout = 10_000; c.readTimeout = 15_000
-                    c.setRequestProperty("User-Agent", AGENT)
-                    try {
-                        when (c.responseCode) {
-                            200 -> result = c.inputStream.readBytes()
-                            301, 302, 303, 307, 308 -> url = URL(url, c.getHeaderField("Location"))
-                            else -> return@runCatching null
-                        }
-                    } finally { c.disconnect() }
-                }
-                result
+                // Job 9c: redirect validation + 15 MiB size cap now live in WavesHttp.
+                val c = WavesHttp.openFollowRedirects(
+                    "https://coverartarchive.org/release-group/$groupId/front-250", AGENT, 10_000, 15_000)
+                try { WavesHttp.readBounded(c.inputStream, 15L * 1024 * 1024) } finally { c.disconnect() }
             }.getOrNull() ?: return@withContext null
             f.parentFile?.mkdirs(); f.writeBytes(bytes)
         }
@@ -281,23 +269,9 @@ object SongFixer {
         )
         for (u in urls) {
             val bytes = runCatching {
-                var url = URL(u)
-                var result: ByteArray? = null
-                repeat(4) { // follow redirects to the image host
-                    if (result != null) return@repeat
-                    val c = url.openConnection() as HttpURLConnection
-                    c.instanceFollowRedirects = false
-                    c.connectTimeout = 10_000; c.readTimeout = 20_000
-                    c.setRequestProperty("User-Agent", AGENT)
-                    try {
-                        when (c.responseCode) {
-                            200 -> result = c.inputStream.readBytes()
-                            301, 302, 303, 307, 308 -> url = URL(url, c.getHeaderField("Location"))
-                            else -> return@runCatching null
-                        }
-                    } finally { c.disconnect() }
-                }
-                result
+                // Job 9c: redirect validation + 15 MiB size cap now live in WavesHttp.
+                val c = WavesHttp.openFollowRedirects(u, AGENT, 10_000, 20_000)
+                try { WavesHttp.readBounded(c.inputStream, 15L * 1024 * 1024) } finally { c.disconnect() }
             }.getOrNull() ?: continue
             val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
