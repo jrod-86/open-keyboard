@@ -75,6 +75,52 @@ data class ReaderBook(
 
 object BookReaderStore {
     @Volatile private var pdfBoxInited = false
+
+    // ---- zip-bomb / size hardening caps (open-read-hardening) ----
+    /** Cap for a single SAF import copy (importUri). */
+    internal const val MAX_IMPORT_FILE_BYTES = 200L * 1024 * 1024
+    /** Cap for word/document.xml inside a DOCX. */
+    internal const val MAX_DOCX_ENTRY_BYTES = 64L * 1024 * 1024
+    /** Cap for any single zip entry read from an EPUB. */
+    internal const val MAX_EPUB_ENTRY_BYTES = 64L * 1024 * 1024
+    /** Cap for the cumulative decompressed bytes of all EPUB entries read. */
+    internal const val MAX_EPUB_TOTAL_BYTES = 256L * 1024 * 1024
+    /** Cap for a fetched web page (importUrl), matching the TXT import cap. */
+    internal const val MAX_WEB_PAGE_BYTES = 15 * 1024 * 1024
+
+    /**
+     * Reads [input] fully in 8 KB chunks but refuses to buffer more than [maxBytes],
+     * so a zip bomb (or any lying stream) cannot OOM the process.
+     * @throws IllegalStateException if more than [maxBytes] are read.
+     */
+    internal fun readBoundedBytes(input: java.io.InputStream, maxBytes: Long, label: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IllegalStateException("$label is too large (max ${maxBytes / (1024 * 1024)} MB)")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /** Streams [input] into [out] but refuses to copy more than [maxBytes] (bounded SAF import). */
+    private fun copyBounded(input: java.io.InputStream, out: java.io.OutputStream, maxBytes: Long) {
+        val buf = ByteArray(65536)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) throw IllegalStateException("File too large (max ${maxBytes / (1024 * 1024)} MB)")
+            out.write(buf, 0, n)
+        }
+    }
     private fun dir(ctx: Context) = File(ctx.filesDir, "reader").apply { mkdirs() }
     private fun indexFile(ctx: Context) = File(dir(ctx), "library.json")
     private fun contentFile(ctx: Context, id: String) = File(dir(ctx), "book_$id.json")
@@ -271,13 +317,48 @@ object BookReaderStore {
         out
     }.getOrNull()
 
+    /**
+     * Normalizes a user-typed web link for [importUrl]:
+     * - trims whitespace,
+     * - prepends `https://` to bare domains,
+     * - rejects non-HTTP(S) schemes (`file://`, `ftp://`, `javascript:` ...) so nothing but
+     *   real web links can sneak in, and re-checks the scheme case-insensitively via [java.net.URI].
+     * @throws IllegalStateException for blank input or non-HTTP(S) schemes.
+     */
+    internal fun normalizeImportUrl(raw: String): String {
+        val url = raw.trim()
+        if (url.isEmpty()) throw IllegalStateException("Only HTTP/HTTPS web links are supported")
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
+            if ("://" in url) throw IllegalStateException("Only HTTP/HTTPS web links are supported")
+            // Reject scheme-like prefixes such as "javascript:alert(1)" (a colon that is not a :port).
+            val colon = url.indexOf(':')
+            if (colon >= 0) {
+                val afterColon = url.substring(colon + 1)
+                if (afterColon.isEmpty() || !afterColon[0].isDigit()) {
+                    throw IllegalStateException("Only HTTP/HTTPS web links are supported")
+                }
+            }
+        }
+        val normalized = if (url.startsWith("http://", true) || url.startsWith("https://", true)) url else "https://$url"
+        val scheme = runCatching { java.net.URI(normalized).scheme?.lowercase(Locale.US) }.getOrNull()
+        if (scheme != "http" && scheme != "https") throw IllegalStateException("Only HTTP/HTTPS web links are supported")
+        return normalized
+    }
+
     /** Imports a webpage article cleanly via Jsoup (strips nav/ads/scripts). */
     fun importUrl(ctx: Context, rawUrl: String): ReaderBook {
-        val url = rawUrl.trim().let { if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it" }
-        val doc = Jsoup.connect(url)
+        val url = normalizeImportUrl(rawUrl)
+        val res = Jsoup.connect(url)
             .userAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
             .timeout(20_000)
-            .get()
+            .maxBodySize(MAX_WEB_PAGE_BYTES) // a huge web page cannot OOM the process
+            .followRedirects(true)
+            .execute()
+        // Refuse a silent https:// -> http:// downgrade (a MITM could strip TLS on redirect).
+        if (url.startsWith("https://", true) && res.url().protocol.equals("http", true)) {
+            throw IllegalStateException("Refused insecure HTTP redirect")
+        }
+        val doc = res.parse()
         val title = doc.title().trim().ifBlank { url.substringAfter("://").substringBefore('/') }
         val paras = splitLongParagraphs(extractJsoupParagraphs(doc))
         return addBook(ctx, title, url.substringAfter("://").substringBefore('/'), listOf(ReaderChapter(title, paras)))
@@ -299,7 +380,7 @@ object BookReaderStore {
         val tmp = File(ctx.cacheDir, "reader_import_${System.currentTimeMillis()}.tmp")
         try {
             ctx.contentResolver.openInputStream(uri)?.use { input ->
-                tmp.outputStream().use { out -> input.copyTo(out, 65536) }
+                tmp.outputStream().use { out -> copyBounded(input, out, MAX_IMPORT_FILE_BYTES) }
             } ?: throw IllegalStateException("Couldn't read that file")
 
             val head = ByteArray(16)
@@ -529,11 +610,12 @@ object BookReaderStore {
         return out
     }
 
-    internal fun parseDocx(file: File): List<String> {
-        val xml = ZipFile(file).use { z ->
+    internal fun parseDocx(file: File, maxEntryBytes: Long = MAX_DOCX_ENTRY_BYTES): List<String> {
+        val xmlBytes = ZipFile(file).use { z ->
             val e = z.getEntry("word/document.xml") ?: throw IllegalStateException("Not a valid DOCX file")
-            z.getInputStream(e).bufferedReader(Charsets.UTF_8).readText()
+            readBoundedBytes(z.getInputStream(e), maxEntryBytes, "word/document.xml")
         }
+        val xml = String(xmlBytes, Charsets.UTF_8)
         val doc = Jsoup.parse(xml, "", org.jsoup.parser.Parser.xmlParser())
         val out = ArrayList<String>()
         for (p in doc.select("w|p, p")) {
@@ -543,11 +625,23 @@ object BookReaderStore {
         return out
     }
 
-    internal fun parseEpub(file: File, fallbackTitle: String): Triple<String, String, List<ReaderChapter>> {
+    internal fun parseEpub(
+        file: File,
+        fallbackTitle: String,
+        maxEntryBytes: Long = MAX_EPUB_ENTRY_BYTES,
+        maxTotalBytes: Long = MAX_EPUB_TOTAL_BYTES,
+    ): Triple<String, String, List<ReaderChapter>> {
         ZipFile(file).use { z ->
+            var totalRead = 0L
             fun readStr(path: String): String? {
                 val e = z.getEntry(path) ?: z.getEntry(path.trimStart('/')) ?: return null
-                return z.getInputStream(e).bufferedReader(Charsets.UTF_8).readText()
+                // Zip-bomb protection: per-entry cap AND a cumulative cap across all entries read.
+                val bytes = readBoundedBytes(z.getInputStream(e), maxEntryBytes, path)
+                totalRead += bytes.size
+                if (totalRead > maxTotalBytes) {
+                    throw IllegalStateException("EPUB is too large (max ${maxTotalBytes / (1024 * 1024)} MB decompressed)")
+                }
+                return String(bytes, Charsets.UTF_8)
             }
             val container = readStr("META-INF/container.xml") ?: ""
             val opfPath = Regex("""full-path\s*=\s*["']([^"']+)["']""").find(container)?.groupValues?.get(1)
