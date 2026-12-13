@@ -29,3 +29,12 @@
 1. **Wire both ends of a security check:** `InstallActivity` already had SHA-256 verification built in, but `PluginStore` never sent the extra — a classic "half-wired" gap that unit tests catch immediately.
 2. **Never share a tiny thread pool between fast health checks and 3-minute AI calls:** Separating the HTTP worker pool (7 daemon threads) from a bounded `Semaphore(2)` for heavy LLM work keeps local servers responsive without dropping requests.
 3. **Cap every stream that comes from the network or disk:** `readText()` / `copyTo()` are convenient in prototypes, but a 10-line chunked `readBounded` helper prevents OOMs and cache-fill DoS everywhere.
+
+---
+
+## Round 5 — Part 2 Refactor Pass (2026-12-14)
+- **What was tidied:** Extracted private helper `generateWithSlot(ctx, failMsg, generate)` in `app/src/main/java/helium314/keyboard/latin/KeyboardMcpServer.kt`, removing the duplicated 10-line semaphore-acquire / model-check / 180 s timeout / `finally { release() }` block from the `"write"` and `"rewrite"` tool branches. Zero behaviour change; all 48 unit tests (`KeyboardMcpServerHardeningTest` 10/10 + `OpenHubUnitTest` 38/38) passed identically before and after.
+- **Lessons for Jarrod:**
+  1. **One place to maintain:** `write` and `rewrite` were copy-paste twins; any future change to the busy message, slot count, or timeout now happens in one helper instead of two places that could drift apart.
+  2. **Hardening stayed intact:** Moving the semaphore and `finally` release verbatim into `generateWithSlot` kept every Round 4 safety guard (no hangs, no permit leaks) without duplicating them.
+  3. **Tests before and after prove no drift:** Running the same 48 untouched server tests before and after a tidy-up is the simplest proof that behaviour did not change.
