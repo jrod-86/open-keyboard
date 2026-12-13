@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-3.0-only
+
+  Decision 2 (d2-auto-backup): legacy (pre-Android 12) full backup rules. Everything is
+  excluded, so even a manual adb full backup carries no user data; phone-to-phone moves
+  use O-Board's own encrypted Backup & Restore instead.
+-->
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>
