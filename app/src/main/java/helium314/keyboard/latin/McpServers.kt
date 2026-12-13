@@ -137,23 +137,21 @@ object McpServers {
 
     // ---------- answers ----------
 
-    private val answers = ConcurrentHashMap<String, String>()
-    private val asking = ConcurrentHashMap.newKeySet<String>()
+    private val answerCache = ExternalAnswerCache(maxEntries = 30)
 
     /** The answer for this command if it was asked, [SlashCommands.WAITING] while asking, or null. */
     fun cached(name: String, args: String): String? {
         val key = "$name/$args"
-        if (key in asking) return SlashCommands.WAITING
-        return answers[key]
+        if (answerCache.isAsking(key)) return SlashCommands.WAITING
+        return answerCache.answer(key)
     }
 
     /** Sends the command to its server. [onAnswer] runs on the main thread when it's back. */
     fun ask(name: String, args: String, onAnswer: () -> Unit) {
         val key = "$name/$args"
         val tool = tools.firstOrNull { commandName(it.name) == name } ?: return
-        if (!asking.add(key)) return
-        thread(name = "mcp-call") {
-            val text = try {
+        answerCache.ask(key, onAnswer) {
+            try {
                 val r = request(tool.server, "tools/call", JSONObject().put("name", tool.name).put("arguments", arguments(tool, args)))
                 val content = r.optJSONArray("content") ?: JSONArray()
                 val parts = (0 until content.length()).map { content.getJSONObject(it) }
@@ -163,10 +161,6 @@ object McpServers {
             } catch (e: Exception) {
                 "Couldn't reach ${tool.server.name}: ${e.message ?: e.javaClass.simpleName}"
             }
-            if (answers.size > 30) answers.clear()
-            answers[key] = text.take(5000)
-            asking.remove(key)
-            main.post(onAnswer)
         }
     }
 

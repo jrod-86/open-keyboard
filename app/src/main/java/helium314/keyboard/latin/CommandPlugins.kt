@@ -89,8 +89,7 @@ object CommandPlugins {
 
     // ---------- running commands ----------
 
-    private val answers = ConcurrentHashMap<String, String>() // "" = no answer
-    private val asking = ConcurrentHashMap.newKeySet<String>()
+    private val answerCache = ExternalAnswerCache(maxEntries = 50) // "" = no answer
 
     /**
      * The answer for a command, or [SlashCommands.WAITING] while the plugin works on it. [onAnswer]
@@ -98,16 +97,11 @@ object CommandPlugins {
      */
     fun answer(ctx: Context, authority: String, name: String, args: String, onAnswer: () -> Unit): String? {
         val key = "$authority/$name/$args"
-        answers[key]?.let { return it.ifEmpty { null } }
-        if (asking.add(key)) {
-            val app = ctx.applicationContext
-            thread(name = "command-plugin-run") {
-                val b = callWithTimeout(app, authority, "run", name, Bundle().apply { putString("args", args) })
-                if (answers.size > 50) answers.clear()
-                answers[key] = b?.getString("text")?.take(5000) ?: ""
-                asking.remove(key)
-                main.post(onAnswer)
-            }
+        answerCache.answer(key)?.let { return it.ifEmpty { null } }
+        val app = ctx.applicationContext
+        answerCache.ask(key, onAnswer) {
+            val b = callWithTimeout(app, authority, "run", name, Bundle().apply { putString("args", args) })
+            b?.getString("text")
         }
         return SlashCommands.WAITING
     }
