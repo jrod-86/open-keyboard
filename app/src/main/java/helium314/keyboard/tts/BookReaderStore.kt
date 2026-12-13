@@ -396,7 +396,7 @@ object BookReaderStore {
     }
 
     /** Detects UTF-8 / UTF-16LE / UTF-16BE BOMs so Windows/macOS text files never turn into garbled characters. */
-    private fun decodeTextFile(file: File): String {
+    internal fun decodeTextFile(file: File): String {
         val bytes = file.readBytes()
         if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
             return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
@@ -410,7 +410,7 @@ object BookReaderStore {
         return if ('\uFFFD' in utf8) String(bytes, offset, bytes.size - offset, Charset.forName("windows-1252")) else utf8
     }
 
-    private fun looksBinary(s: String): Boolean {
+    internal fun looksBinary(s: String): Boolean {
         val sample = s.take(1024)
         if (sample.isEmpty()) return false
         val bad = sample.count { ch -> ch.code < 32 && ch != '\n' && ch != '\r' && ch != '\t' }
@@ -418,7 +418,7 @@ object BookReaderStore {
     }
 
     /** Cleans RTF control words/groups into plain readable text. */
-    private fun stripRtf(rtf: String): String {
+    internal fun stripRtf(rtf: String): String {
         val s = rtf
             .replace(Regex("""\{\\\*[^{}]*\}"""), "")
             .replace(Regex("""\\par\b|\\line\b"""), "\n\n")
@@ -507,7 +507,7 @@ object BookReaderStore {
     }
 
     /** Keeps highlighted sections bite-sized (~380 chars max) so TTS stays snappy and highlighting follows smoothly. */
-    private fun splitLongParagraphs(paragraphs: List<String>, maxLen: Int = 380): List<String> {
+    internal fun splitLongParagraphs(paragraphs: List<String>, maxLen: Int = 380): List<String> {
         val out = ArrayList<String>(paragraphs.size)
         val sentenceSplit = Regex("(?<=[.!?\"”])\\s+(?=[A-Z0-9\"“‘(])")
         for (p in paragraphs) {
@@ -529,7 +529,7 @@ object BookReaderStore {
         return out
     }
 
-    private fun parseDocx(file: File): List<String> {
+    internal fun parseDocx(file: File): List<String> {
         val xml = ZipFile(file).use { z ->
             val e = z.getEntry("word/document.xml") ?: throw IllegalStateException("Not a valid DOCX file")
             z.getInputStream(e).bufferedReader(Charsets.UTF_8).readText()
@@ -543,7 +543,7 @@ object BookReaderStore {
         return out
     }
 
-    private fun parseEpub(file: File, fallbackTitle: String): Triple<String, String, List<ReaderChapter>> {
+    internal fun parseEpub(file: File, fallbackTitle: String): Triple<String, String, List<ReaderChapter>> {
         ZipFile(file).use { z ->
             fun readStr(path: String): String? {
                 val e = z.getEntry(path) ?: z.getEntry(path.trimStart('/')) ?: return null
@@ -592,7 +592,7 @@ object BookReaderStore {
         }
     }
 
-    private fun htmlToParagraphs(html: String): List<String> = extractJsoupParagraphs(Jsoup.parse(html))
+    internal fun htmlToParagraphs(html: String): List<String> = extractJsoupParagraphs(Jsoup.parse(html))
 
     private fun extractJsoupParagraphs(doc: org.jsoup.nodes.Document): List<String> {
         doc.select("script, style, nav, head, noscript, svg").remove()
