@@ -325,6 +325,19 @@ class TtsUnitTest {
         assertEquals(10, ZonosTts.VOICES.map { it.id }.toSet().size) // unique ids
     }
 
+    @Test
+    fun zonosWeightsApacheLicenceTextIsShipped() {
+        val candidates = listOf(
+            File("third_party/zonos3/LICENSE-Apache-2.0.txt"),
+            File("../third_party/zonos3/LICENSE-Apache-2.0.txt"),
+        )
+        val f = candidates.firstOrNull { it.isFile }
+            ?: throw AssertionError("LICENSE-Apache-2.0.txt not found from ${File(".").absolutePath}")
+        val text = f.readText()
+        assertTrue(text.contains("Apache License"))
+        assertTrue(text.contains("Version 2.0, January 2004"))
+    }
+
     // ---- ZonosTts.split ----
 
     @Test

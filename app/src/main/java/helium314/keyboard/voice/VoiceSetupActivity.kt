@@ -3,13 +3,16 @@ package helium314.keyboard.voice
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -199,6 +202,17 @@ private fun VoiceSetupScreen(onBack: () -> Unit) {
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(model.description, style = MaterialTheme.typography.bodySmall)
+                            Text(model.licenseAttribution, style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                model.licenseName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.clickable {
+                                    runCatching {
+                                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(model.licenseUrl)))
+                                    }
+                                },
+                            )
                             progress[model]?.let { p ->
                                 LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
                             }

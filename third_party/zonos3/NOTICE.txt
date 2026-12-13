@@ -4,6 +4,10 @@ Copyright (c) 2026 Zyphra, Inc.
 This product includes third-party software components listed below. The full
 text of each third-party license is reproduced in the third_party/licenses/ directory.
 
+The ZONOS3-Mini model weights downloaded at run time are licensed under the Apache
+License 2.0; the full text is reproduced in LICENSE-Apache-2.0.txt in this directory.
+The zonos3-server engine is MIT licensed (LICENSE-MIT.txt in this directory).
+
 ================================================================================
 1. Mini-SGLang
    https://github.com/sgl-project/mini-sglang

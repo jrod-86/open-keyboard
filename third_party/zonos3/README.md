@@ -2,9 +2,9 @@
 
 `app/src/main/jniLibs/arm64-v8a/libzonos3_server.so` is Zyphra's `zonos3-server` (MIT, see LICENSE-MIT.txt and
 NOTICE.txt), cross-compiled for Android. It is an executable, not a library: the app runs it as a local server on
-127.0.0.1 inside the `:tts` process (tts/ZonosTts.kt). Model weights (ZONOS3-Mini, Apache-2.0) are downloaded at run
-time; the ten English voices' reference codes (from the model repo's `gguf/voices/English/*.codes.npy`) are in
-`app/src/main/assets/zonos-voices/` as JSON.
+127.0.0.1 inside the `:tts` process (tts/ZonosTts.kt). Model weights (ZONOS3-Mini, Apache-2.0, full text in
+LICENSE-Apache-2.0.txt in this directory) are downloaded at run time; the ten English voices' reference codes
+(from the model repo's `gguf/voices/English/*.codes.npy`) are in `app/src/main/assets/zonos-voices/` as JSON.
 
 Source: https://github.com/Zyphra/ZONOS3-Mini at 96d9e0ec1e39083ed336ac78f24e3dbc93721c0f, submodules ggml and
 third_party/zyphra-textnorm (Rust, Apache-2.0 / NeMo-derived).
