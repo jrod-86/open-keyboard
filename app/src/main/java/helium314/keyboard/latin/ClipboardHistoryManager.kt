@@ -269,7 +269,7 @@ class ClipboardHistoryManager(
             if (InputTypeUtils.isNumberInputType(inputType) && !content.isValidNumber()) return no("11")
             val shortenedContent = content.take(200) // for display only
             KeyboardTypeface.applyToTextView(textView)
-            textView.text = (if (isClipSensitive(inputType)) "*".repeat(shortenedContent.length) else (if (code == null) smart?.kind?.badge ?: "" else "") + shortenedContent)
+            textView.text = maskSensitiveClip((if (code == null) smart?.kind?.badge ?: "" else "") + shortenedContent, isClipSensitive(inputType))
         }
         val onClickListener = View.OnClickListener {
             dontShowCurrentSuggestion = true
@@ -369,6 +369,13 @@ class ClipboardHistoryManager(
 
     companion object {
         private val TAG = "ClipboardHistoryManager"
+
+        // Open Keyboard: fixed-length mask for sensitive clips — a star-per-character mask would
+        // reveal how long the copied password / code is.
+        internal const val PASSWORD_CLIP_MASK = "••••"
+
+        /** Open Keyboard: hide sensitive clip content behind a fixed-length mask; tapping still pastes the real text. */
+        internal fun maskSensitiveClip(text: String, hideContent: Boolean): String = if (hideContent) PASSWORD_CLIP_MASK else text
 
         // avoid showing the current suggestion because it has been dismissed or pasted
         private var dontShowCurrentSuggestion: Boolean = false

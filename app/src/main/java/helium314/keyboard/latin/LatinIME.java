@@ -1380,15 +1380,17 @@ public class LatinIME extends InputMethodService implements
         if (event.getKeyCode() != KeyCode.VOICE_INPUT && event.getCodePoint() == Constants.CODE_ENTER && AiWriter.INSTANCE.onEnter(this)) {
             return;
         }
+        // Open Keyboard: privacy — one field read per event, shared by the gates below (no extra IPC)
+        final boolean incognito = mSettings.getCurrent().mIncognitoModeEnabled;
         // Open Keyboard: fancy text styles letters as they're typed
         if (event.getKeyCode() != KeyCode.VOICE_INPUT && FancyText.INSTANCE.handle(getCurrentInputConnection(), event.getCodePoint(),
-                event.getKeyCode() == KeyCode.DELETE, () -> { mInputLogic.finishInput(); return kotlin.Unit.INSTANCE; }, shortcutResync)) {
+                event.getKeyCode() == KeyCode.DELETE, () -> { mInputLogic.finishInput(); return kotlin.Unit.INSTANCE; }, shortcutResync, incognito)) {
             mKeyboardSwitcher.updateShiftState(getCurrentAutoCapsState(), getCurrentRecapitalizeState());
             return;
         }
         if (event.getCodePoint() == ' ' && event.getKeyCode() != KeyCode.VOICE_INPUT) {
             if (TextShortcuts.INSTANCE.expandOnSpace(this, getCurrentInputConnection(),
-                    () -> { mInputLogic.finishInput(); return kotlin.Unit.INSTANCE; }, shortcutResync)) {
+                    () -> { mInputLogic.finishInput(); return kotlin.Unit.INSTANCE; }, shortcutResync, incognito)) {
                 mKeyboardSwitcher.updateShiftState(getCurrentAutoCapsState(), getCurrentRecapitalizeState());
                 return;
             }

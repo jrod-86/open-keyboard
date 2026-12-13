@@ -49,7 +49,10 @@ object TextShortcuts {
      * Called before a space is typed. If the text before the cursor ends with a shortcut, replaces it
      * with its text plus a space and returns true.
      */
-    fun expandOnSpace(ctx: Context, ic: InputConnection?, finishComposing: () -> Unit, resync: (Int, Int) -> Unit): Boolean {
+    fun expandOnSpace(ctx: Context, ic: InputConnection?, finishComposing: () -> Unit, resync: (Int, Int) -> Unit, incognito: Boolean = false): Boolean {
+        // Open Keyboard: privacy gate — no shortcut expansion in incognito mode
+        // (always-incognito, IME_FLAG_NO_PERSONALIZED_LEARNING or a password/PIN field).
+        if (incognito) return false
         last = null
         ic ?: return false
         if (!Plugins.isOn(ctx, "shortcuts")) return false
