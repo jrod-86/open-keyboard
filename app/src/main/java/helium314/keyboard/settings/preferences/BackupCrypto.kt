@@ -26,9 +26,18 @@ object BackupCrypto {
     private const val ROUNDS = 200_000
 
     private fun keys(password: CharArray, salt: ByteArray): Pair<SecretKeySpec, SecretKeySpec> {
-        val bytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            .generateSecret(PBEKeySpec(password, salt, ROUNDS, 512)).encoded
-        return SecretKeySpec(bytes.copyOfRange(0, 32), "AES") to SecretKeySpec(bytes.copyOfRange(32, 64), "HmacSHA256")
+        // Open Keyboard (Job 2c): clear the PBEKeySpec and zero the derived key material once the
+        // two SecretKeySpecs (which keep their own copies of the bytes) have been built.
+        val spec = PBEKeySpec(password, salt, ROUNDS, 512)
+        val bytes = try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+        val aes = SecretKeySpec(bytes.copyOfRange(0, 32), "AES")
+        val hmac = SecretKeySpec(bytes.copyOfRange(32, 64), "HmacSHA256")
+        bytes.fill(0)
+        return aes to hmac
     }
 
     fun isLocked(input: InputStream): Boolean {
@@ -120,8 +129,11 @@ object BackupCrypto {
     }
 
     fun prefsForEntry(ctx: Context, entry: String): SharedPreferences? {
+        // Open Keyboard (Job 2c): reject ".." anywhere in the entry, not just in the leaf, so
+        // e.g. "extra_prefs/../../x.json" can't escape the intended prefix directory.
+        if (".." in entry) return null
         val name = entry.substringAfterLast('/').removeSuffix(".json")
-        if (name.isEmpty() || name.contains("..")) return null
+        if (name.isEmpty()) return null
         return when {
             entry.startsWith("extra_prefs/") -> ctx.getSharedPreferences(name, Context.MODE_PRIVATE)
             entry.startsWith("extra_prefs_dp/") -> ctx.createDeviceProtectedStorageContext().getSharedPreferences(name, Context.MODE_PRIVATE)

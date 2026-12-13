@@ -10,6 +10,7 @@ import android.util.Base64
 import helium314.keyboard.latin.utils.Log
 import java.io.File
 import java.security.KeyStore
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -24,7 +25,7 @@ object AutoBackup {
     const val PREFS = "open_keyboard_auto_backup" // left out of backups
     private const val KEY_ALIAS = "open_keyboard_backup_password"
     private const val WEEK = 7L * 24 * 60 * 60 * 1000
-    @Volatile private var running = false
+    private val running = AtomicBoolean(false) // Open Keyboard (Job 2c): atomic check-and-set, no race
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -69,16 +70,21 @@ object AutoBackup {
 
     /** Cheap check, called when the keyboard opens: backs up in the background if it's been a week. */
     fun maybeRun(ctx: Context) {
-        if (running || !isOn(ctx)) return
+        if (running.get() || !isOn(ctx)) return
         if (System.currentTimeMillis() - lastBackup(ctx) < WEEK) return
         runNow(ctx)
     }
 
     fun runNow(ctx: Context, done: ((Boolean) -> Unit)? = null) {
-        if (running) return
+        // Open Keyboard (Job 2c): atomic compare-and-set replaces the old check-then-set race.
+        if (!running.compareAndSet(false, true)) return
         val app = ctx.applicationContext
-        val file = prefs(app).getString("file", null)?.let { Uri.parse(it) } ?: return
-        running = true
+        val file = prefs(app).getString("file", null)?.let { Uri.parse(it) }
+        if (file == null) {
+            running.set(false)
+            return
+        }
+        // Open Keyboard (Job 2c): daemon thread - a hung backup must not keep the JVM (e.g. a Gradle test worker) alive.
         Thread {
             val plain = File(app.cacheDir, "auto-backup-plain.tmp")
             val ok = runCatching {
@@ -87,14 +93,17 @@ object AutoBackup {
                 app.contentResolver.openOutputStream(file, "wt")!!.use { BackupCrypto.encrypt(plain, it, pw) }
                 pw.fill(' ')
             }
-            plain.delete()
-            ok.exceptionOrNull()?.let { Log.w("AutoBackup", "weekly backup failed", it) }
-            prefs(app).edit().apply {
-                if (ok.isSuccess) putLong("last", System.currentTimeMillis()).remove("error")
-                else putString("error", ok.exceptionOrNull()?.message ?: "failed").putLong("last", System.currentTimeMillis() - WEEK + 24L * 60 * 60 * 1000) // try again tomorrow
-            }.apply()
-            running = false
+            try {
+                plain.delete()
+                ok.exceptionOrNull()?.let { Log.w("AutoBackup", "weekly backup failed", it) }
+                prefs(app).edit().apply {
+                    if (ok.isSuccess) putLong("last", System.currentTimeMillis()).remove("error")
+                    else putString("error", ok.exceptionOrNull()?.message ?: "failed").putLong("last", System.currentTimeMillis() - WEEK + 24L * 60 * 60 * 1000) // try again tomorrow
+                }.apply()
+            } finally {
+                running.set(false)
+            }
             done?.let { d -> android.os.Handler(android.os.Looper.getMainLooper()).post { d(ok.isSuccess) } }
-        }.start()
+        }.apply { isDaemon = true }.start()
     }
 }

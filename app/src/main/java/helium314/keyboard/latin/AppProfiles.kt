@@ -45,7 +45,7 @@ object AppProfiles {
     @Volatile private var editing: String? = null
     val target: String? get() = active ?: editing
 
-    private var storeCache: SharedPreferences? = null
+    @Volatile private var storeCache: SharedPreferences? = null
     private fun store(ctx: Context): SharedPreferences = storeCache ?: run {
         val c = if (android.os.Build.VERSION.SDK_INT >= 24) ctx.createDeviceProtectedStorageContext() else ctx
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).also { storeCache = it }
@@ -131,7 +131,7 @@ object AppProfiles {
 
     // ---- the wrapper ----
 
-    private var wrapped: SharedPreferences? = null
+    @Volatile private var wrapped: SharedPreferences? = null
 
     fun wrap(ctx: Context, base: SharedPreferences): SharedPreferences =
         wrapped ?: Wrapper(ctx.applicationContext ?: ctx, base).also { wrapped = it }
