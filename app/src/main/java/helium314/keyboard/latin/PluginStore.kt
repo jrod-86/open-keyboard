@@ -41,7 +41,7 @@ object PluginStore {
         else emptyList<Item>() to "Couldn't get the store list. Check the internet and try again."
     }
 
-    private fun parse(json: String): List<Item> {
+    internal fun parse(json: String): List<Item> {
         val arr = JSONObject(json).getJSONArray("plugins")
         return (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
