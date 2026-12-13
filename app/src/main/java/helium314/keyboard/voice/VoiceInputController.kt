@@ -275,20 +275,11 @@ class VoiceInputController(
     /** Returns true if smart compose will be let back on by the final-pass thread (after the last sentence). */
     @SuppressLint("MissingPermission") // checked in start()
     private fun listen(session: Int): Boolean {
-        val minBuffer = AudioRecord.getMinBufferSize(VoiceEngine.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // "call" mic: the phone's call processing (several mics, strong noise cancelling) for loud places
         val source = if (VoicePrefs.callMic(ime)) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
-        val record = AudioRecord(source, VoiceEngine.SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, VoiceEngine.SAMPLE_RATE * 2 * 5))
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            main.post { toast("Microphone is not available"); stop() }
-            record.release()
-            return false
-        }
-        // the phone's own noise suppression, when turned on and the phone has it
-        val suppressor = if (VoicePrefs.noiseReduction(ime) && android.media.audiofx.NoiseSuppressor.isAvailable())
-            runCatching { android.media.audiofx.NoiseSuppressor.create(record.audioSessionId)?.apply { enabled = true } }.getOrNull()
-        else null
+        val mic = openAudioRecord(source) ?: return false
+        val record = mic.record
+        val suppressor = mic.suppressor
         // start recording before loading the model, so the first words aren't lost (the buffer holds 5 s)
         Thread.sleep(chimes.onLengthMs) // let the start chime finish so it isn't heard as speech
         record.startRecording()
@@ -466,6 +457,26 @@ class VoiceInputController(
         }
         return resumeHandedOver
     }
+
+    /** Opens the mic and (when turned on and available) the phone's noise suppression. Null when the mic failed. */
+    private fun openAudioRecord(source: Int): MicCapture? {
+        val minBuffer = AudioRecord.getMinBufferSize(VoiceEngine.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val record = AudioRecord(source, VoiceEngine.SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, VoiceEngine.SAMPLE_RATE * 2 * 5))
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            main.post { toast("Microphone is not available"); stop() }
+            record.release()
+            return null
+        }
+        // the phone's own noise suppression, when turned on and the phone has it
+        val suppressor = if (VoicePrefs.noiseReduction(ime) && android.media.audiofx.NoiseSuppressor.isAvailable())
+            runCatching { android.media.audiofx.NoiseSuppressor.create(record.audioSessionId)?.apply { enabled = true } }.getOrNull()
+        else null
+        return MicCapture(record, suppressor)
+    }
+
+    /** The open mic and its optional noise suppressor; released together in listen()'s finally. */
+    private class MicCapture(val record: AudioRecord, val suppressor: android.media.audiofx.NoiseSuppressor?)
 
     /** Moves the spoken sentence to the waiting list and asks the accuracy model for its version. */
     private fun endSentence(session: Int, streamingText: String, audio: FloatArray) {
