@@ -86,14 +86,14 @@ class WhatsAppStickerProvider : ContentProvider() {
                 cursor
             }
             METADATA_CODE_FOR_SINGLE_PACK -> {
-                val id = uri.lastPathSegment ?: return null
+                val id = uri.lastPathSegment?.takeIf { safePathSegment(it) } ?: return null
                 val dir = File(packsRoot(ctx), id)
                 val cursor = MatrixCursor(METADATA_COLUMNS)
                 if (dir.isDirectory) addMetaRow(cursor, dir)
                 cursor
             }
             STICKERS_CODE -> {
-                val id = uri.lastPathSegment ?: return null
+                val id = uri.lastPathSegment?.takeIf { safePathSegment(it) } ?: return null
                 val metaFile = File(File(packsRoot(ctx), id), "meta.json")
                 val cursor = MatrixCursor(STICKER_COLUMNS)
                 if (metaFile.exists()) {
@@ -143,7 +143,7 @@ class WhatsAppStickerProvider : ContentProvider() {
         if (segs.size < 3) return null
         val packId = segs[segs.size - 2]
         val fileName = segs[segs.size - 1]
-        if (packId.contains("..") || fileName.contains("..")) return null
+        if (!safePathSegment(packId) || !safePathSegment(fileName)) return null
         val file = File(File(packsRoot(ctx), packId), fileName)
         if (!file.exists()) return null
         val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -163,10 +163,14 @@ class WhatsAppStickerProvider : ContentProvider() {
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
 }
 
+/** True when [seg] is a single safe path segment: non-blank, no "..", no path separators. */
+internal fun safePathSegment(seg: String?): Boolean =
+    !seg.isNullOrBlank() && !seg.contains("..") && !seg.contains('/') && !seg.contains('\\')
+
 /** Downloads a WhatsApp-spec animated WebP ZIP, splits it into <=30-sticker chunks, and launches WhatsApp import. */
 object WhatsAppStickerBridge {
     private const val ACTION_ENABLE_PACK = "com.whatsapp.intent.action.ENABLE_STICKER_PACK"
-    private const val PACK_VERSION = "3"
+    private const val PACK_VERSION = "2"
 
     fun isWhatsAppInstalled(ctx: Context): Boolean {
         val pm = ctx.packageManager
@@ -247,7 +251,7 @@ object WhatsAppStickerBridge {
                 .put("name", cname)
                 .put("publisher", "Open Hub")
                 .put("tray", "tray.png")
-                .put("version", "2")
+                .put("version", PACK_VERSION)
                 .put("stickers", stickersArr)
             File(dir, "meta.json").writeText(meta.toString())
         }
