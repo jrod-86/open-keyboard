@@ -12,6 +12,11 @@ enum class VoiceModel(
     val files: List<String>,
     val approxMb: Int,
     val license: String,
+    /**
+     * Known SHA-256 hashes per file name, used to verify downloads byte for byte.
+     * Left empty until verified hashes exist - nothing is fabricated.
+     */
+    val sha256: Map<String, String> = emptyMap(),
 ) {
     /**
      * Shows the words while you speak. Open Keyboard (test 184/185): chosen after cloud tests with

@@ -52,8 +52,78 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.MalformedURLException
 import java.net.URL
+import java.security.MessageDigest
+
+/** No single downloaded model file may be bigger than this (1.5 GB). */
+internal const val MAX_MODEL_FILE_BYTES = 1_500_000_000L
+
+/**
+ * Resolves a redirect [location] against [current] and requires HTTPS on every hop.
+ * Throws [IllegalStateException] when the location is missing, blank, or resolves to a
+ * non-HTTPS URL (e.g. http, file or ftp).
+ */
+internal fun resolveHttpsRedirect(current: URL, location: String?): URL {
+    val trimmed = location?.trim()
+    if (trimmed.isNullOrEmpty()) throw IllegalStateException("redirect without a Location header")
+    val next = try {
+        URL(current, trimmed)
+    } catch (e: MalformedURLException) {
+        throw IllegalStateException("bad redirect location '$trimmed'", e)
+    }
+    if (next.protocol != "https") throw IllegalStateException("redirect left HTTPS: $next")
+    return next
+}
+
+/**
+ * Streams [input] into the partial file [part], aborting with [IOException] once more than
+ * [maxBytes] bytes have been written. When [expectedSha256] is not null the downloaded bytes
+ * are hashed and compared (case-insensitive hex). An [announcedBytes] of -1 (unknown content
+ * length) passes the pre-check and is enforced by the streaming counter. On any failure the
+ * partial file is deleted. Returns the number of bytes written.
+ */
+internal suspend fun copyWithCapAndHash(
+    input: java.io.InputStream,
+    part: File,
+    maxBytes: Long = MAX_MODEL_FILE_BYTES,
+    announcedBytes: Long = -1,
+    expectedSha256: String? = null,
+    onBytesRead: suspend (Int) -> Unit = {},
+): Long {
+    if (announcedBytes > 0 && announcedBytes > maxBytes)
+        throw IOException("announced size $announcedBytes exceeds the $maxBytes byte cap")
+    val expected = expectedSha256?.trim()
+    val digest = if (expected != null) MessageDigest.getInstance("SHA-256") else null
+    var total = 0L
+    try {
+        part.outputStream().use { out ->
+            val buf = ByteArray(1 shl 16)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) throw IOException("download exceeds the $maxBytes byte cap")
+                out.write(buf, 0, n)
+                digest?.update(buf, 0, n)
+                onBytesRead(n)
+            }
+        }
+    } catch (t: Throwable) {
+        part.delete()
+        throw t
+    }
+    if (expected != null) {
+        val hex = digest!!.digest().joinToString("") { "%02x".format(it) }
+        if (!hex.equals(expected, ignoreCase = true)) {
+            part.delete()
+            throw IOException("SHA-256 mismatch for ${part.name}: got $hex, expected $expected")
+        }
+    }
+    return total
+}
 
 /** Lets the user grant the microphone, download speech models and pick the accuracy model. */
 class VoiceSetupActivity : ComponentActivity() {
@@ -288,34 +358,33 @@ private suspend fun download(ctx: Context, model: VoiceModel, onProgress: (Float
         val target = File(dir, name)
         if (target.isFile && target.length() > 0) { doneBytes += target.length(); continue }
         val part = File(dir, "$name.part")
-        var url = URL(model.url(name))
+        val start = URL(model.url(name))
+        if (start.protocol != "https") throw IllegalStateException("model URL is not HTTPS: $start")
+        var url = start
         var conn: HttpURLConnection
         var redirects = 0
-        while (true) { // follow redirects to the Hugging Face CDN
+        while (true) { // follow redirects to the Hugging Face CDN, HTTPS on every hop
             conn = url.openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = false
             conn.connectTimeout = 20_000; conn.readTimeout = 60_000
             val code = conn.responseCode
             if (code in 300..399 && redirects++ < 5) {
-                url = URL(url, conn.getHeaderField("Location")); conn.disconnect(); continue
+                url = resolveHttpsRedirect(url, conn.getHeaderField("Location")); conn.disconnect(); continue
             }
             if (code != 200) throw IllegalStateException("HTTP $code for $name")
             break
         }
-        conn.inputStream.use { input ->
-            part.outputStream().use { out ->
-                val buf = ByteArray(1 shl 16)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    out.write(buf, 0, n)
-                    doneBytes += n
-                    val p = (doneBytes.toFloat() / totalBytes).coerceAtMost(0.99f)
-                    if (p - lastReported >= 0.01f) {
-                        lastReported = p
-                        withContext(Dispatchers.Main) { onProgress(p) }
-                    }
-                }
+        copyWithCapAndHash(
+            input = conn.inputStream,
+            part = part,
+            announcedBytes = conn.contentLengthLong, // -1 when unknown: enforced by the streaming counter
+            expectedSha256 = model.sha256[name],
+        ) { n ->
+            doneBytes += n
+            val p = (doneBytes.toFloat() / totalBytes).coerceAtMost(0.99f)
+            if (p - lastReported >= 0.01f) {
+                lastReported = p
+                withContext(Dispatchers.Main) { onProgress(p) }
             }
         }
         conn.disconnect()

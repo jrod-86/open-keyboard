@@ -14,9 +14,17 @@ import android.os.Looper
 import android.view.inputmethod.InputConnection
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import helium314.keyboard.latin.settings.Settings
 import helium314.keyboard.latin.utils.Log
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+
+/**
+ * A kept (tuning) recording is only saved when the user turned kept recordings on
+ * AND incognito mode is off. [incognito] comes from Settings.getValues(), which is
+ * null until the keyboard has initialised, so callers must resolve it null-safely.
+ */
+internal fun shouldKeepRecording(keepPref: Boolean, incognito: Boolean): Boolean = keepPref && !incognito
 
 /**
  * Gboard-style voice typing inside the keyboard: one tap starts listening, words appear as
@@ -323,8 +331,10 @@ class VoiceInputController(
         var segment = SampleBuffer()
         var lastPartial = ""
         var lastSpeechAt = android.os.SystemClock.uptimeMillis()
-        // optional copy of the whole session for tuning (at most 3 minutes)
-        val keep = if (VoicePrefs.keepRecording(ime)) java.io.ByteArrayOutputStream() else null
+        var consecutiveReadErrors = 0 // a broken mic can fail every read; stop the busy-spin after a few
+        // optional copy of the whole session for tuning (at most 3 minutes); never while incognito
+        val keep = if (shouldKeepRecording(VoicePrefs.keepRecording(ime), Settings.getValues()?.mIncognitoModeEnabled == true))
+            java.io.ByteArrayOutputStream() else null
         // Open Keyboard: the speech detector decides where sentences start and end (see VoiceEngine)
         val vad = VoiceEngine.newSpeechDetector(ime)
         val vadWindow = FloatArray(VoiceEngine.VAD_WINDOW)
@@ -358,7 +368,19 @@ class VoiceInputController(
             while (running && session == sessionId) {
                 val readStart = android.os.SystemClock.uptimeMillis()
                 val n = record.read(chunk, 0, chunk.size)
-                if (n <= 0) continue
+                if (n < 0) {
+                    // A broken mic can fail on every read; give up after a few in a row
+                    // instead of busy-spinning the CPU for the whole session.
+                    consecutiveReadErrors++
+                    if (consecutiveReadErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
+                        Log.w(TAG, "giving up after $consecutiveReadErrors consecutive mic read errors")
+                        main.post { if (session == sessionId) stop() }
+                        break
+                    }
+                    continue
+                }
+                consecutiveReadErrors = 0
+                if (n == 0) continue
                 // a read that had to wait for the mic means the recorded backlog is used up
                 if (!accuracyWarming && (android.os.SystemClock.uptimeMillis() - readStart > 30 ||
                         android.os.SystemClock.uptimeMillis() - liveReadyAt > 2000)) warmAccuracyModel()
@@ -689,5 +711,7 @@ class VoiceInputController(
         private const val WATCH_FOR_MS = 5000L
         /** Only get voice ready ahead of time for people who used it in the last week. */
         private const val PREPARE_IF_USED_WITHIN_MS = 7 * 24 * 3600_000L
+        /** Consecutive failed mic reads before voice typing gives up instead of busy-spinning. */
+        internal const val MAX_CONSECUTIVE_READ_ERRORS = 10
     }
 }
