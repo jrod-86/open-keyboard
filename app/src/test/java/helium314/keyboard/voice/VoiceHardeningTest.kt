@@ -13,6 +13,7 @@ import java.security.MessageDigest
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -159,8 +160,14 @@ class VoiceHardeningTest {
     // ---------- VoiceModel sha256 map ----------
 
     @Test
-    fun `model sha256 maps start empty because no hashes are verified yet`() {
-        assertTrue(VoiceModel.LIVE_NEMOTRON.sha256.isEmpty())
-        assertTrue(VoiceModel.PARAKEET_EN.sha256.isEmpty())
+    fun `every model file has a verified 64-char lowercase hex sha256`() {
+        for (model in VoiceModel.entries) {
+            assertEquals(model.files.toSet(), model.sha256.keys)
+            for (name in model.files) {
+                val hash = model.sha256[name]
+                assertNotNull(hash, "$name has no sha256")
+                assertTrue(Regex("^[0-9a-f]{64}$").matches(hash), "$name sha256 not 64-char lowercase hex: $hash")
+            }
+        }
     }
 }

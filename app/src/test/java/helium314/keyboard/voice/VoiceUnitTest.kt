@@ -217,6 +217,25 @@ class VoiceUnitTest {
         assertTrue(url.endsWith("/resolve/main/encoder.int8.onnx"))
     }
 
+    // ---------- VoiceModel licence ----------
+
+    @Test
+    fun `every model carries a licence name https url and attribution`() {
+        for (model in VoiceModel.entries) {
+            assertTrue(model.licenseName.isNotBlank(), "licenceName blank for ${model.name}")
+            assertTrue(model.licenseUrl.startsWith("https://"), "licenceUrl not https for ${model.name}")
+            assertTrue(model.licenseAttribution.isNotBlank(), "licenceAttribution blank for ${model.name}")
+        }
+    }
+
+    @Test
+    fun `nemotron model names the NVIDIA Open Model License Agreement`() {
+        val m = VoiceModel.LIVE_NEMOTRON
+        assertEquals("NVIDIA Open Model License Agreement", m.licenseName)
+        assertTrue(m.licenseAttribution.contains("NVIDIA Open Model License Agreement"))
+        assertTrue(m.licenseAttribution.contains("Licensed by NVIDIA Corporation"))
+    }
+
     // ---------- VoicePrefs ----------
 
     @Test

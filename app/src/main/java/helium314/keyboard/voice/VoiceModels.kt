@@ -11,10 +11,13 @@ enum class VoiceModel(
     val repo: String,
     val files: List<String>,
     val approxMb: Int,
-    val license: String,
+    /** Structured licence info shown on the model's setup card (Decision 6a). */
+    val licenseName: String,
+    val licenseUrl: String,
+    val licenseAttribution: String,
     /**
-     * Known SHA-256 hashes per file name, used to verify downloads byte for byte.
-     * Left empty until verified hashes exist - nothing is fabricated.
+     * Known SHA-256 hashes per file name (matching [files]), used to verify downloads
+     * byte for byte. Verified against the Hugging Face files on 14 Dec 2026 - nothing is fabricated.
      */
     val sha256: Map<String, String> = emptyMap(),
 ) {
@@ -28,7 +31,16 @@ enum class VoiceModel(
         "Shows your words as you speak, with capitals and punctuation. Credit: NVIDIA, NVIDIA Open Model License.",
         "csukuangfj/sherpa-onnx-nemotron-speech-streaming-en-0.6b-int8-2026-01-14",
         listOf("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
-        633, "NVIDIA Open Model License",
+        633,
+        "NVIDIA Open Model License Agreement",
+        "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/",
+        "Licensed by NVIDIA Corporation under the NVIDIA Open Model License Agreement.",
+        mapOf(
+            "encoder.int8.onnx" to "2f6ae81fe4ccd69ef04cdf048ecd49628e2d3148a6195e152a91b4d2497952dc",
+            "decoder.int8.onnx" to "1fb1795cb46e7d0e99b2e096eae83f7e324294e895975a1a894b0384cbbe37f6",
+            "joiner.int8.onnx" to "a3f41dccc0f67f37e4210051d1c39a29d473c841cfc32fe574135bac890db91d",
+            "tokens.txt" to "dc0b4584ab2e4ddbf888425c076c61b736e7356a015250db7d307e6f1a8188ff",
+        ),
     ),
 
     /** Re-checks each sentence when you pause and makes it accurate. */
@@ -37,7 +49,16 @@ enum class VoiceModel(
         "When you pause, listens to the sentence again and fixes any wrong words. Credit: NVIDIA, licensed CC-BY-4.0.",
         "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
         listOf("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
-        661, "CC-BY-4.0",
+        661,
+        "CC-BY-4.0",
+        "https://creativecommons.org/licenses/by/4.0/",
+        "Licensed by NVIDIA Corporation under CC-BY-4.0.",
+        mapOf(
+            "encoder.int8.onnx" to "92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b",
+            "decoder.int8.onnx" to "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41",
+            "joiner.int8.onnx" to "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428",
+            "tokens.txt" to "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d",
+        ),
     );
 
     fun dir(context: Context) = File(context.filesDir, "voice-models/$name")
