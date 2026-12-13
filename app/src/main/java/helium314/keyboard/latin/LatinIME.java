@@ -1005,6 +1005,13 @@ public class LatinIME extends InputMethodService implements
         McpServers.INSTANCE.refresh(this, false, null);
         // Open Keyboard: an app plugin's answer is typed over the text it was given
         final InputConnection pluginIc = getCurrentInputConnection();
+        // Open Keyboard (Decision 5): the AI writer runs in the :chat process;
+        // pick up its result via the atomic handoff file, then deliver as usual.
+        final AiWriterHandoff.Payload handoff = AiWriterHandoff.INSTANCE.consume(this);
+        if (handoff != null) {
+            Plugins.INSTANCE.setPending(handoff.getText());
+            WritingTools.INSTANCE.rememberForUndo(handoff.getUndoOriginal(), handoff.getUndoResult());
+        }
         if (Plugins.INSTANCE.deliverPending(pluginIc)) {
             final ExtractedText ex = pluginIc.getExtractedText(new ExtractedTextRequest(), 0);
             if (ex != null && ex.selectionStart >= 0)

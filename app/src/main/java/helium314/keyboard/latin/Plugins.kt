@@ -176,7 +176,7 @@ object Plugins {
         return true
     }
 
-    internal fun setPending(text: String) { pending = text }
+    fun setPending(text: String) { pending = text }
 }
 
 /** Opens another app's text action and catches its answer, which a keyboard can't do itself. */

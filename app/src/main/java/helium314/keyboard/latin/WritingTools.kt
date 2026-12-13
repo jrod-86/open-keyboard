@@ -669,7 +669,7 @@ object WritingTools {
         resync(ime)
     }
 
-    private fun undo(context: Context) {
+    internal fun undo(context: Context) {
         val ime = ime(context) ?: return
         val ic = ime.currentInputConnection ?: return
         val original = undoText ?: return

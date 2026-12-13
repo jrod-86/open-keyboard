@@ -152,8 +152,9 @@ class AiWriterActivity : Activity() {
 
     private fun insert() {
         val text = written ?: return
-        Plugins.setPending(text)
-        WritingTools.rememberForUndo("", text)
+        // Open Keyboard (Decision 5): this activity now lives in :chat, so hand the
+        // result to the IME via the atomic file handoff instead of a shared static.
+        AiWriterHandoff.write(this, text, "", text)
         finish()
     }
 
