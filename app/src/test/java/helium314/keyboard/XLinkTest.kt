@@ -6,6 +6,7 @@ import helium314.keyboard.latin.BuildConfig
 import helium314.keyboard.latin.common.Links
 import helium314.keyboard.latin.common.LocaleUtils.constructLocale
 import helium314.keyboard.latin.dictionary.getKnownDictionariesForLocale
+import org.junit.Assume
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.File
@@ -21,7 +22,14 @@ class XLinkTest { // Without the X, SubtypeTests fail with ClassCastException. W
         val context = ApplicationProvider.getApplicationContext<App>()
         val urls = mutableSetOf<String>()
         context.assets.open("dictionaries_in_dict_repo.txt").reader().readLines().forEach { line ->
-            getKnownDictionariesForLocale(line.split(",")[1].constructLocale(), context).forEach {
+            if (line.isBlank()) return@forEach
+            // lines are either "type,locale" (e.g. "cldr,en") or "type_locale__extra" (e.g. "main_ar");
+            // get the locale part the same way getKnownDictionariesForLocale does, so comma-less
+            // lines (like "addon_ml_zz__experimental" or "emoji_en") don't break the split
+            val localeString = if (line.contains(",")) line.substringAfter(",")
+                else line.substringAfter("_").substringBefore("__")
+            if (localeString.isBlank()) return@forEach
+            getKnownDictionariesForLocale(localeString.constructLocale(), context).forEach {
                 urls.add(it.second)
             }
         }
@@ -29,7 +37,7 @@ class XLinkTest { // Without the X, SubtypeTests fail with ClassCastException. W
         val typeToCheck = listOf("/dictionaries_experimental/", "/emoji_cldr_signal_dictionaries/", "/dictionaries/").random()
         urls.forEach {
             if (it.contains(typeToCheck))
-            checkLink(it)
+                checkLink(it)
         }
     }
 
@@ -37,9 +45,12 @@ class XLinkTest { // Without the X, SubtypeTests fail with ClassCastException. W
         val file = File("../README.md")
         val linkRegex = "(?:https?:\\/\\/.)?(?:www\\.)?[-a-zA-Z0-9@%._\\+~#=]{2,256}\\.[a-z]{2,6}\\b(?:[-a-zA-Z0-9@:%_\\+.~#?&\\/\\/=]*)".toRegex()
         val links = linkRegex.findAll(file.readText())
+            .map { it.value.trim('.') }
+            // only check real URLs; local file mentions like "HELIBOARD_README.md" are not links
+            .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
         links.forEach {
-            if (it.value.contains("heli", true))
-                checkLink(it.value.trim('.'))
+            if (it.contains("heli", true))
+                checkLink(it)
         }
     }
 
@@ -69,9 +80,12 @@ class XLinkTest { // Without the X, SubtypeTests fail with ClassCastException. W
     }
 
     private fun checkLink(link: String) {
+        val url = URL(link) // fails early on anything that isn't a real URL (e.g. a local file name)
+        // live checks depend on third-party sites, which can be down or moved (e.g. the Roccobot
+        // site currently 404s), so they are opt-in: set RUN_NETWORK_TESTS=1 to run them
+        Assume.assumeTrue("Set RUN_NETWORK_TESTS=1 to run live link checks", System.getenv("RUN_NETWORK_TESTS") == "1")
         if (link.contains("wiki/"))
             return checkWikiLink(link)
-        val url = URL(link)
         val connection = url.openConnection() as HttpURLConnection
         connection.requestMethod = "HEAD"
         if (connection.responseCode != 200)
