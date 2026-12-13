@@ -318,7 +318,7 @@ object StickerPacks {
 
     fun delete(pack: File) = pack.deleteRecursively()
 
-    private fun safeName(name: String) = name.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().take(40).ifEmpty { "My pack" }
+    internal fun safeName(name: String) = name.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().take(40).ifEmpty { "My pack" }
 
     private fun newPackDir(ctx: Context, name: String): File {
         val base = safeName(name)
