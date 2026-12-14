@@ -17,6 +17,9 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+/** Formats a finished SHA-256 digest as lowercase hex, the way the model checkers compare it. */
+internal fun sha256Hex(digest: MessageDigest): String = digest.digest().joinToString("") { "%02x".format(it) }
+
 /**
  * Text recognition with PaddleOCR's models (Apache-2.0) on ONNX Runtime (MIT), which voice typing
  * already ships. Much better than Tesseract on photos of screens and signs. Two small models:
@@ -210,7 +213,7 @@ class PaddleOcr private constructor(dir: File) : Closeable {
                 }
                 break
             }
-            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val hex = sha256Hex(digest)
             if (hex != m.sha256 || tmp.length() != m.size) { tmp.delete(); throw IllegalStateException("bad download") }
             tmp.renameTo(File(dir, m.name))
         }

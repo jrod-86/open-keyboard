@@ -333,7 +333,7 @@ object WritingTools {
             val buf = ByteArray(1 shl 20)
             while (true) { val n = input.read(buf); if (n < 0) break; md.update(buf, 0, n) }
         }
-        val ok = md.digest().joinToString("") { "%02x".format(it) } == m.sha256
+        val ok = sha256Hex(md) == m.sha256
         if (ok) marker.writeText("ok") else file.delete()
         readyCache = null
         return ok

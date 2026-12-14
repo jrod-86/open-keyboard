@@ -5,6 +5,7 @@ import helium314.keyboard.convert.ConvertProblem
 import helium314.keyboard.convert.unzip
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.test.Test
@@ -90,5 +91,15 @@ class ChatAiHardeningTest {
         assertFailsWith<IOException> { PaddleOcr.resolveHttpsRedirect("https://example.com/a.onnx", "") }
         assertFailsWith<IOException> { PaddleOcr.resolveHttpsRedirect("https://example.com/a.onnx", "   ") }
         assertFailsWith<IOException> { PaddleOcr.resolveHttpsRedirect("https://example.com/a.onnx", null) }
+    }
+
+    // ---- sha256Hex helper (latin/PaddleOcr.kt) ----
+
+    @Test
+    fun sha256HexMatchesKnownVectors() {
+        val md = MessageDigest.getInstance("SHA-256")
+        assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", sha256Hex(md))
+        md.update("abc".toByteArray())
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", sha256Hex(md))
     }
 }
