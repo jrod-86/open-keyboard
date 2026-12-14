@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.latin
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.content.ContextWrapper
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputConnection
@@ -18,13 +15,11 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.graphics.ColorUtils
 import helium314.keyboard.latin.common.ColorType
-import helium314.keyboard.latin.databinding.ClipboardSuggestionBinding
 import helium314.keyboard.latin.settings.Settings
 
 /**
  * "Fancy text": pick a style, then type as normal and every letter comes out in it (𝐛𝐨𝐥𝐝, 𝓼𝓬𝓻𝓲𝓹𝓽, ⓑⓤⓑⓑⓛⓔ…).
- * The styles are plain Unicode characters, so they work in any app that shows text. A chip in the top
- * bar shows the style is on; ✕ turns it off. It turns off by itself in another app.
+ * The styles are plain Unicode characters, so they work in any app that shows text. Turning a style on shows a short message; it turns off by itself in another app.
  */
 object FancyText {
     /** [reverse]: each letter goes in front of the last one (upside down, mirror), so the word reads the right way round. */
@@ -213,16 +208,8 @@ object FancyText {
         if (ex != null && ex.selectionStart >= 0) resync(ex.startOffset + ex.selectionStart, ex.startOffset + ex.selectionEnd)
     }
 
-    private fun ime(context: Context): LatinIME? {
-        var c: Context? = context
-        while (c is ContextWrapper && c !is LatinIME) c = c.baseContext
-        return c as? LatinIME
-    }
-
-    private fun dp(ctx: Context, v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, ctx.resources.displayMetrics).toInt()
-
     private fun turn(context: Context, s: Style?) {
-        val ime = ime(context)
+        val ime = findIme(context)
         style = s
         stylePkg = ime?.currentInputEditorInfo?.packageName
         KeyboardMenu.hide()
@@ -230,45 +217,24 @@ object FancyText {
         android.widget.Toast.makeText(context, if (s == null) "Normal text" else styled(s, s.name) + " on. Open Fancy text again to stop",
             android.widget.Toast.LENGTH_SHORT).show()
     }
-    private const val SHOW_CHIP = false
-
-    /** The chip in the top bar while a style is on: tap it to pick another, ✕ to stop. */
-    fun chip(ime: LatinIME, parent: ViewGroup): View? {
-        if (!SHOW_CHIP) return null // Jarrod: the chip covering the top bar was annoying; a short message instead
-        val s = style ?: return null
-        if (ime.currentInputEditorInfo?.packageName != stylePkg) return null
-        val binding = ClipboardSuggestionBinding.inflate(LayoutInflater.from(ime), parent, false)
-        val colors = ime.mSettings.current.mColors
-        binding.clipboardSuggestionText.text = styled(s, "Fancy") + "  " + s.name + " is on"
-        binding.clipboardSuggestionText.setTextColor(colors.get(ColorType.KEY_TEXT))
-        colors.setBackground(binding.root, ColorType.CLIPBOARD_SUGGESTION_BACKGROUND)
-        binding.clipboardSuggestionText.setOnClickListener { show(ime) }
-        binding.clipboardSuggestionClose.setOnClickListener { turn(ime, null) }
-        return binding.root
-    }
-
-    @SuppressLint("ViewConstructor")
-    private class Root(context: Context) : FrameLayout(context) {
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.EXACTLY)
-                setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), 0)
-            else super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-        }
-    }
-
+    /**
+     * Always returns null: the chip covering the top bar was annoying (Jarrod), so a short message is
+     * shown instead when a style is turned on. LatinIME still calls this, so the signature stays.
+     */
+    fun chip(ime: LatinIME, parent: ViewGroup): View? = null
     fun show(context: Context) {
         val colors = Settings.getValues().mColors
         val text = colors.get(ColorType.KEY_TEXT)
         val tile = colors.get(ColorType.FUNCTIONAL_KEY_BACKGROUND)
         val accent = colors.get(ColorType.GESTURE_TRAIL)
-        val root = Root(context).apply {
+        val root = CollapsingPanelRoot(context).apply {
             setBackgroundColor(ColorUtils.setAlphaComponent(colors.get(ColorType.MAIN_BACKGROUND), 255))
             isClickable = true
         }
-        val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(context, 8f), 0, 0) }
+        val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(context, 8), 0, 0) }
         root.addView(column, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        fun bg(on: Boolean, r: Float) = GradientDrawable().apply {
+        fun bg(on: Boolean, r: Int) = GradientDrawable().apply {
             cornerRadius = dp(context, r).toFloat()
             setColor(if (on) ColorUtils.setAlphaComponent(accent, 110) else tile)
         }
@@ -277,11 +243,11 @@ object FancyText {
             setTextColor(text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
-            setPadding(dp(context, 14f), dp(context, 8f), dp(context, 14f), dp(context, 8f))
-            background = bg(on, 18f)
+            setPadding(dp(context, 14), dp(context, 8), dp(context, 14), dp(context, 8))
+            background = bg(on, 18)
             setOnClickListener { onClick() }
         }
-        val top = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(context, 12f), 0, dp(context, 12f), 0) }
+        val top = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(context, 12), 0, dp(context, 12), 0) }
         top.addView(TextView(context).apply {
             this.text = context.getString(R.string.ok_tile_fancy_text)
             setTextColor(text)
@@ -289,22 +255,22 @@ object FancyText {
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         if (style != null) top.addView(pill("Normal text", true) { turn(context, null) })
         top.addView(pill("✕") { KeyboardMenu.hide() },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(context, 6f) })
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(context, 6) })
         column.addView(top)
         column.addView(TextView(context).apply {
             this.text = "Pick a style, then type as normal. Come back here and tap Normal text to stop."
             setTextColor(ColorUtils.setAlphaComponent(text, 170))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(context, 14f), dp(context, 4f), dp(context, 14f), dp(context, 6f))
+            setPadding(dp(context, 14), dp(context, 4), dp(context, 14), dp(context, 6))
         })
 
-        val grid = GridLayout(context).apply { columnCount = 3; setPadding(dp(context, 6f), 0, dp(context, 6f), dp(context, 8f)) }
+        val grid = GridLayout(context).apply { columnCount = 3; setPadding(dp(context, 6), 0, dp(context, 6), dp(context, 8)) }
         styles.forEach { s ->
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(context, 4f), dp(context, 8f), dp(context, 4f), dp(context, 8f))
-                background = bg(style === s, 14f)
+                setPadding(dp(context, 4), dp(context, 8), dp(context, 4), dp(context, 8))
+                background = bg(style === s, 14)
                 addView(TextView(context).apply {
                     this.text = styled(s, "Hello")
                     setTextColor(text)
@@ -321,7 +287,7 @@ object FancyText {
                 })
                 setOnClickListener { turn(context, s) }
             }
-            val m = dp(context, 4f)
+            val m = dp(context, 4)
             grid.addView(card, GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f))
                 .apply { width = 0; setMargins(m, m, m, m) })
         }

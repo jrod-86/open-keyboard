@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.latin
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.content.ContextWrapper
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
 import android.util.TypedValue
@@ -12,6 +10,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -35,37 +34,20 @@ object MyInfo {
     private val emailRe = Regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
     private val phoneRe = Regex("^\\+?[\\d ()-]{6,20}$")
 
-    private fun ime(context: Context): LatinIME? {
-        var c: Context? = context
-        while (c is ContextWrapper && c !is LatinIME) c = c.baseContext
-        return c as? LatinIME
-    }
-
-    private fun dp(ctx: Context, v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, ctx.resources.displayMetrics).toInt()
-
     // ---- the panel ----
-
-    @SuppressLint("ViewConstructor")
-    private class Root(context: Context) : FrameLayout(context) {
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.EXACTLY)
-                setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), 0)
-            else super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-        }
-    }
 
     fun show(context: Context) {
         val colors = Settings.getValues().mColors
         val text = colors.get(ColorType.KEY_TEXT)
         val tile = colors.get(ColorType.FUNCTIONAL_KEY_BACKGROUND)
         val accent = colors.get(ColorType.GESTURE_TRAIL)
-        val root = Root(context).apply {
+        val root = CollapsingPanelRoot(context).apply {
             setBackgroundColor(ColorUtils.setAlphaComponent(colors.get(ColorType.MAIN_BACKGROUND), 255))
             isClickable = true
         }
         val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(context, 8f), 0, 0)
+            setPadding(0, dp(context, 8), 0, 0)
         }
         root.addView(column, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
@@ -74,44 +56,44 @@ object MyInfo {
             setTextColor(text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
-            setPadding(dp(context, 14f), dp(context, 8f), dp(context, 14f), dp(context, 8f))
+            setPadding(dp(context, 14), dp(context, 8), dp(context, 14), dp(context, 8))
             background = GradientDrawable().apply {
-                cornerRadius = dp(context, 18f).toFloat()
+                cornerRadius = dp(context, 18).toFloat()
                 setColor(if (highlight) ColorUtils.setAlphaComponent(accent, 110) else tile)
             }
             setOnClickListener { onClick() }
         }
-        val top = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(context, 12f), 0, dp(context, 12f), 0) }
+        val top = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(context, 12), 0, dp(context, 12), 0) }
         top.addView(TextView(context).apply {
             this.text = context.getString(R.string.ok_tile_my_info)
             setTextColor(text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        top.addView(pill(context.getString(R.string.ok_tile_add_edit), true) { KeyboardMenu.hide(); ime(context)?.launchSettings(SettingsDestination.TextShortcuts) })
+        top.addView(pill(context.getString(R.string.ok_tile_add_edit), true) { KeyboardMenu.hide(); findIme(context)?.launchSettings(SettingsDestination.TextShortcuts) })
         top.addView(pill("✕") { KeyboardMenu.hide() },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(context, 6f) })
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(context, 6) })
         column.addView(top)
 
         val items = TextShortcuts.load(context)
         if (items.isEmpty()) column.addView(TextView(context).apply {
             this.text = "Nothing saved yet. Tap \"+ Add / edit\" and save things like your email, phone number and address."
             setTextColor(text)
-            setPadding(dp(context, 12f), dp(context, 12f), dp(context, 12f), 0)
+            setPadding(dp(context, 12), dp(context, 12), dp(context, 12), 0)
         })
         // small cards, 3 across, swipe for more (like the grid menu)
-        val pager = KeyboardMenu.TilePager(context, dp(context, 8f), dp(context, 4f), dp(context, 58f), columns = 3).apply {
+        val pager = KeyboardMenu.TilePager(context, dp(context, 8), dp(context, 4), dp(context, 58), columns = 3).apply {
             dotColor = text
         }
         items.forEach { item ->
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(context, 10f), dp(context, 6f), dp(context, 10f), dp(context, 6f))
-                background = GradientDrawable().apply { cornerRadius = dp(context, 16f).toFloat(); setColor(tile) }
+                setPadding(dp(context, 10), dp(context, 6), dp(context, 10), dp(context, 6))
+                background = GradientDrawable().apply { cornerRadius = dp(context, 16).toFloat(); setColor(tile) }
                 isClickable = true
                 contentDescription = item.text
                 setOnClickListener { KeyboardMenu.hide(); type(context, item.text) }
-                setOnLongClickListener { KeyboardMenu.hide(); ime(context)?.launchSettings(SettingsDestination.TextShortcuts); true }
+                setOnLongClickListener { KeyboardMenu.hide(); findIme(context)?.launchSettings(SettingsDestination.TextShortcuts); true }
             }
             card.addView(TextView(context).apply {
                 this.text = item.trigger
@@ -134,7 +116,7 @@ object MyInfo {
     }
 
     private fun type(context: Context, value: String) {
-        val ime = ime(context) ?: return
+        val ime = findIme(context) ?: return
         val ic = ime.currentInputConnection ?: return
         ime.mInputLogic.finishInput()
         ic.beginBatchEdit()
@@ -144,10 +126,7 @@ object MyInfo {
         val lead = if (!before.isNullOrEmpty() && !before[0].isWhitespace()) " " else ""
         ic.commitText(lead + value, 1)
         ic.endBatchEdit()
-        val ex = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
-        if (ex != null && ex.selectionStart >= 0)
-            ime.mInputLogic.resyncAfterVoiceInput(ex.startOffset + ex.selectionStart, ex.startOffset + ex.selectionEnd)
-        KeyboardSwitcher.getInstance().updateShiftState(ime.currentAutoCapsState, ime.currentRecapitalizeState)
+        resyncTail(ime, ic)
     }
 
     /** Replaces the typed start with the whole saved text, then a space. */
@@ -159,11 +138,16 @@ object MyInfo {
         if (ic.getTextBeforeCursor(typed.length, 0)?.toString().equals(typed, ignoreCase = true)) ic.deleteSurroundingText(typed.length, 0)
         ic.commitText("$full ", 1)
         ic.endBatchEdit()
+        resyncTail(ime, ic)
+        ime.setNeutralSuggestionStrip()
+    }
+
+    /** Shared tail of [type] and [complete]: re-sync the IME's text position and refresh shift state. */
+    private fun resyncTail(ime: LatinIME, ic: InputConnection) {
         val ex = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
         if (ex != null && ex.selectionStart >= 0)
             ime.mInputLogic.resyncAfterVoiceInput(ex.startOffset + ex.selectionStart, ex.startOffset + ex.selectionEnd)
         KeyboardSwitcher.getInstance().updateShiftState(ime.currentAutoCapsState, ime.currentRecapitalizeState)
-        ime.setNeutralSuggestionStrip()
     }
 
     // ---- offering the right detail for the box ----
