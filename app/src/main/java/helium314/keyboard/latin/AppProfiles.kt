@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.latin
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
@@ -214,25 +212,6 @@ object AppProfiles {
         return back.takeIf { it != current && SubtypeSettings.getEnabledSubtypes(true).contains(it) }
     }
 
-    // ---- the "This app" panel ----
-
-    private fun ime(context: Context): LatinIME? {
-        var c: Context? = context
-        while (c is ContextWrapper && c !is LatinIME) c = c.baseContext
-        return c as? LatinIME
-    }
-
-    private fun dp(ctx: Context, v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, ctx.resources.displayMetrics).toInt()
-
-    @SuppressLint("ViewConstructor")
-    private class Root(context: Context) : FrameLayout(context) {
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.EXACTLY)
-                setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), 0)
-            else super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-        }
-    }
-
     private fun applyNow(ime: LatinIME, redraw: Boolean = false) {
         val sv = Settings.getValues()
         Settings.getInstance().loadSettings(ime, sv.mLocale, sv.mInputAttributes)
@@ -241,7 +220,7 @@ object AppProfiles {
     }
 
     fun show(context: Context) {
-        val ime = ime(context) ?: return
+        val ime = findIme(context) ?: return
         val pkg = ime.currentInputEditorInfo?.packageName ?: return
         val appName = appName(context, pkg)
         val appIcon = runCatching { context.packageManager.getApplicationIcon(pkg) }.getOrNull()
@@ -252,11 +231,11 @@ object AppProfiles {
         val prefs = context.prefs() // already this app's view when it's custom
         val custom = isCustom(context, pkg)
 
-        val root = Root(context).apply {
+        val root = CollapsingPanelRoot(context).apply {
             setBackgroundColor(ColorUtils.setAlphaComponent(colors.get(ColorType.MAIN_BACKGROUND), 255))
             isClickable = true
         }
-        val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(context, 8f), 0, dp(context, 8f)) }
+        val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(context, 8), 0, dp(context, 8)) }
         root.addView(ScrollView(context).apply { addView(column) },
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
@@ -265,32 +244,32 @@ object AppProfiles {
             setTextColor(text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
-            setPadding(dp(context, 12f), dp(context, 7f), dp(context, 12f), dp(context, 7f))
+            setPadding(dp(context, 12), dp(context, 7), dp(context, 12), dp(context, 7))
             background = GradientDrawable().apply {
-                cornerRadius = dp(context, 16f).toFloat()
+                cornerRadius = dp(context, 16).toFloat()
                 setColor(if (on) ColorUtils.setAlphaComponent(accent, 120) else tile)
             }
             setOnClickListener { onClick() }
         }
         fun lp() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            rightMargin = dp(context, 6f); bottomMargin = dp(context, 6f)
+            rightMargin = dp(context, 6); bottomMargin = dp(context, 6)
         }
         fun note(s: String) = column.addView(TextView(context).apply {
             this.text = s
             setTextColor(ColorUtils.setAlphaComponent(text, 170))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(context, 12f), dp(context, 4f), dp(context, 12f), dp(context, 4f))
+            setPadding(dp(context, 12), dp(context, 4), dp(context, 12), dp(context, 4))
         })
         fun row(title: String?, pills: List<TextView>) {
             title?.let { note(it) }
-            val r = LinearLayout(context).apply { setPadding(dp(context, 10f), 0, dp(context, 10f), 0) }
+            val r = LinearLayout(context).apply { setPadding(dp(context, 10), 0, dp(context, 10), 0) }
             pills.forEach { r.addView(it, lp()) }
             column.addView(android.widget.HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(r) })
         }
 
-        val top = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(context, 12f), 0, dp(context, 12f), dp(context, 2f)) }
+        val top = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(context, 12), 0, dp(context, 12), dp(context, 2)) }
         appIcon?.let { top.addView(ImageView(context).apply { setImageDrawable(it) },
-            LinearLayout.LayoutParams(dp(context, 26f), dp(context, 26f)).apply { rightMargin = dp(context, 8f) }) }
+            LinearLayout.LayoutParams(dp(context, 26), dp(context, 26)).apply { rightMargin = dp(context, 8) }) }
         top.addView(TextView(context).apply {
             this.text = appName
             setTextColor(text)
