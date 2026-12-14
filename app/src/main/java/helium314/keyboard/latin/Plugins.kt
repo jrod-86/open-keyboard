@@ -169,12 +169,16 @@ object Plugins {
             .putExtra(Intent.EXTRA_PROCESS_TEXT, text))
     }
 
-    /** Called when the keyboard opens again: types the app's answer over the selection. */
+    /**
+     * Called when the keyboard opens again: types the app's answer over the selection.
+     * Only clears [pending] once the commit actually succeeds; a refused commit keeps the
+     * text so the next try (e.g. a Write-for-me retry) can still deliver it.
+     */
     fun deliverPending(ic: InputConnection?): Boolean {
         val text = pending ?: return false
         ic ?: return false
+        if (!ic.commitText(text, 1)) return false // commit refused: keep pending for the next try
         pending = null
-        ic.commitText(text, 1)
         return true
     }
 

@@ -819,6 +819,30 @@ public class LatinIME extends InputMethodService implements
         onCurrentInputMethodSubtypeChanged(subtype);
     }
 
+    /**
+     * Open Keyboard: types an app plugin's answer over the text it was given and, per
+     * Decision 5, picks up the AI writer's result from the :chat process via the atomic
+     * handoff file. Called from BOTH onStartInputInternal and onStartInputViewInternal,
+     * because hiding the soft input fires onStartInput without onStartInputView. The
+     * handoff is only consumed into a real text field with a live connection;
+     * Plugins.deliverPending keeps pending text on a refused commit for the next try.
+     */
+    private void deliverPendingHandoff(final EditorInfo editorInfo) {
+        final InputConnection pluginIc = getCurrentInputConnection();
+        if (AiWriterHandoff.INSTANCE.shouldConsume(editorInfo, pluginIc != null)) {
+            final AiWriterHandoff.Payload handoff = AiWriterHandoff.INSTANCE.consume(this);
+            if (handoff != null) {
+                Plugins.INSTANCE.setPending(handoff.getText());
+                WritingTools.INSTANCE.rememberForUndo(handoff.getUndoOriginal(), handoff.getUndoResult());
+            }
+        }
+        if (Plugins.INSTANCE.deliverPending(pluginIc)) {
+            final ExtractedText ex = pluginIc.getExtractedText(new ExtractedTextRequest(), 0);
+            if (ex != null && ex.selectionStart >= 0)
+                mInputLogic.resyncAfterVoiceInput(ex.startOffset + ex.selectionStart, ex.startOffset + ex.selectionEnd);
+        }
+    }
+
     private void onStartInputInternal(EditorInfo editorInfo, boolean restarting) {
         super.onStartInput(editorInfo, restarting);
         // Open Keyboard: a "Custom" app uses its own settings
@@ -844,6 +868,9 @@ public class LatinIME extends InputMethodService implements
             // found a better subtype using hint locales and saved-per-app subtype, that we should switch to.
             mHandler.postSwitchLanguage(subtypeForLocales);
         }
+        // Open Keyboard: pick up writer/plugin handoffs here too, because hiding the soft
+        // input fires onStartInput without onStartInputView (Write-for-me retries 2 and 3).
+        deliverPendingHandoff(editorInfo);
     }
 
     void onStartInputViewInternal(EditorInfo editorInfo, boolean restarting) {
@@ -1003,20 +1030,7 @@ public class LatinIME extends InputMethodService implements
         }
         CommandPlugins.INSTANCE.refresh(this, false, null);
         McpServers.INSTANCE.refresh(this, false, null);
-        // Open Keyboard: an app plugin's answer is typed over the text it was given
-        final InputConnection pluginIc = getCurrentInputConnection();
-        // Open Keyboard (Decision 5): the AI writer runs in the :chat process;
-        // pick up its result via the atomic handoff file, then deliver as usual.
-        final AiWriterHandoff.Payload handoff = AiWriterHandoff.INSTANCE.consume(this);
-        if (handoff != null) {
-            Plugins.INSTANCE.setPending(handoff.getText());
-            WritingTools.INSTANCE.rememberForUndo(handoff.getUndoOriginal(), handoff.getUndoResult());
-        }
-        if (Plugins.INSTANCE.deliverPending(pluginIc)) {
-            final ExtractedText ex = pluginIc.getExtractedText(new ExtractedTextRequest(), 0);
-            if (ex != null && ex.selectionStart >= 0)
-                mInputLogic.resyncAfterVoiceInput(ex.startOffset + ex.selectionStart, ex.startOffset + ex.selectionEnd);
-        }
+        deliverPendingHandoff(editorInfo);
 
         if (TRACE) Debug.startMethodTracing("/data/trace/latinime");
     }

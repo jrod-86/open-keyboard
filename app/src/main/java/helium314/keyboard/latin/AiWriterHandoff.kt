@@ -12,6 +12,8 @@
 package helium314.keyboard.latin
 
 import android.content.Context
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import org.json.JSONObject
 import java.io.File
 
@@ -20,6 +22,18 @@ object AiWriterHandoff {
     const val MAX_AGE_MS = 5 * 60 * 1000L
 
     class Payload(val text: String, val undoOriginal: String, val undoResult: String)
+
+    /**
+     * Pure guard: should the IME pick up a handoff right now? Requires a real text field
+     * (non-null [editorInfo], not [InputType.TYPE_NULL]), not the writer's own talk box
+     * ([AiWriter.MIC_OPTION]), and a live input connection to type into. No side effects.
+     */
+    fun shouldConsume(editorInfo: EditorInfo?, hasConnection: Boolean): Boolean {
+        if (editorInfo == null) return false
+        if (editorInfo.inputType == InputType.TYPE_NULL) return false
+        if (editorInfo.privateImeOptions == AiWriter.MIC_OPTION) return false
+        return hasConnection
+    }
 
     fun write(ctx: Context, text: String, undoOriginal: String, undoResult: String) {
         val dir = ctx.noBackupFilesDir
