@@ -125,8 +125,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Open Reader (test 404, Jarrod): NaturalReader-style offline book & text reader inside O-Board.
- * Supports EPUB, DOCX, TXT, MD, HTML, and pasted text, powered by local Kokoro (all 28 English voices)
- * and Zonos (all 10 English voices + cloned voices) ranked best-to-worst, with live paragraph highlighting,
+ * Supports EPUB, DOCX, TXT, MD, HTML, and pasted text, powered by local Kokoro (all 27 English voices)
+ * and Supertonic 3 (10 studio voices) ranked best-to-worst, with live paragraph highlighting,
  * auto-scroll, gapless look-ahead playback, speed control, and saved reading progress.
  */
 class BookReaderActivity : ComponentActivity() {

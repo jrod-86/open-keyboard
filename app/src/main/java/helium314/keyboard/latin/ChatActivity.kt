@@ -841,7 +841,7 @@ class ChatActivity : Activity(), Themed {
         val voices = voicesFor(p)
         if (voices.isEmpty()) return null
         voices.firstOrNull { it.id == prefs.getString("voice_" + p.id, null) }?.let { return it }
-        val builtIn = voices.filter { !it.custom }.ifEmpty { voices }
+        val builtIn = voices
         return builtIn[ChatPersonalities.ALL.indexOf(p).coerceAtLeast(0) % builtIn.size]
     }
 
@@ -859,10 +859,9 @@ class ChatActivity : Activity(), Themed {
         val labels = voices.map { v ->
             val engine = when (v.engine) {
                 TextToSpeechActivity.SUPERTONIC -> "Supertonic"
-                TextToSpeechActivity.ZONOS -> "Zonos"
                 else -> "Kokoro"
             }
-            "${v.badge} ${v.name} · ${if (v.custom) "your voice" else v.about} ($engine)"
+            "${v.badge} ${v.name} · ${v.about} ($engine)"
         }
         AlertDialog.Builder(this)
             .setTitle("${personality.name}'s voice")
@@ -872,7 +871,7 @@ class ChatActivity : Activity(), Themed {
                 d.dismiss()
                 refreshChips()
                 val v = voices[which]
-                speaker.begin(v); speaker.add(if (v.custom) "Hi! This is the voice you made. Let's chat." else "Hi, I'm ${personality.name}. Let's chat!")
+                speaker.begin(v); speaker.add("Hi, I'm ${personality.name}. Let's chat!")
                 speaker.finish { updateSendButton() }
                 updateSendButton()
             }
@@ -944,7 +943,7 @@ class ChatActivity : Activity(), Themed {
             .setMessage("A small AI to chat with for fun. It runs on your phone, offline, so it's private, but it's nowhere near as clever " +
                 "as the big online AIs: expect wrong facts and silly answers.\n\n" +
                 "• Type, or tap the keyboard's mic and talk.\n" +
-                "• 🔊 Talks: reads its answers out loud. Tap the voice to pick one from the TTS tile, including voices you made.\n" +
+                "• 🔊 Talks: reads its answers out loud. Tap the voice to pick one from the TTS tile.\n" +
                 "• Tap the keyboard's mic to talk to it. Or tap 🎙️ Hands-free: talk, say \"send\", it answers, then listens again. It is off whenever Chat opens.\n" +
                 "• Tap the picture (or the name under it) to chat with someone else. Each one has their own story and voice: the " +
                 "women talk with female voices, the men with male ones, the robots with either. 🙂 hides or shows the picture.\n" +

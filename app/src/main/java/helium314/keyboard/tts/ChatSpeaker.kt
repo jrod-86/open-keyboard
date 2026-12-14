@@ -16,7 +16,7 @@ import kotlin.concurrent.thread
 
 /**
  * Reads Chat's replies out loud, a sentence at a time while the reply is still being written, with any voice from the
- * TTS tile (Kokoro, Zonos, or one you made). The voice engine is only loaded while it's talking: a minute after the
+ * TTS tile (Supertonic 3 or Kokoro). The voice engine is only loaded while it's talking: a minute after the
  * last reply it's freed again, so the chat model has the memory.
  */
 class ChatSpeaker(context: Context) {
@@ -132,7 +132,6 @@ class ChatSpeaker(context: Context) {
         @Volatile var allText = false
         private val rate = when (voice.engine) {
             TextToSpeechActivity.SUPERTONIC -> SupertonicTts.RATE
-            TextToSpeechActivity.ZONOS -> ZonosTts.RATE
             else -> KokoroTts.RATE
         }
         @Volatile private var track: AudioTrack? = null

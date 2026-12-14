@@ -364,4 +364,36 @@ class TtsUnitTest {
         // newlines separate sentences too; parts are space-joined
         assertEquals(listOf("A. B."), ZonosTts.split("A.\nB."))
     }
+
+    // ---- R6-5: TTS engine placement (Zonos lives only in the Open Waves DJ now) ----
+
+    @Test
+    fun supportedEnginesAreKokoroAndSupertonicOnly() {
+        assertEquals(listOf(TextToSpeechActivity.KOKORO, TextToSpeechActivity.SUPERTONIC), TextToSpeechActivity.SUPPORTED_ENGINES)
+    }
+
+    @Test
+    fun resolveEngineFallsBackToKokoroForAnythingUnknown() {
+        assertEquals(TextToSpeechActivity.KOKORO, TextToSpeechActivity.resolveEngine("zonos"))
+        assertEquals(TextToSpeechActivity.KOKORO, TextToSpeechActivity.resolveEngine(null))
+        assertEquals(TextToSpeechActivity.KOKORO, TextToSpeechActivity.resolveEngine("nonsense"))
+        assertEquals(TextToSpeechActivity.KOKORO, TextToSpeechActivity.resolveEngine("kokoro"))
+        assertEquals(TextToSpeechActivity.SUPERTONIC, TextToSpeechActivity.resolveEngine("supertonic"))
+        assertEquals(TextToSpeechActivity.SUPERTONIC, TextToSpeechActivity.resolveEngine("pocket"))
+    }
+
+    @Test
+    fun zonosSourceStaysOutOfTheTtsTileAndChat() {
+        fun src(rel: String): String {
+            val candidates = listOf(rel, "app/$rel", "../$rel")
+            val f = candidates.map { File(it) }.firstOrNull { it.isFile }
+                ?: throw AssertionError("$rel not found from ${File(".").absolutePath}")
+            return f.readText()
+        }
+        val tts = "src/main/java/helium314/keyboard/tts/"
+        assertFalse(src(tts + "TextToSpeechActivity.kt").contains("ZonosTts"))
+        assertFalse(src(tts + "ChatSpeaker.kt").contains("ZonosTts"))
+        assertFalse(src(tts + "BookReaderActivity.kt").contains("ZonosTts"))
+        assertTrue(src("src/main/java/helium314/keyboard/music/Extras311d.kt").contains("ZonosTts"))
+    }
 }
