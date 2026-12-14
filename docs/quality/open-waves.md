@@ -25,3 +25,11 @@
 1. **Your Open Waves licence & local-only hygiene was already spotless:** All 54 files carry `GPL-3.0-only`, XXE entity resolution in `Playlists.kt` was already hardened, and all `PendingIntent`s already use `FLAG_IMMUTABLE`.
 2. **One 140-line shared helper (`WavesHttp`) beat fixing 4 copy-pasted loops separately:** Deduplicating `Podcasts`, `Audiobooks`, and `SongFixer` cut ~90 lines of duplicated networking code while giving all opt-in lookups the exact same redirect & size protections — tested live against a local `HttpServer` in 6 seconds.
 3. **Gate 2 caught a real sizing trap before a single line of code was written:** Local Critic noticed `Backup.write` zips every cached `music/art/*.jpg` album cover, so our initial 500-entry / 50 MiB cap would have broken large libraries; raising it to 5,000 entries / 256 MiB keeps large backups working while still stopping zip bombs.
+
+---
+
+## Round 5 — Part 2 Refactor Pass (2026-12-14)
+- **What was tidied:** Consolidated 4 byte-identical feed helpers (`NET_AGENT`, `stripHtml`, `parseDurationMs`, and `formatPodTime`/`formatBookTime` -> `formatFeedTime`) duplicated across `Podcasts.kt` and `Audiobooks.kt` into shared top-level `internal` declarations in `app/src/main/java/helium314/keyboard/music/WavesHttp.kt`. Added 1 unit test (`sharedFeedHelpers`) in `OpenWavesUnitTest.kt`; all 79/79 music tests passed before and after.
+- **Lessons for Jarrod:**
+  1. **One shared copy for both feed stores:** Podcasts and Audiobooks now share one HTML stripper, duration parser, time formatter, and User-Agent string — any future RSS fix applies to both automatically.
+  2. **Helper pinning locks in edge cases:** The new `sharedFeedHelpers` test pins entity decoding, `h:mm:ss` / `mm:ss` / plain-seconds parsing, and zero/negative duration formatting without needing a phone or live RSS feed.
