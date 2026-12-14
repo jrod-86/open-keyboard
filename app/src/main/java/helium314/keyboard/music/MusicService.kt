@@ -41,6 +41,44 @@ object MusicState {
     @Volatile var floatClosed = false
 }
 
+// ---- r6.4 (Open Waves Shuffle DJ): pure, unit-testable shuffle/repeat rules shared by the service,
+// the notification/Android Auto buttons (SessionLook.kt) and the app UI (MusicActivity.kt) ----
+
+/** A shuffle + repeat mode pair. [repeat] is one of Player.REPEAT_MODE_OFF / REPEAT_MODE_ALL / REPEAT_MODE_ONE. */
+internal data class ShuffleRepeatModes(val shuffle: Boolean, val repeat: Int)
+
+/**
+ * DJ rule: shuffle and repeat are mutually exclusive. Turning shuffle ON turns repeat OFF;
+ * turning shuffle OFF leaves repeat exactly as it was.
+ */
+internal fun applyShuffleToggle(currentShuffle: Boolean, currentRepeat: Int): ShuffleRepeatModes =
+    if (!currentShuffle) ShuffleRepeatModes(shuffle = true, repeat = Player.REPEAT_MODE_OFF)
+    else ShuffleRepeatModes(shuffle = false, repeat = currentRepeat)
+
+/**
+ * DJ rule: repeat cycles OFF -> ALL -> ONE -> OFF. Any repeat that is ON forces shuffle OFF.
+ */
+internal fun applyRepeatCycle(currentShuffle: Boolean, currentRepeat: Int): ShuffleRepeatModes =
+    when (currentRepeat) {
+        Player.REPEAT_MODE_OFF -> ShuffleRepeatModes(shuffle = false, repeat = Player.REPEAT_MODE_ALL)
+        Player.REPEAT_MODE_ALL -> ShuffleRepeatModes(shuffle = false, repeat = Player.REPEAT_MODE_ONE)
+        else -> ShuffleRepeatModes(shuffle = currentShuffle, repeat = Player.REPEAT_MODE_OFF)
+    }
+
+/**
+ * DJ rule for restore(): if a saved state somehow has BOTH shuffle and repeat ON, break the tie
+ * deterministically - shuffle wins and repeat goes OFF (pinned in ShuffleRepeatDjRuleTest).
+ */
+internal fun reconcileSavedModes(savedShuffle: Boolean, savedRepeat: Int): ShuffleRepeatModes =
+    if (savedShuffle && savedRepeat != Player.REPEAT_MODE_OFF) ShuffleRepeatModes(shuffle = true, repeat = Player.REPEAT_MODE_OFF)
+    else ShuffleRepeatModes(shuffle = savedShuffle, repeat = savedRepeat)
+
+/**
+ * DJ announcer rule: only an automatic end-of-song transition announces the next song.
+ * Skips (SEEK), repeats (REPEAT) and playlist changes never trigger the announcement.
+ */
+internal fun shouldAnnounceOnTransition(reason: Int): Boolean = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+
 /**
  * Open Keyboard Music (test 229): plays music in the background, with lock screen, notification,
  * headphone and Bluetooth controls (Media3). Lives in its own ":music" process so it never slows typing.
@@ -125,7 +163,7 @@ class MusicService : MediaLibraryService() {
                     PlayerWidget.update(this@MusicService)
                     // test 314: stem mode on: get this song and the next one split, and play the split versions
                     handler.post { runCatching { Stems.songChanged(this@MusicService) } }
-                    if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) Announcer.songStarted(this@MusicService, mediaItem?.mediaId?.toLongOrNull())
+                    if (shouldAnnounceOnTransition(reason)) Announcer.songStarted(this@MusicService, mediaItem?.mediaId?.toLongOrNull())
                     // test 311: long tracks carry on from where you stopped
                     if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
                         val id = mediaItem?.mediaId?.toLongOrNull()
@@ -145,14 +183,25 @@ class MusicService : MediaLibraryService() {
                 override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                     if (p === activeDeck) android.util.Log.w("OpenWaves", "player error: ${error.errorCodeName} ${error.message}", error)
                 }
-                // shuffle or repeat changed in the app: update the buttons on the phone's player too
+                // shuffle or repeat changed in the app: enforce the DJ rule (mutually exclusive)
+                // and update the buttons on the phone's player too
                 override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
                     if (p === activeDeck) {
-                        if (shuffleModeEnabled) ShuffleBag.applyForCurrentQueue(this@MusicService, p)
+                        if (shuffleModeEnabled) {
+                            ShuffleBag.applyForCurrentQueue(this@MusicService, p)
+                            // r6.4 DJ rule: shuffle ON turns repeat OFF (guarded so this never fires twice)
+                            if (p.repeatMode != Player.REPEAT_MODE_OFF) p.repeatMode = Player.REPEAT_MODE_OFF
+                        }
                         session?.setMediaButtonPreferences(SessionButtons.buttons(p))
                     }
                 }
-                override fun onRepeatModeChanged(repeatMode: Int) { if (p === activeDeck) session?.setMediaButtonPreferences(SessionButtons.buttons(p)) }
+                override fun onRepeatModeChanged(repeatMode: Int) {
+                    if (p === activeDeck) {
+                        // r6.4 DJ rule: repeat ON turns shuffle OFF (guarded so this never fires twice)
+                        if (repeatMode != Player.REPEAT_MODE_OFF && p.shuffleModeEnabled) p.shuffleModeEnabled = false
+                        session?.setMediaButtonPreferences(SessionButtons.buttons(p))
+                    }
+                }
             })
         }
         attachListener(deckA)
@@ -300,8 +349,10 @@ class MusicService : MediaLibraryService() {
             val index = p.getInt("index", 0).coerceIn(0, items.size - 1)
             // test 462: a negative/corrupted saved position must never crash setMediaItems
             player.setMediaItems(items, index, p.getLong("pos", 0).coerceAtLeast(0L))
-            player.shuffleModeEnabled = p.getBoolean("shuffle", false)
-            player.repeatMode = p.getInt("repeat", Player.REPEAT_MODE_OFF)
+            // r6.4 DJ rule: shuffle and repeat are mutually exclusive; if both were saved ON, shuffle wins
+            val modes = reconcileSavedModes(p.getBoolean("shuffle", false), p.getInt("repeat", Player.REPEAT_MODE_OFF))
+            player.repeatMode = modes.repeat
+            player.shuffleModeEnabled = modes.shuffle
             player.prepare()
         }
     }
