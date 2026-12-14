@@ -222,4 +222,16 @@ class MediaUnitTest {
         assertEquals(2, WhatsAppStickerBridge.chunkCount(50))
         assertEquals(3, WhatsAppStickerBridge.chunkCount(51))
     }
+    // ---------- writeAtomically ----------
+
+    @Test
+    fun writeAtomicallyCreatesParentDirsWritesBytesAndLeavesNoTempFile() {
+        val root = java.nio.file.Files.createTempDirectory("writeAtomically").toFile()
+        val dest = File(File(root, "alt"), "000.gif")
+        val bytes = gif("ATOM")
+        writeAtomically(dest, bytes, ".part42")
+        assertArrayEquals(bytes, dest.readBytes())
+        assertEquals(listOf("alt"), root.listFiles()!!.map { it.name })
+        assertEquals(setOf("000.gif"), dest.parentFile!!.listFiles()!!.map { it.name }.toSet())
+    }
 }
