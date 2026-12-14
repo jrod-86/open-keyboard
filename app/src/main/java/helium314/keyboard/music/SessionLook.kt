@@ -90,11 +90,16 @@ object SessionButtons {
         override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
             val p = session.player
             when (customCommand.customAction) {
-                SHUFFLE.customAction -> p.shuffleModeEnabled = !p.shuffleModeEnabled
-                REPEAT.customAction -> p.repeatMode = when (p.repeatMode) {
-                    Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-                    Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-                    else -> Player.REPEAT_MODE_OFF
+                // r6.4 DJ rule: shuffle and repeat are mutually exclusive (shared pure helpers in MusicService.kt)
+                SHUFFLE.customAction -> {
+                    val m = applyShuffleToggle(p.shuffleModeEnabled, p.repeatMode)
+                    if (p.repeatMode != m.repeat) p.repeatMode = m.repeat
+                    if (p.shuffleModeEnabled != m.shuffle) p.shuffleModeEnabled = m.shuffle
+                }
+                REPEAT.customAction -> {
+                    val m = applyRepeatCycle(p.shuffleModeEnabled, p.repeatMode)
+                    if (p.repeatMode != m.repeat) p.repeatMode = m.repeat
+                    if (p.shuffleModeEnabled != m.shuffle) p.shuffleModeEnabled = m.shuffle
                 }
             }
             session.setMediaButtonPreferences(buttons(p))

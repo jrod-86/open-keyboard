@@ -247,6 +247,8 @@ class PlayerUi {
         Radio.stop() // playing something else ends the radio (Radio.start turns it back on after)
         val isShuffled = shuffled ?: c.shuffleModeEnabled
         c.shuffleModeEnabled = isShuffled
+        // r6.4 DJ rule: starting a shuffled playlist turns repeat OFF (covers PlayShuffle and the Shuffle play button)
+        if (isShuffled && c.repeatMode != Player.REPEAT_MODE_OFF) c.repeatMode = Player.REPEAT_MODE_OFF
         val items = songs.map { it.toMediaItem() }
         // test 389 (Jarrod): playlists/albums/mixes with <= 300 songs use a persistent no-repeat shuffle bag
         // so every song plays once before any song repeats; > 300 songs use standard random shuffle.
@@ -1284,7 +1286,10 @@ private fun Controls(ui: PlayerUi, onHint: (String) -> Unit) {
     val k = minOf(MusicSettings.buttonSize, maxWidth.value / (166f * 1.35f))
     Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Press(MusicIcons.sShuffle, "Shuffle", (28 * k).toInt(), if (ui.shuffle) Accent else Color.White) {
-            val on = !ui.shuffle; c?.shuffleModeEnabled = on; onHint(if (on) "Shuffle on" else "Shuffle off")
+            // r6.4 DJ rule: shuffle and repeat are mutually exclusive (shared pure helper in MusicService.kt)
+            val m = applyShuffleToggle(ui.shuffle, ui.repeat)
+            c?.let { if (it.repeatMode != m.repeat) it.repeatMode = m.repeat; if (it.shuffleModeEnabled != m.shuffle) it.shuffleModeEnabled = m.shuffle }
+            onHint(if (m.shuffle) "Shuffle on" else "Shuffle off")
         }
         // test 317 (Jarrod): tap = previous song, press & hold = smooth gentle rewind
         Press(MusicIcons.sPrevious, "Previous", (34 * k).toInt(),
@@ -1302,9 +1307,10 @@ private fun Controls(ui: PlayerUi, onHint: (String) -> Unit) {
             }) { ui.next() }
         Press(if (ui.repeat == Player.REPEAT_MODE_ONE) MusicIcons.sRepeatOne else MusicIcons.sRepeat, "Repeat", (28 * k).toInt(),
             if (ui.repeat != Player.REPEAT_MODE_OFF) Accent else Color.White) {
-            val next = when (ui.repeat) { Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL; Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE; else -> Player.REPEAT_MODE_OFF }
-            c?.repeatMode = next
-            onHint(when (next) { Player.REPEAT_MODE_ALL -> "Repeat all"; Player.REPEAT_MODE_ONE -> "Repeat this song"; else -> "Repeat off" })
+            // r6.4 DJ rule: repeat ON turns shuffle OFF; OFF -> ALL -> ONE -> OFF cycle (shared pure helper)
+            val m = applyRepeatCycle(ui.shuffle, ui.repeat)
+            c?.let { if (it.repeatMode != m.repeat) it.repeatMode = m.repeat; if (it.shuffleModeEnabled != m.shuffle) it.shuffleModeEnabled = m.shuffle }
+            onHint(when (m.repeat) { Player.REPEAT_MODE_ALL -> "Repeat all"; Player.REPEAT_MODE_ONE -> "Repeat this song"; else -> "Repeat off" })
         }
     }
     }
