@@ -1,0 +1,65 @@
+/*
+ * Copyright (c) 2026 The meli project contributors
+ * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * Open Keyboard (Decision 5): the AI writer runs in its own `:chat` process, so its
+ * result is handed to the IME through an atomic JSON file instead of a shared
+ * static. The file lives in noBackupFilesDir, which resolves identically in both
+ * processes. Written as .tmp then renamed, claimed-by-rename for exactly-once
+ * delivery, deleted after consumption, stale payloads (> MAX_AGE_MS) discarded.
+ * No user text is ever logged here.
+ */
+package helium314.keyboard.latin
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.File
+
+object AiWriterHandoff {
+    private const val FILE_NAME = "ai_writer_handoff.json"
+    const val MAX_AGE_MS = 5 * 60 * 1000L
+
+    class Payload(val text: String, val undoOriginal: String, val undoResult: String)
+
+    fun write(ctx: Context, text: String, undoOriginal: String, undoResult: String) {
+        val dir = ctx.noBackupFilesDir
+        val target = File(dir, FILE_NAME)
+        val tmp = File(dir, FILE_NAME + ".tmp")
+        val json = JSONObject()
+            .put("text", text)
+            .put("undoOriginal", undoOriginal)
+            .put("undoResult", undoResult)
+            .put("ts", System.currentTimeMillis())
+        tmp.writeText(json.toString())
+        if (!tmp.renameTo(target)) {
+            // On some JVM test hosts rename over an existing file fails; overwrite instead.
+            target.writeText(tmp.readText())
+            tmp.delete()
+        }
+    }
+
+    @JvmOverloads
+    fun consume(ctx: Context, nowMs: Long = System.currentTimeMillis()): Payload? {
+        val dir = ctx.noBackupFilesDir
+        val target = File(dir, FILE_NAME)
+        if (!target.exists()) return null
+        // Claim by renaming to a unique file: concurrent consumers race on the
+        // rename and only one wins, so the payload is delivered at most once.
+        val claim = File(dir, FILE_NAME + ".claiming-" + System.nanoTime())
+        if (!target.renameTo(claim)) return null
+        try {
+            val json = JSONObject(claim.readText())
+            if (!json.has("text") || !json.has("ts")) return null
+            if (nowMs - json.getLong("ts") > MAX_AGE_MS) return null
+            return Payload(
+                json.getString("text"),
+                json.optString("undoOriginal", ""),
+                json.optString("undoResult", ""),
+            )
+        } catch (e: Exception) {
+            return null // corrupt or stale payload: discard safely
+        } finally {
+            claim.delete()
+        }
+    }
+}

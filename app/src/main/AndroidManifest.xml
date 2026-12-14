@@ -172,6 +172,7 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
             android:windowSoftInputMode="adjustResize"
             android:exported="false" />
         <activity android:name="helium314.keyboard.latin.AiWriterActivity"
+            android:process=":chat"
             android:label="Write for me"
             android:theme="@android:style/Theme.DeviceDefault.DayNight"
             android:excludeFromRecents="true"
