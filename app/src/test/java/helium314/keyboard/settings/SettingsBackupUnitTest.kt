@@ -521,6 +521,61 @@ class SettingsBackupUnitTest {
         assertEquals(setOf("a", "b"), prefs.getStringSet("mixedSet", null))
     }
 
+    // ---- R6-2: settings row layout pin (spec-r6-2-backup-row.md) ----
+
+    /** Finds [relative] under src/main or app/src/main; :app:testDebugUnitTest runs with cwd = app/. */
+    private fun findSourceFile(relative: String): File {
+        for (base in listOf("src/main", "app/src/main")) {
+            val f = File(base, relative)
+            if (f.isFile) return f
+        }
+        throw AssertionError("Missing $relative (looked under src/main and app/src/main)")
+    }
+
+    /** Returns the body of the first function whose declaration contains [signature], braces included. */
+    private fun functionBody(source: String, signature: String): String {
+        val fnStart = source.indexOf(signature)
+        assertTrue(fnStart >= 0, "function not found: $signature")
+        val bodyStart = source.indexOf('{', fnStart)
+        var depth = 0
+        for (i in bodyStart until source.length) {
+            when (source[i]) {
+                '{' -> depth++
+                '}' -> if (--depth == 0) return source.substring(bodyStart, i + 1)
+            }
+        }
+        throw AssertionError("unbalanced braces after $signature")
+    }
+
+    @Test
+    fun backupRestorePreferenceStacksBothRowsInColumn() {
+        val source = findSourceFile("java/helium314/keyboard/settings/preferences/BackupRestorePreference.kt").readText()
+        val body = functionBody(source, "fun BackupRestorePreference(")
+        val columnStart = body.indexOf("Column {")
+        assertTrue(columnStart >= 0,
+            "the 'Backup and restore' and 'Weekly automatic backup' rows must be wrapped in a Column { ... } block")
+        // Locate the closing brace of that Column block with simple brace matching.
+        val columnOpen = body.indexOf('{', columnStart)
+        var depth = 0
+        var columnEnd = -1
+        for (i in columnOpen until body.length) {
+            when (body[i]) {
+                '{' -> depth++
+                '}' -> if (--depth == 0) { columnEnd = i; break }
+            }
+        }
+        assertTrue(columnEnd > columnOpen, "could not find the end of the Column block")
+        val prefIdx = body.indexOf("Preference(name = setting.title")
+        val weeklyIdx = body.indexOf("WeeklyBackupPreference()")
+        assertTrue(prefIdx > columnOpen, "'Backup and restore' row must be inside the Column block")
+        assertTrue(weeklyIdx > prefIdx, "'Weekly automatic backup' row must follow the 'Backup and restore' row")
+        assertTrue(weeklyIdx < columnEnd, "'Weekly automatic backup' row must be inside the Column block")
+        // Column must be imported (or referenced fully qualified) for the file to compile.
+        assertTrue(source.contains("import androidx.compose.foundation.layout.Column")
+            || source.contains("androidx.compose.foundation.layout.Column {"),
+            "androidx.compose.foundation.layout.Column must be imported")
+    }
+
     private fun tempDir(): File =
         tempFile("obrt").apply { delete(); mkdirs() }
 }
