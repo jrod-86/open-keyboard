@@ -24,6 +24,9 @@ internal fun checkedHttpsRedirect(current: URL, location: String?): URL {
     return next
 }
 
+/** Finalises a SHA-256 digest as lowercase hex, the format used for every model checksum. */
+internal fun sha256Hex(digest: MessageDigest): String = digest.digest().joinToString("") { "%02x".format(it) }
+
 /** Aborts a download as soon as the server sends more bytes than the file should have. */
 internal fun checkNotOversized(written: Long, expected: Long, what: String) {
     if (written > expected) throw IllegalStateException("oversized $what: wrote $written of at most $expected bytes")
@@ -142,7 +145,7 @@ object KokoroTts {
                 }
             } catch (e: IllegalStateException) { part.delete(); throw e }
             finally { conn.disconnect() }
-            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val hex = sha256Hex(digest)
             if (hex != f.sha || part.length() != f.size) { part.delete(); throw IllegalStateException("bad download: ${f.name}") }
             if (!part.renameTo(target)) throw IllegalStateException("could not save ${f.name}")
         }

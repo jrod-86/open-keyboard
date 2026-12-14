@@ -115,7 +115,7 @@ object VoiceClones {
                 val buf = ByteArray(1 shl 20)
                 while (true) { if (cancel()) throw InterruptedException(); val n = input.read(buf); if (n < 0) break; digest.update(buf, 0, n) }
             }
-            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val hex = sha256Hex(digest)
             if (hex != f.sha) { part.delete(); throw IllegalStateException("bad download: ${f.name}") }
             if (!part.renameTo(target)) throw IllegalStateException("could not save ${f.name}")
         }
