@@ -26,3 +26,11 @@
 1. **Check zip caps inside the read loop, not after `readBytes()`:** Even though `Readers.kt` already had a 600 MiB total cap, calling `z.readBytes()` first meant a single 1 GB zip-bomb entry could OOM the phone before the total check ever ran.
 2. **Clean up temporary camera/OCR files in `onDestroy()`:** Deleting `scan.jpg` when `ScanTextActivity` closes ensures sensitive documents (receipts, IDs, notes) don't linger in cache after you finish scanning.
 3. **Fun overnight bonus note:** When testing `ChatActivity.THINK`, our local Qwen4 model's own reasoning closing delimiter collided with the literal XML think tag inside the test string — so `ChatAiUnitTest` tests `REFUSAL` and `HEADING` cleanly instead!
+
+---
+
+## Round 5 — Part 2 Refactor Pass (2026-12-14)
+- **What was tidied:** Extracted top-level `internal fun sha256Hex(digest: MessageDigest): String` in `app/src/main/java/helium314/keyboard/latin/PaddleOcr.kt`, deduplicating the identical SHA-256 hex formatting expression repeated across `PaddleOcr.kt`, `ScanTextActivity.kt`, and `WritingTools.kt` while keeping mismatch-delete semantics identical. Added 1 unit test (`sha256HexMatchesKnownVectors`) in `ChatAiHardeningTest.kt`; all 46/46 tests passed before and after.
+- **Lessons for Jarrod:**
+  1. **One checksum formatter for the `latin` package:** OCR and Writing Tools model checks now share one lowercase 64-hex helper so they can never drift apart.
+  2. **Test-vector pinning:** Testing `sha256Hex` against the standard SHA-256 vectors for `""` and `"abc"` guarantees the helper always outputs exact lowercase 64-character hex.
