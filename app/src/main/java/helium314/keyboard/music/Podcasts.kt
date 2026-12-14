@@ -396,31 +396,12 @@ object PodcastStore {
 
     private fun readText(p: XmlPullParser): String = runCatching { p.nextText().trim() }.getOrDefault("")
 
-    private fun stripHtml(s: String): String = s
-        .replace(Regex("<[^>]+>"), " ")
-        .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
-        .replace(Regex("\\s+"), " ").trim()
-
     private fun tidyDate(raw: String): String {
         // "Thu, 26 Nov 2026 05:00:00 +0000" -> "26 Nov 2026"
         val parts = raw.replace(",", "").split(Regex("\\s+"))
         return if (parts.size >= 4 && parts[1].all { it.isDigit() }) "${parts[1]} ${parts[2]} ${parts[3]}"
         else raw.take(16)
     }
-
-    private fun parseDurationMs(raw: String): Long {
-        val t = raw.trim()
-        if (t.isEmpty()) return 0L
-        t.toLongOrNull()?.let { return it * 1000L }
-        val p = t.split(':').mapNotNull { it.trim().toLongOrNull() }
-        return when (p.size) {
-            3 -> (p[0] * 3600 + p[1] * 60 + p[2]) * 1000L
-            2 -> (p[0] * 60 + p[1]) * 1000L
-            else -> 0L
-        }
-    }
-
-    private const val NET_AGENT = "OpenWaves/1.0 (OpenKeyboard; GPL-3.0)"
 
     /** Job 9c: redirect-following (scheme checks, no https->http downgrade) moved to WavesHttp. */
     private fun openFollowRedirects(rawUrl: String, connectMs: Int, readMs: Int): HttpURLConnection =
@@ -444,13 +425,6 @@ private fun PodcastArt(url: String, size: Dp, corner: Dp = 10.dp) {
             Text("🎙️", fontSize = (size.value * 0.45f).sp)
         }
     }
-}
-
-private fun formatPodTime(ms: Long): String {
-    if (ms <= 0L) return ""
-    val s = ms / 1000L
-    val h = s / 3600L; val m = (s % 3600L) / 60L; val sec = s % 60L
-    return if (h > 0) "${h}h ${m}m" else if (m > 0) "${m}m" else "${sec}s"
 }
 
 @Composable
@@ -703,9 +677,9 @@ private fun PodcastShowDetail(initialShow: PodcastShow, ui: PlayerUi, onBack: ()
                             )
                             val meta = listOfNotNull(
                                 ep.pubDate.takeIf { it.isNotBlank() },
-                                formatPodTime(ep.durationMs).takeIf { it.isNotBlank() },
+                                formatFeedTime(ep.durationMs).takeIf { it.isNotBlank() },
                                 if (offlineFile != null) "✓ Offline" else null,
-                                if (resumeMs > 5_000L) "Resume ${formatPodTime(resumeMs)}" else null,
+                                if (resumeMs > 5_000L) "Resume ${formatFeedTime(resumeMs)}" else null,
                             ).joinToString(" · ")
                             if (meta.isNotBlank()) Text(meta, fontSize = 12.sp, color = if (offlineFile != null || resumeMs > 5_000L) Accent.copy(alpha = 0.85f) else dim)
                         }

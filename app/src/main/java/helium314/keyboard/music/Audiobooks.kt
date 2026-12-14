@@ -361,25 +361,6 @@ object AudiobookStore {
         }.sortedBy { it.first.title.lowercase() }
     }
 
-    private fun stripHtml(s: String): String = s
-        .replace(Regex("<[^>]+>"), " ")
-        .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
-        .replace(Regex("\\s+"), " ").trim()
-
-    private fun parseDurationMs(raw: String): Long {
-        val t = raw.trim()
-        if (t.isEmpty()) return 0L
-        t.toLongOrNull()?.let { return it * 1000L }
-        val p = t.split(':').mapNotNull { it.trim().toLongOrNull() }
-        return when (p.size) {
-            3 -> (p[0] * 3600 + p[1] * 60 + p[2]) * 1000L
-            2 -> (p[0] * 60 + p[1]) * 1000L
-            else -> 0L
-        }
-    }
-
-    private const val NET_AGENT = "OpenWaves/1.0 (OpenKeyboard; GPL-3.0)"
-
     /** Job 9c: redirect-following (scheme checks, no https->http downgrade) moved to WavesHttp. */
     private fun openFollowRedirects(rawUrl: String, connectMs: Int, readMs: Int): HttpURLConnection =
         WavesHttp.openFollowRedirects(rawUrl, NET_AGENT, connectMs, readMs)
@@ -387,13 +368,6 @@ object AudiobookStore {
     /** Job 9c: text responses (LibriVox JSON, RSS feeds) are capped at 10 MiB via WavesHttp.httpGetText. */
     private fun httpGet(rawUrl: String): String =
         WavesHttp.httpGetText(rawUrl, NET_AGENT) ?: throw IllegalStateException("Empty response")
-}
-
-private fun formatBookTime(ms: Long): String {
-    if (ms <= 0L) return ""
-    val s = ms / 1000L
-    val h = s / 3600L; val m = (s % 3600L) / 60L; val sec = s % 60L
-    return if (h > 0) "${h}h ${m}m" else if (m > 0) "${m}m" else "${sec}s"
 }
 
 @Composable
@@ -532,7 +506,7 @@ internal fun AudiobooksTab(lib: Library, ui: PlayerUi) {
                             b.author.takeIf { it.isNotBlank() },
                             b.totalTime.takeIf { it.isNotBlank() },
                             if (b.numSections > 0) "${b.numSections} ch" else null,
-                            resume?.let { (ch, pos) -> "Ch ${ch + 1} · ${formatBookTime(pos).ifBlank { "start" }}" },
+                            resume?.let { (ch, pos) -> "Ch ${ch + 1} · ${formatFeedTime(pos).ifBlank { "start" }}" },
                         ).joinToString(" · ")
                         if (sub.isNotBlank()) Text(sub, fontSize = 12.sp, color = if (resume != null) Accent.copy(alpha = 0.9f) else dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -670,7 +644,7 @@ private fun AudiobookDetail(book: Audiobook, localChapters: List<BookChapter>?, 
                                 overflow = TextOverflow.Ellipsis,
                             )
                             val meta = listOfNotNull(
-                                formatBookTime(ch.durationMs).takeIf { it.isNotBlank() },
+                                formatFeedTime(ch.durationMs).takeIf { it.isNotBlank() },
                                 if (offline != null) "✓ Offline" else if (book.isLocal) "On phone" else null,
                             ).joinToString(" · ")
                             if (meta.isNotBlank()) Text(meta, fontSize = 12.sp, color = if (offline != null) Accent.copy(alpha = 0.85f) else dim)
