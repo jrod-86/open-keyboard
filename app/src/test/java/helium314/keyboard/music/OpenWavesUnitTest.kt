@@ -278,4 +278,19 @@ class OpenWavesUnitTest {
         assertTrue(ShuffleBag.keyFor(listOf(1, 2, 3)).startsWith("bag_3_"))
         assertEquals(ShuffleBag.keyFor(emptyList()), ShuffleBag.keyFor(emptyList()))
     }
+
+    @Test
+    fun sharedFeedHelpers() {
+        assertEquals("Hello & world", stripHtml("<b>Hello</b> &amp; <i>world</i>"))
+        assertEquals(42_000L, parseDurationMs("42"))
+        assertEquals(83_000L, parseDurationMs("1:23"))
+        assertEquals(3_661_000L, parseDurationMs("1:01:01"))
+        assertEquals(0L, parseDurationMs(""))
+        assertEquals(0L, parseDurationMs("not-a-duration"))
+        assertEquals("1h 5m", formatFeedTime(3_900_000L))
+        assertEquals("5m", formatFeedTime(300_000L))
+        assertEquals("42s", formatFeedTime(42_000L))
+        assertEquals("", formatFeedTime(0L))
+        assertEquals("", formatFeedTime(-5L))
+    }
 }

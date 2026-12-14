@@ -197,3 +197,38 @@ internal object WavesHttp {
         return target
     }
 }
+
+// -----------------------------------------------------------------------------
+// Part 2 refactor (App 9): feed helpers that were byte-identical copies in
+// Podcasts.kt and Audiobooks.kt, moved here verbatim as internal top-level
+// declarations so both stores share one copy. Zero behaviour change.
+// -----------------------------------------------------------------------------
+
+internal const val NET_AGENT = "OpenWaves/1.0 (OpenKeyboard; GPL-3.0)"
+
+/** Strips HTML tags and decodes the few entities that turn up in feed descriptions. */
+internal fun stripHtml(s: String): String = s
+    .replace(Regex("<[^>]+>"), " ")
+    .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
+    .replace(Regex("\\s+"), " ").trim()
+
+/** Parses an iTunes-style duration (plain seconds, mm:ss or h:mm:ss) into milliseconds. */
+internal fun parseDurationMs(raw: String): Long {
+    val t = raw.trim()
+    if (t.isEmpty()) return 0L
+    t.toLongOrNull()?.let { return it * 1000L }
+    val p = t.split(':').mapNotNull { it.trim().toLongOrNull() }
+    return when (p.size) {
+        3 -> (p[0] * 3600 + p[1] * 60 + p[2]) * 1000L
+        2 -> (p[0] * 60 + p[1]) * 1000L
+        else -> 0L
+    }
+}
+
+/** Human duration for feeds ("1h 5m", "5m", "42s"); empty string for zero or negative. */
+internal fun formatFeedTime(ms: Long): String {
+    if (ms <= 0L) return ""
+    val s = ms / 1000L
+    val h = s / 3600L; val m = (s % 3600L) / 60L; val sec = s % 60L
+    return if (h > 0) "${h}h ${m}m" else if (m > 0) "${m}m" else "${sec}s"
+}
