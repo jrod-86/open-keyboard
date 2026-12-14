@@ -4,6 +4,7 @@ package helium314.keyboard.music
 import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -35,7 +36,7 @@ object AcoustId {
         class Failed(val why: String) : Result()
     }
 
-    private var lastCall = 0L
+    @Volatile private var lastCall = 0L
     /** AcoustID said the key is wrong (test 253), so the Fix page offers to change it. */
     var keyRejected by androidx.compose.runtime.mutableStateOf(false)
 
@@ -46,22 +47,28 @@ object AcoustId {
             Chromaprint.encode(Chromaprint.raw(Chromaprint.toMono(pcm.data, pcm.channels), pcm.rate))
         }
         val secs = ((if (song.durationMs > 0) song.durationMs else pcm.data.size / pcm.channels * 1000L / pcm.rate) / 1000).coerceAtLeast(1)
-        // AcoustID allows 3 requests a second
-        val wait = 350 - (System.currentTimeMillis() - lastCall)
+        // AcoustID allows 3 requests a second (the delay must sit outside the lock:
+        // Kotlin 2.4 rejects suspension points inside a critical section)
+        val wait = synchronized(this) {
+            val w = (350 - (System.currentTimeMillis() - lastCall)).coerceAtLeast(0L)
+            lastCall = System.currentTimeMillis() + w
+            w
+        }
         if (wait > 0) delay(wait)
-        lastCall = System.currentTimeMillis()
         val form = "client=" + URLEncoder.encode(key(ctx), "UTF-8") + "&format=json&meta=recordings+releasegroups+releases" +
             "&duration=$secs&fingerprint=" + URLEncoder.encode(fp, "UTF-8")
         val body = withContext(Dispatchers.IO) {
-            runCatching {
-                val c = URL("https://api.acoustid.org/v2/lookup").openConnection() as HttpURLConnection
+            var c: HttpURLConnection? = null
+            try {
+                c = URL("https://api.acoustid.org/v2/lookup").openConnection() as HttpURLConnection
                 c.requestMethod = "POST"; c.doOutput = true
                 c.connectTimeout = 10_000; c.readTimeout = 20_000
                 c.setRequestProperty("User-Agent", AGENT)
                 c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
                 c.outputStream.use { it.write(form.toByteArray()) }
-                try { (if (c.responseCode == 200) c.inputStream else c.errorStream)?.bufferedReader()?.readText() } finally { c.disconnect() }
-            }.getOrNull()
+                val stream = if (c.responseCode == 200) c.inputStream else c.errorStream
+                stream?.use { WavesNet.readBoundedText(it, 2 * 1024 * 1024) }
+            } catch (ce: CancellationException) { throw ce } catch (_: Throwable) { null } finally { runCatching { c?.disconnect() } }
         } ?: return Result.Failed("Couldn't reach AcoustID")
         val json = runCatching { JSONObject(body) }.getOrNull() ?: return Result.Failed("AcoustID sent something odd")
         if (json.optString("status") != "ok") {

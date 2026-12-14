@@ -124,6 +124,7 @@ object BookReaderStore {
     private fun dir(ctx: Context) = File(ctx.filesDir, "reader").apply { mkdirs() }
     private fun indexFile(ctx: Context) = File(dir(ctx), "library.json")
     private fun contentFile(ctx: Context, id: String) = File(dir(ctx), "book_$id.json")
+    private fun origBackupFile(ctx: Context, id: String) = File(dir(ctx), "book_${id}.orig.json")
     private fun thumbFile(ctx: Context, id: String) = File(dir(ctx), "thumb_$id.jpg")
     private fun bookmarksFile(ctx: Context, id: String) = File(dir(ctx), "bm_$id.json")
 
@@ -294,9 +295,81 @@ object BookReaderStore {
 
     fun delete(ctx: Context, id: String) {
         contentFile(ctx, id).delete()
+        origBackupFile(ctx, id).delete()
         thumbFile(ctx, id).delete()
         bookmarksFile(ctx, id).delete()
         saveIndex(ctx, list(ctx).filter { it.id != id })
+    }
+
+    /** Saves an untouched copy of book_[id].json once before any cleanup so the user can always Restore Original. */
+    fun ensureOriginalBackup(ctx: Context, id: String) {
+        val src = contentFile(ctx, id)
+        val bak = origBackupFile(ctx, id)
+        if (src.isFile && !bak.isFile) {
+            runCatching { src.copyTo(bak, overwrite = false) }
+        }
+    }
+
+    fun hasOriginalBackup(ctx: Context, id: String): Boolean = origBackupFile(ctx, id).isFile
+
+    /** Atomically replaces a book's chapter/paragraph content while preserving its metadata & resume position. */
+    fun replaceBookChapters(ctx: Context, id: String, chapters: List<ReaderChapter>): Boolean {
+        val clean = chapters.map { it.copy(paragraphs = it.paragraphs.filter { p -> p.isNotBlank() }) }
+            .filter { it.paragraphs.isNotEmpty() }
+        if (clean.isEmpty()) return false
+        val arr = JSONArray()
+        var words = 0
+        for (ch in clean) {
+            arr.put(JSONObject().put("t", ch.title).put("p", JSONArray(ch.paragraphs)))
+            for (p in ch.paragraphs) words += p.split(' ').count { it.isNotBlank() }
+        }
+        val target = contentFile(ctx, id)
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        return runCatching {
+            tmp.writeText(arr.toString())
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            val totalParas = clean.sumOf { it.paragraphs.size }
+            val updated = list(ctx).map { b ->
+                if (b.id != id) b
+                else {
+                    val newCh = b.chapterIndex.coerceIn(0, (clean.size - 1).coerceAtLeast(0))
+                    val chLen = clean.getOrNull(newCh)?.paragraphs?.size ?: 1
+                    b.copy(
+                        chapterIndex = newCh,
+                        paragraphIndex = b.paragraphIndex.coerceIn(0, (chLen - 1).coerceAtLeast(0)),
+                        chapterCount = clean.size,
+                        totalParagraphs = totalParas,
+                        totalWords = words,
+                        sizeBytes = target.length(),
+                    )
+                }
+            }
+            saveIndex(ctx, updated)
+            true
+        }.getOrDefault(false)
+    }
+
+    /** Restores a cleaned book back to its exact original imported text. */
+    fun restoreOriginalBackup(ctx: Context, id: String): Boolean {
+        val bak = origBackupFile(ctx, id)
+        if (!bak.isFile) return false
+        val restored = runCatching {
+            val arr = JSONArray(bak.readText())
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val ps = o.getJSONArray("p")
+                ReaderChapter(
+                    title = o.optString("t", "Section ${i + 1}"),
+                    paragraphs = (0 until ps.length()).map { ps.getString(it) },
+                )
+            }
+        }.getOrNull() ?: return false
+        val ok = replaceBookChapters(ctx, id, restored)
+        if (ok) bak.delete()
+        return ok
     }
 
     /** Renders page 1 of a PDF into a crisp 240x240 JPEG cover thumbnail for the NaturalReader-style Library list. */
@@ -711,7 +784,13 @@ object BookReaderStore {
                     ?: "Chapter ${chapters.size + 1}"
                 chapters += ReaderChapter(heading, paras)
             }
-            return Triple(title, author, chapters)
+            // Archive.org auto-converted EPUBs often put 1 scanned page per HTML spine file (e.g. 298 tiny "chapters").
+            // Merge page-per-spine EPUBs into ONE continuous book so reading & TTS flow seamlessly (test 449, Jarrod).
+            val totalParas = chapters.sumOf { it.paragraphs.size }
+            val merged = if (chapters.size > 40 && totalParas.toFloat() / chapters.size <= 8f) {
+                listOf(ReaderChapter(title, chapters.flatMap { it.paragraphs }))
+            } else chapters
+            return Triple(title, author, merged)
         }
     }
 
@@ -734,5 +813,170 @@ object BookReaderStore {
             return textToParagraphs(bodyText)
         }
         return out
+    }
+}
+
+// =========================================================================
+// OPEN READ — SAVED AUDIOBOOKS STORE (test 445, Jarrod)
+// =========================================================================
+data class SavedAudiobook(
+    val id: String,
+    val title: String,
+    val author: String = "",
+    val filePaths: List<String>,
+    val trackIndex: Int = 0,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val addedAt: Long = System.currentTimeMillis(),
+)
+
+object AudiobookStore {
+    val AUDIO_EXTENSIONS = setOf("m4b", "mp3", "m4a", "ogg", "opus", "wav", "flac", "aac")
+
+    private fun rootDir(ctx: Context): File = File(ctx.filesDir, "open_audiobooks").apply { mkdirs() }
+    private fun indexFile(ctx: Context): File = File(rootDir(ctx), "index.json")
+
+    @Synchronized
+    fun list(ctx: Context): List<SavedAudiobook> {
+        val f = indexFile(ctx)
+        if (!f.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(f.readText())
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val pathsArr = o.optJSONArray("filePaths") ?: JSONArray()
+                val paths = (0 until pathsArr.length()).mapNotNull { j ->
+                    pathsArr.optString(j).takeIf { it.isNotBlank() && File(it).exists() }
+                }
+                if (paths.isEmpty()) return@mapNotNull null
+                SavedAudiobook(
+                    id = o.optString("id"),
+                    title = o.optString("title", "Audiobook"),
+                    author = o.optString("author", ""),
+                    filePaths = paths,
+                    trackIndex = o.optInt("trackIndex", 0).coerceIn(0, paths.lastIndex),
+                    positionMs = o.optLong("positionMs", 0L).coerceAtLeast(0L),
+                    durationMs = o.optLong("durationMs", 0L).coerceAtLeast(0L),
+                    addedAt = o.optLong("addedAt", System.currentTimeMillis()),
+                )
+            }.sortedByDescending { it.addedAt }
+        }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    private fun writeAll(ctx: Context, items: List<SavedAudiobook>) {
+        val arr = JSONArray()
+        for (b in items) {
+            arr.put(JSONObject().apply {
+                put("id", b.id)
+                put("title", b.title)
+                put("author", b.author)
+                put("filePaths", JSONArray(b.filePaths))
+                put("trackIndex", b.trackIndex)
+                put("positionMs", b.positionMs)
+                put("durationMs", b.durationMs)
+                put("addedAt", b.addedAt)
+            })
+        }
+        indexFile(ctx).writeText(arr.toString())
+    }
+
+    fun importPath(ctx: Context, rawPath: String, titleHint: String = ""): SavedAudiobook {
+        val target = File(rawPath)
+        require(target.exists()) { "Audio file not found" }
+        val files = when {
+            target.isFile && target.extension.lowercase() in AUDIO_EXTENSIONS -> listOf(target)
+            target.isDirectory -> target.walkTopDown()
+                .filter { it.isFile && it.extension.lowercase() in AUDIO_EXTENSIONS }
+                .sortedBy { it.name.lowercase() }
+                .toList()
+            else -> emptyList()
+        }
+        require(files.isNotEmpty()) { "No playable audio files found (M4B, MP3, M4A, OGG, OPUS)" }
+
+        val paths = files.map { it.absolutePath }
+        val existing = list(ctx)
+        existing.firstOrNull { it.filePaths.firstOrNull() == paths.first() }?.let { return it }
+
+        val (metaTitle, metaAuthor, firstDur) = probeAudioMeta(files.first())
+        val fallbackName = (titleHint.ifBlank {
+            if (target.isDirectory) target.name else target.nameWithoutExtension
+        }).replace('_', ' ').trim()
+        val finalTitle = if (files.size > 1) fallbackName.ifBlank { metaTitle } else metaTitle.ifBlank { fallbackName }
+
+        val book = SavedAudiobook(
+            id = "ab_${System.currentTimeMillis()}_${(Math.random() * 10000).toInt()}",
+            title = finalTitle.ifBlank { "Audiobook" },
+            author = metaAuthor,
+            filePaths = paths,
+            durationMs = firstDur,
+        )
+        writeAll(ctx, listOf(book) + existing)
+        return book
+    }
+
+    fun importUri(ctx: Context, uri: Uri): SavedAudiobook {
+        var displayName = "audiobook.mp3"
+        runCatching {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) displayName = c.getString(0) ?: displayName
+            }
+        }
+        val id = "ab_${System.currentTimeMillis()}_${(Math.random() * 10000).toInt()}"
+        val destDir = File(rootDir(ctx), id).apply { mkdirs() }
+        val safeName = displayName.replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { "audiobook.mp3" }
+        val dest = File(destDir, safeName)
+        ctx.contentResolver.openInputStream(uri)?.use { inp ->
+            FileOutputStream(dest).use { out -> inp.copyTo(out) }
+        } ?: error("Could not read selected audio file")
+
+        val (metaTitle, metaAuthor, dur) = probeAudioMeta(dest)
+        val book = SavedAudiobook(
+            id = id,
+            title = metaTitle.ifBlank { dest.nameWithoutExtension.replace('_', ' ').trim() }.ifBlank { "Audiobook" },
+            author = metaAuthor,
+            filePaths = listOf(dest.absolutePath),
+            durationMs = dur,
+        )
+        writeAll(ctx, listOf(book) + list(ctx))
+        return book
+    }
+
+    @Synchronized
+    fun saveProgress(ctx: Context, id: String, trackIndex: Int, positionMs: Long, durationMs: Long) {
+        val all = list(ctx).map { b ->
+            if (b.id == id) b.copy(
+                trackIndex = trackIndex.coerceIn(0, b.filePaths.lastIndex),
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = if (durationMs > 0L) durationMs else b.durationMs,
+            ) else b
+        }
+        writeAll(ctx, all)
+    }
+
+    @Synchronized
+    fun delete(ctx: Context, id: String) {
+        val all = list(ctx)
+        writeAll(ctx, all.filterNot { it.id == id })
+        // Only remove copied app-private folder if we created one
+        val privDir = File(rootDir(ctx), id)
+        if (privDir.exists()) privDir.deleteRecursively()
+    }
+
+    private fun probeAudioMeta(file: File): Triple<String, String, Long> {
+        val mmr = android.media.MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(file.absolutePath)
+            val title = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim().orEmpty()
+            val author = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim().orEmpty()
+            val dur = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            Triple(title, author, dur)
+        } catch (_: Throwable) {
+            Triple("", "", 0L)
+        } finally {
+            runCatching { mmr.release() }
+        }
     }
 }

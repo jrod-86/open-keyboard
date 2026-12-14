@@ -3,6 +3,7 @@ package helium314.keyboard.music
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -32,13 +33,14 @@ data class Match(
  */
 object SongFixer {
     private const val AGENT = "OpenKeyboard-Music/1.0 ( https://github.com/jrod-86/open-keyboard )"
+    private val lock = Any()
     @Volatile private var fixes: Map<Long, SongFix>? = null
 
     private fun fixFile(ctx: Context) = File(ctx.filesDir, "music/fixes.json")
     fun artFile(ctx: Context, id: Long) = File(ctx.filesDir, "music/art/$id.jpg")
 
-    fun all(ctx: Context): Map<Long, SongFix> {
-        fixes?.let { return it }
+    fun all(ctx: Context): Map<Long, SongFix> = synchronized(lock) {
+        fixes?.let { return@synchronized it }
         val map = HashMap<Long, SongFix>()
         runCatching {
             val j = JSONObject(fixFile(ctx).readText())
@@ -47,13 +49,13 @@ object SongFixer {
                 map[k.toLong()] = SongFix(o.optString("title"), o.optString("artist"), o.optString("album"), o.optInt("year"), o.optString("art"), o.optString("genre"))
             }
         }
-        return map.also { fixes = it }
+        map.also { fixes = it }
     }
 
-    private fun write(ctx: Context, map: Map<Long, SongFix>) {
+    private fun write(ctx: Context, map: Map<Long, SongFix>) = synchronized(lock) {
         val j = JSONObject()
         map.forEach { (id, f) -> j.put(id.toString(), JSONObject().put("title", f.title).put("artist", f.artist).put("album", f.album).put("year", f.year).put("art", f.art).put("genre", f.genre)) }
-        runCatching { fixFile(ctx).apply { parentFile?.mkdirs() }.writeText(j.toString()) }
+        runCatching { WavesNet.writeTextAtomically(fixFile(ctx), j.toString()) }
         fixes = map
     }
 
@@ -129,12 +131,16 @@ object SongFixer {
             if (wait > 0) delay(wait)
             lastCall = System.currentTimeMillis()
             val (code, text) = withContext(Dispatchers.IO) {
-                runCatching {
+                try {
                     val c = URL(url).openConnection() as HttpURLConnection
                     c.connectTimeout = 10_000; c.readTimeout = 15_000
                     c.setRequestProperty("User-Agent", AGENT); c.setRequestProperty("Accept", "application/json")
-                    try { c.responseCode.let { it to (if (it == 200) c.inputStream.bufferedReader().readText() else null) } } finally { c.disconnect() }
-                }.getOrElse { -1 to null }
+                    try {
+                        val rc = c.responseCode
+                        val body = if (rc == 200) c.inputStream.use { WavesNet.readBoundedText(it, 2 * 1024 * 1024) } else null
+                        rc to body
+                    } finally { c.disconnect() }
+                } catch (ce: CancellationException) { throw ce } catch (_: Throwable) { -1 to null }
             }
             if (code == 200 && text != null) return text
             if (code in 400..499 && code != 429) break // a real "no", trying again won't help
@@ -196,7 +202,7 @@ object SongFixer {
                 // Job 9c: redirect validation + 15 MiB size cap now live in WavesHttp.
                 val c = WavesHttp.openFollowRedirects(
                     "https://coverartarchive.org/release-group/$groupId/front-250", AGENT, 10_000, 15_000)
-                try { WavesHttp.readBounded(c.inputStream, 15L * 1024 * 1024) } finally { c.disconnect() }
+                try { c.inputStream.use { WavesHttp.readBounded(it, 15L * 1024 * 1024) } } finally { c.disconnect() }
             }.getOrNull() ?: return@withContext null
             f.parentFile?.mkdirs(); f.writeBytes(bytes)
         }
@@ -268,11 +274,11 @@ object SongFixer {
             m.groupId.takeIf { it.isNotBlank() }?.let { "https://coverartarchive.org/release-group/$it/front-500" },
         )
         for (u in urls) {
-            val bytes = runCatching {
+            val bytes = try {
                 // Job 9c: redirect validation + 15 MiB size cap now live in WavesHttp.
                 val c = WavesHttp.openFollowRedirects(u, AGENT, 10_000, 20_000)
-                try { WavesHttp.readBounded(c.inputStream, 15L * 1024 * 1024) } finally { c.disconnect() }
-            }.getOrNull() ?: continue
+                try { c.inputStream.use { WavesHttp.readBounded(it, 15L * 1024 * 1024) } } finally { c.disconnect() }
+            } catch (ce: CancellationException) { throw ce } catch (_: Throwable) { continue }
             val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
             if (o.outWidth > 0) {
@@ -289,21 +295,34 @@ object SongFixer {
     fun ownCover(ctx: Context, id: Long, uri: android.net.Uri): String? = runCatching {
         val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
         ctx.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         var sample = 1
         while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 800) sample *= 2 // big phone photos: decode smaller
         val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
         val src = ctx.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, opts) } ?: return null
-        val side = minOf(src.width, src.height)
-        val sq = android.graphics.Bitmap.createBitmap(src, (src.width - side) / 2, (src.height - side) / 2, side, side)
-        val out = if (side > 800) android.graphics.Bitmap.createScaledBitmap(sq, 800, 800, true) else sq
-        val dest = artFile(ctx, id).apply { parentFile?.mkdirs() }
-        dest.outputStream().use { out.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
-        dest.absolutePath
+        var sq: android.graphics.Bitmap? = null
+        var out: android.graphics.Bitmap? = null
+        try {
+            val side = minOf(src.width, src.height)
+            sq = android.graphics.Bitmap.createBitmap(src, (src.width - side) / 2, (src.height - side) / 2, side, side)
+            out = if (side > 800) android.graphics.Bitmap.createScaledBitmap(sq, 800, 800, true) else sq
+            val dest = artFile(ctx, id).apply { parentFile?.mkdirs() }
+            dest.outputStream().use { out.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
+            dest.absolutePath
+        } finally {
+            // recycle each bitmap exactly once (out === sq when no scaling is needed)
+            runCatching { if (src !== sq && src !== out) src.recycle() }
+            val last = out ?: sq
+            runCatching { last?.recycle() }
+            runCatching { if (sq != null && sq !== last) sq.recycle() }
+            runCatching { if (out != null && out !== last) out.recycle() }
+        }
     }.getOrNull()
 
     fun keepCover(ctx: Context, id: Long, partPath: String): String {
         val dest = artFile(ctx, id)
-        File(partPath).renameTo(dest)
+        val part = File(partPath)
+        if (part.exists()) WavesNet.replaceFileSafely(part, dest)
         return dest.absolutePath
     }
 }

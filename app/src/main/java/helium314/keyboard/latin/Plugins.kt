@@ -41,7 +41,7 @@ object Plugins {
      * leaves the app drawer and the top bar, and none of its code or models load.
      */
     val apps = listOf(
-        Plugin("app_chat", "💬 Chat", "Chat for fun with an AI that lives on your phone"),
+        Plugin("app_chat", "💬 Open Chat", "Chat for fun with an AI that lives on your phone"),
         Plugin("app_tts", "🔊 TTS", "Read text out loud and make your own voices"),
         Plugin("app_reader", "📖 Open Read", "Offline book & text reader with 27 Kokoro voices"),
         Plugin("app_image", "🖼️ Local Image", "Make pictures on your phone"),
@@ -49,6 +49,8 @@ object Plugins {
         Plugin("app_fancy_text", "𝓕 Fancy text", "Type in 50 fancy letter styles"),
         Plugin("app_music", "🎵 Open Waves", "Music player for the songs on your phone"),
         Plugin("app_converter", "🔄 Converter", "Change documents into other types, like Word to PDF (offline)"),
+        Plugin("app_torrent", "🧲 Open Torrent", "BitTorrent search & downloader with VPN-only, power saver & custom sources"),
+        Plugin("app_search", "🔍 Open Search", "Offline knowledge search engine (.zim libraries + BrightKB bridge) with Open Read handoff"),
     )
 
     private var prefs: SharedPreferences? = null

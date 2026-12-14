@@ -54,7 +54,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -64,6 +68,7 @@ import java.io.File
 import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Open Waves test 371 (Jarrod): Free open-source Audiobooks tab powered by LibriVox (20,000+ public-domain
@@ -93,8 +98,8 @@ object AudiobookStore {
     val saved = mutableStateListOf<Audiobook>()
     val downloadProgress = mutableStateMapOf<String, Float>()
     @Volatile private var loadedSaved = false
-    private val listCache = HashMap<String, List<Audiobook>>()
-    private val chapterCache = HashMap<String, List<BookChapter>>()
+    private val listCache = ConcurrentHashMap<String, List<Audiobook>>()
+    private val chapterCache = ConcurrentHashMap<String, List<BookChapter>>()
 
     val presets = listOf(
         "SAVED" to "📚 My Books",
@@ -150,7 +155,7 @@ object AudiobookStore {
                     put("numSections", b.numSections); put("description", b.description)
                 })
             }
-            savedFile(ctx).apply { parentFile?.mkdirs() }.writeText(arr.toString())
+            WavesNet.writeTextAtomically(savedFile(ctx), arr.toString())
         }
     }
 
@@ -202,36 +207,52 @@ object AudiobookStore {
         val target = File(dir, "$key.mp3")
         val part = File(dir, "$key.part")
         withContext(Dispatchers.Main) { downloadProgress[key] = 0f }
+        var conn: HttpURLConnection? = null
         try {
-            val conn = openFollowRedirects(ch.audioUrl, 15_000, 30_000)
-            val total = conn.contentLengthLong
-            var done = 0L; var lastUi = 0L
-            conn.inputStream.use { inp ->
-                part.outputStream().use { out ->
-                    val buf = ByteArray(1 shl 15)
-                    while (true) {
-                        val n = inp.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastUi > 150) {
-                            lastUi = now
-                            val p = if (total > 0) (done.toFloat() / total).coerceIn(0f, 0.99f) else 0.5f
-                            withContext(Dispatchers.Main) { downloadProgress[key] = p }
+            conn = WavesNet.openFollowingRedirects(ch.audioUrl, 15_000, 30_000)
+            val c = conn
+            // If this download's coroutine is cancelled, make sure the socket is dropped too.
+            val reg = coroutineContext[Job]?.invokeOnCompletion { runCatching { c.disconnect() } }
+            try {
+                val total = c.contentLengthLong
+                var done = 0L; var lastUi = 0L
+                c.inputStream.use { inp ->
+                    part.outputStream().use { out ->
+                        val buf = ByteArray(1 shl 15)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUi > 150) {
+                                lastUi = now
+                                val p = if (total > 0) (done.toFloat() / total).coerceIn(0f, 0.99f) else 0.5f
+                                withContext(Dispatchers.Main) { downloadProgress[key] = p }
+                            }
                         }
                     }
                 }
+                if (total > 0L && done < total) throw IllegalStateException("Download truncated ($done / $total bytes)")
+                if (!WavesNet.replaceFileSafely(part, target)) throw IllegalStateException("Could not save chapter")
+                Result.success(target)
+            } finally {
+                reg?.dispose()
             }
-            conn.disconnect()
-            if (target.exists()) target.delete()
-            if (!part.renameTo(target)) throw IllegalStateException("Could not save chapter")
-            withContext(Dispatchers.Main) { downloadProgress.remove(key) }
-            Result.success(target)
+        } catch (ce: CancellationException) {
+            runCatching { part.delete() }
+            throw ce
         } catch (e: Throwable) {
-            part.delete()
-            withContext(Dispatchers.Main) { downloadProgress.remove(key) }
+            runCatching { part.delete() }
+            // A cancel() while blocked in read() surfaces as a SocketException; if the
+            // coroutine was actually cancelled, propagate CancellationException cleanly.
+            coroutineContext.ensureActive()
             Result.failure(e)
+        } finally {
+            runCatching { conn?.disconnect() }
+            // Always clear the spinner, even when cancelled (NonCancellable survives cancellation).
+            withContext(NonCancellable + Dispatchers.Main) { downloadProgress.remove(key) }
         }
     }
 
@@ -368,6 +389,12 @@ object AudiobookStore {
     /** Job 9c: text responses (LibriVox JSON, RSS feeds) are capped at 10 MiB via WavesHttp.httpGetText. */
     private fun httpGet(rawUrl: String): String =
         WavesHttp.httpGetText(rawUrl, NET_AGENT) ?: throw IllegalStateException("Empty response")
+
+    // Slice 2 keeps member handles on the store (referenced by OpenWavesNetworkStemsHardeningTest);
+    // the canonical implementations live in WavesHttp.kt (Round 5 Part 2 consolidation).
+    internal fun stripHtml(s: String): String = helium314.keyboard.music.stripHtml(s)
+
+    internal fun parseDurationMs(raw: String): Long = helium314.keyboard.music.parseDurationMs(raw)
 }
 
 @Composable

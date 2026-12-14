@@ -62,7 +62,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -72,6 +76,7 @@ import java.io.File
 import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Open Waves test 370 (Jarrod): Free, open-RSS Podcasts tab.
@@ -104,8 +109,8 @@ object PodcastStore {
     val subscriptions = mutableStateListOf<PodcastShow>()
     val downloadProgress = mutableStateMapOf<String, Float>()
     @Volatile private var loadedSubs = false
-    private val chartCache = HashMap<String, List<PodcastShow>>()
-    private val episodeCache = HashMap<String, List<PodcastEpisode>>()
+    private val chartCache = ConcurrentHashMap<String, List<PodcastShow>>()
+    private val episodeCache = ConcurrentHashMap<String, List<PodcastEpisode>>()
     private val artCache = object : android.util.LruCache<String, Bitmap>(64) {}
 
     private fun subsFile(ctx: Context) = File(ctx.filesDir, "music/podcasts_subs.json")
@@ -148,7 +153,7 @@ object PodcastStore {
                     put("feedUrl", s.feedUrl); put("artworkUrl", s.artworkUrl); put("description", s.description)
                 })
             }
-            subsFile(ctx).apply { parentFile?.mkdirs() }.writeText(arr.toString())
+            WavesNet.writeTextAtomically(subsFile(ctx), arr.toString())
         }
     }
 
@@ -192,37 +197,53 @@ object PodcastStore {
         val target = File(dir, "${ep.id}.audio")
         val part = File(dir, "${ep.id}.part")
         withContext(Dispatchers.Main) { downloadProgress[ep.id] = 0f }
+        var conn: HttpURLConnection? = null
         try {
-            val conn = openFollowRedirects(ep.audioUrl, 15_000, 30_000)
-            val total = conn.contentLengthLong
-            var done = 0L
-            var lastUi = 0L
-            conn.inputStream.use { inp ->
-                part.outputStream().use { out ->
-                    val buf = ByteArray(1 shl 15)
-                    while (true) {
-                        val n = inp.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastUi > 150) {
-                            lastUi = now
-                            val p = if (total > 0) (done.toFloat() / total).coerceIn(0f, 0.99f) else 0.5f
-                            withContext(Dispatchers.Main) { downloadProgress[ep.id] = p }
+            conn = WavesNet.openFollowingRedirects(ep.audioUrl, 15_000, 30_000)
+            val c = conn
+            // If this download's coroutine is cancelled, make sure the socket is dropped too.
+            val reg = coroutineContext[Job]?.invokeOnCompletion { runCatching { c.disconnect() } }
+            try {
+                val total = c.contentLengthLong
+                var done = 0L
+                var lastUi = 0L
+                c.inputStream.use { inp ->
+                    part.outputStream().use { out ->
+                        val buf = ByteArray(1 shl 15)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUi > 150) {
+                                lastUi = now
+                                val p = if (total > 0) (done.toFloat() / total).coerceIn(0f, 0.99f) else 0.5f
+                                withContext(Dispatchers.Main) { downloadProgress[ep.id] = p }
+                            }
                         }
                     }
                 }
+                if (total > 0L && done < total) throw IllegalStateException("Download truncated ($done / $total bytes)")
+                if (!WavesNet.replaceFileSafely(part, target)) throw IllegalStateException("Could not save episode")
+                Result.success(target)
+            } finally {
+                reg?.dispose()
             }
-            conn.disconnect()
-            if (target.exists()) target.delete()
-            if (!part.renameTo(target)) throw IllegalStateException("Could not save episode")
-            withContext(Dispatchers.Main) { downloadProgress.remove(ep.id) }
-            Result.success(target)
+        } catch (ce: CancellationException) {
+            runCatching { part.delete() }
+            throw ce
         } catch (e: Throwable) {
-            part.delete()
-            withContext(Dispatchers.Main) { downloadProgress.remove(ep.id) }
+            runCatching { part.delete() }
+            // A cancel() while blocked in read() surfaces as a SocketException; if the
+            // coroutine was actually cancelled, propagate CancellationException cleanly.
+            coroutineContext.ensureActive()
             Result.failure(e)
+        } finally {
+            runCatching { conn?.disconnect() }
+            // Always clear the spinner, even when cancelled (NonCancellable survives cancellation).
+            withContext(NonCancellable + Dispatchers.Main) { downloadProgress.remove(ep.id) }
         }
     }
 
@@ -382,9 +403,8 @@ object PodcastStore {
         if (url.isBlank()) return@withContext null
         artCache.get(url)?.let { return@withContext it }
         runCatching {
-            val conn = openFollowRedirects(url, 8_000, 10_000)
-            val bytes = conn.inputStream.use { it.readBytes() }
-            conn.disconnect()
+            val conn = WavesNet.openFollowingRedirects(url, 8_000, 10_000)
+            val bytes = try { conn.inputStream.use { WavesNet.readBoundedBytes(it, 4 * 1024 * 1024) } } finally { conn.disconnect() }
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             val maxDim = maxOf(opts.outWidth, opts.outHeight)
@@ -395,6 +415,10 @@ object PodcastStore {
     }
 
     private fun readText(p: XmlPullParser): String = runCatching { p.nextText().trim() }.getOrDefault("")
+
+    // Slice 2 keeps a member handle on the store (referenced by OpenWavesNetworkStemsHardeningTest);
+    // the canonical implementation lives in WavesHttp.kt (Round 5 Part 2 consolidation).
+    internal fun stripHtml(s: String): String = helium314.keyboard.music.stripHtml(s)
 
     private fun tidyDate(raw: String): String {
         // "Thu, 26 Nov 2026 05:00:00 +0000" -> "26 Nov 2026"
@@ -410,6 +434,10 @@ object PodcastStore {
     /** Job 9c: text responses (iTunes JSON, RSS feeds) are capped at 10 MiB via WavesHttp.httpGetText. */
     private fun httpGet(rawUrl: String): String =
         WavesHttp.httpGetText(rawUrl, NET_AGENT) ?: throw IllegalStateException("Empty response")
+
+    // Slice 2 keeps a member handle on the store (referenced by OpenWavesNetworkStemsHardeningTest);
+    // the canonical implementation lives in WavesHttp.kt (Round 5 Part 2 consolidation).
+    internal fun parseDurationMs(raw: String): Long = helium314.keyboard.music.parseDurationMs(raw)
 }
 
 @Composable

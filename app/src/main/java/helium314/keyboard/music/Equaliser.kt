@@ -68,9 +68,19 @@ import kotlin.math.tanh
 /** One equaliser setting: 10 band gains in dB, bass boost 0..1, stereo width 0..2 (1 = normal). */
 data class EqSet(val on: Boolean = false, val gains: List<Float> = List(10) { 0f }, val bass: Float = 0f, val width: Float = 1f, val preset: String = "Flat") {
     fun json() = JSONObject().put("on", on).put("g", JSONArray(gains.map { it.toDouble() })).put("b", bass.toDouble()).put("w", width.toDouble()).put("p", preset)
+    /** test 462: clamp everything to ranges the audio chain and the curve can safely handle (padded/trimmed to 10 bands). */
+    fun sanitized(): EqSet {
+        val g = List(10) { i ->
+            val v = gains.getOrElse(i) { 0f }
+            if (!v.isFinite()) 0f else v.coerceIn(-12f, 12f)
+        }
+        val b = if (bass.isFinite()) bass.coerceIn(0f, 1f) else 0f
+        val w = if (width.isFinite()) width.coerceIn(0f, 2f) else 1f
+        return EqSet(on, g, b, w, preset)
+    }
     companion object {
         fun from(o: JSONObject) = EqSet(o.optBoolean("on"), o.optJSONArray("g")?.let { a -> List(10) { a.optDouble(it, 0.0).toFloat() } } ?: List(10) { 0f },
-            o.optDouble("b", 0.0).toFloat(), o.optDouble("w", 1.0).toFloat(), o.optString("p", "Flat"))
+            o.optDouble("b", 0.0).toFloat(), o.optDouble("w", 1.0).toFloat(), o.optString("p", "Flat")).sanitized()
     }
 }
 
@@ -161,9 +171,10 @@ object Eq {
     }
 
     @Synchronized fun set(s: EqSet, ctx: Context?) {
-        state.value = s; live = s; version++
+        val safe = s.sanitized() // test 462: clamp everything before it reaches the audio thread or the screen
+        state.value = safe; live = safe; version++
         if (ctx != null) {
-            val o = all(ctx); o.put(if (perDevice.value) key else "all", s.json())
+            val o = all(ctx); o.put(if (perDevice.value) key else "all", safe.json())
             prefs(ctx).edit().putString("eq_profiles", o.toString()).apply()
         }
     }
@@ -198,9 +209,13 @@ object Eq {
             val cr = cos(w); val ci = -sin(w); val c2r = cos(2 * w); val c2i = -sin(2 * w)
             val nr = b0 + b1 * cr + b2 * c2r; val ni = b1 * ci + b2 * c2i
             val dr = 1 + a1 * cr + a2 * c2r; val di = a1 * ci + a2 * c2i
-            db += 10 * log10((nr * nr + ni * ni) / (dr * dr + di * di))
+            // test 462: never divide by zero — the curve must stay finite for Canvas Path.lineTo
+            val num = (nr * nr + ni * ni).coerceAtLeast(1e-12)
+            val den = (dr * dr + di * di).coerceAtLeast(1e-12)
+            db += 10 * log10(num / den)
         }
-        return (db + EqProcessor.preampDb(s)).toFloat()
+        val result = (db + EqProcessor.preampDb(s)).toFloat()
+        return if (result.isFinite()) result else 0f
     }
 }
 
@@ -213,14 +228,27 @@ class EqProcessor : BaseAudioProcessor() {
     private var pre = 1.0
     private var width = 1f
     private var on = false
+    /** test 462: pre-allocated on configure and reused every buffer — zero per-buffer heap allocations on the audio thread. */
+    private var samples = DoubleArray(2)
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) return AudioProcessor.AudioFormat.NOT_SET
+        // test 462: reject anything the filters can't work with
+        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT || inputAudioFormat.sampleRate <= 0 || inputAudioFormat.channelCount <= 0) return AudioProcessor.AudioFormat.NOT_SET
         rate = inputAudioFormat.sampleRate; ch = inputAudioFormat.channelCount; ver = -1
+        samples = DoubleArray(ch)
         return inputAudioFormat
     }
 
     override fun onFlush() { ver = -1 }
+
+    override fun onReset() {
+        // test 462: a clean slate so a reconfigured pipeline never reuses stale filter state
+        ver = -1
+        coefs = emptyList()
+        z = Array(2) { DoubleArray(0) }
+        gain = 1.0
+        on = false
+    }
 
     private fun refresh() {
         val s = Eq.live
@@ -237,6 +265,8 @@ class EqProcessor : BaseAudioProcessor() {
     override fun queueInput(inputBuffer: ByteBuffer) {
         val n = inputBuffer.remaining()
         if (n == 0) return
+        // test 462: never process with a broken format
+        if (ch <= 0 || rate <= 0) return
         val out = replaceOutputBuffer(n)
         if (ver != Eq.version) refresh()
         val duckTo = Eq.duck.toDouble().coerceIn(0.0, 1.0)
@@ -245,7 +275,7 @@ class EqProcessor : BaseAudioProcessor() {
         val frames = n / (2 * ch)
         val cs = if (on) coefs else emptyList()
         val p = if (on) pre else 1.0
-        val samples = DoubleArray(ch)
+        // test 462: reuse the pre-allocated scratch buffer — zero per-buffer heap allocations on the audio thread
         val glide = 1.0 / (rate * 0.25) // about a quarter second to duck or come back
         for (f in 0 until frames) {
             for (c in 0 until ch) {

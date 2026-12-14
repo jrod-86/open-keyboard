@@ -8,4 +8,7 @@
     <cache-path name="tts" path="tts/" />
     <!-- Converter (test 233) on Android 9: finished files -->
     <external-files-path name="converted" path="Download/Converted/" />
+    <!-- Open Torrent downloads (test 450) -->
+    <external-files-path name="open_torrent_ext" path="Download/OpenTorrent/" />
+    <external-path name="open_torrent_pub" path="Download/OpenTorrent/" />
 </paths>

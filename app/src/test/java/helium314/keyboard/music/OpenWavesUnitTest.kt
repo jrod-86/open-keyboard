@@ -181,11 +181,11 @@ class OpenWavesUnitTest {
         val gain = Leveler.tags(listOf(Metadata(VorbisComment("REPLAYGAIN_TRACK_GAIN", "-3,5 dB"))))
         assertEquals(-3.5f, gain.track!!)
         assertNull(gain.album)
-        // tag KEY case is handled (k.uppercase()); the dB suffix removal is case-sensitive, so "DB" is not stripped
+        // tag KEY case is handled (k.uppercase())
         val upperKey = Leveler.tags(listOf(Metadata(VorbisComment("replaygain_track_gain", "-6 dB"))))
         assertEquals(-6f, upperKey.track!!)
         val dbSuffix = Leveler.tags(listOf(Metadata(VorbisComment("REPLAYGAIN_TRACK_GAIN", "-3.5 DB"))))
-        assertNull(dbSuffix.track)
+        assertEquals(-3.5f, dbSuffix.track!!) // test 462: dB suffix stripped case-insensitively
         val garbage = Leveler.tags(listOf(Metadata(VorbisComment("REPLAYGAIN_TRACK_GAIN", "loud"))))
         assertNull(garbage.track)
         val r128 = Leveler.tags(listOf(Metadata(VorbisComment("R128_TRACK_GAIN", "256"))))
