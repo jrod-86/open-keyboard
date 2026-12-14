@@ -27,3 +27,11 @@
 1. **Your Open Read security foundation was already strong:** No WebView, `FLAG_IMMUTABLE` on all `ReaderPlaybackService` PendingIntents, `exported="false"`, isolated `:tts` process, and in-memory zip reads (making zip-slip impossible by construction).
 2. **Pin security properties of libraries with a regression test:** Jsoup 1.21.2 doesn't expand XML external entities by default, and now `BookReaderStoreHardeningTest` will scream immediately if a future dependency upgrade ever changes that.
 3. **Make internal cap parameters default-valued:** Passing `maxEntryBytes: Long = MAX_DOCX_ENTRY_BYTES` lets unit tests verify zip-bomb rejection in milliseconds with 1 KB payloads instead of allocating 64+ MiB in RAM.
+
+---
+
+## Round 5 — Part 2 Refactor Pass (2026-12-14)
+- **What was tidied:** Extracted `internal fun withEllipsis(text: String, maxLen: Int): String` in `app/src/main/java/helium314/keyboard/tts/BookReaderStore.kt`, deduplicating the ellipsis-at-max-length check shared by bookmark snippet generation (80 chars) and pasted-text auto-title generation (48 chars) while preserving each caller's own `trim`/`take` order and `"Pasted text"` fallback. Added 1 unit test (`withEllipsisAppendsEllipsisOnlyAtExactMaxLen`) in `BookReaderStoreTest.kt`; all 30/30 Open Read tests passed before and after.
+- **Lessons for Jarrod:**
+  1. **Respect subtle call-site differences:** One call site trimmed before taking 80 chars and the other took 48 chars before trimming; keeping the helper focused on the shared ellipsis check preserved exact behaviour in both places.
+  2. **Document boundary rules with a test:** A tiny unit test now pins that `"…"` is added only when text hits the exact limit (not one character below), so future edits can't silently shift it.
