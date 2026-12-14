@@ -76,6 +76,17 @@ internal fun readBounded(input: java.io.InputStream, maxBytes: Int): ByteArray {
     return out.toByteArray()
 }
 
+/**
+ * Writes [bytes] to [dest] via a temp file ([dest] plus [suffix]) and renames it into place,
+ * so a half-written file is never seen. Creates [dest]'s parent directories first.
+ */
+internal fun writeAtomically(dest: File, bytes: ByteArray, suffix: String) {
+    dest.parentFile?.mkdirs()
+    val part = File(dest.path + suffix)
+    part.writeBytes(bytes)
+    part.renameTo(dest)
+}
+
 /** Talks to the KLIPY GIF API (https://docs.klipy.com). Only used when the user turns GIFs on. */
 object Klipy {
     private const val BASE = "https://api.klipy.com/api/v1/"
@@ -210,8 +221,7 @@ object MediaSender {
                 io.execute {
                     val ok = runCatching {
                         val bytes = Klipy.download(cachedUrl)
-                        alt!!.parentFile?.mkdirs()
-                        val part = File(alt.path + ".part" + Thread.currentThread().id); part.writeBytes(bytes); part.renameTo(alt)
+                        writeAtomically(alt!!, bytes, ".part" + Thread.currentThread().id)
                     }.isSuccess
                     main.post {
                         if (ok && alt!!.isFile) commit(ime, alt, "image/gif", "Sticker", null)
@@ -244,8 +254,7 @@ object MediaSender {
                 runCatching {
                     if (!alt.isFile) {
                         val bytes = Klipy.download(url)
-                        alt.parentFile?.mkdirs()
-                        val part = File(alt.path + ".pre"); part.writeBytes(bytes); part.renameTo(alt)
+                        writeAtomically(alt, bytes, ".pre")
                     }
                 }
                 prefetching.remove(alt.path)
