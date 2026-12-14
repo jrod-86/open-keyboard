@@ -4,7 +4,6 @@ package helium314.keyboard.latin
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
 import android.view.LayoutInflater
@@ -28,7 +27,7 @@ import kotlinx.coroutines.withContext
  * on the phone with the Writing help model. Three ways in:
  * - Talk box ([AiWriterActivity]): say or type the request, check the result, tap Insert.
  * - Writer mode: while it's on, the text in the message box is the request and Enter swaps it for the message.
- * - Just ask: say "write a … message" while voice typing, or type /write and the request.
+ * - Just ask: type /write and the request.
  */
 object AiWriter {
     private const val TAG = "AiWriter"
@@ -283,36 +282,6 @@ object AiWriter {
             showIndicators()
         }
         return binding.root
-    }
-
-    // ---------------- just ask ----------------
-
-    private val things = "message|messages|text|note|email|e-mail|reply|response|poem|post|caption|card|letter|speech|story|toast|wish|wishes|" +
-        "apology|invite|invitation|bio|joke|song|tweet|review|thank you|thank-you|greeting|quote|description|paragraph|list|limerick|rhyme"
-    internal val voiceAsk = Regex("^(?:hey keyboard[,.]?\\s+|keyboard[,.]?\\s+)?(?:can you |could you |please )?(?:write|draft|compose)\\s+(?:me\\s+|us\\s+)?" +
-        "(?:a|an|some|the)\\b.*\\b(?:$things)\\b.*", RegexOption.IGNORE_CASE)
-
-    /**
-     * A sentence said while voice typing. If it asks for something to be written
-     * ("write a happy birthday message to my wife"), the AI writes it in and this returns true.
-     */
-    fun fromVoice(service: InputMethodService, sentence: String): Boolean {
-        val ime = service as? LatinIME ?: return false
-        if (!Plugins.isOn(ime, "writing") || !helium314.keyboard.voice.VoiceCommands.isOn("vc_write") || !WritingTools.anyDownloaded(ime)) return false
-        // the talk box and writer mode take the words as they are
-        if (ime.currentInputEditorInfo?.packageName == ime.packageName || writerActive(ime)) return false
-        val request = sentence.trim()
-        if (!voiceAsk.matches(request)) return false
-        Log.i(TAG, "voice request for the AI writer")
-        launch(ime, request) { result ->
-            val ic = ime.currentInputConnection ?: return@launch
-            val before = ic.getTextBeforeCursor(1, 0)
-            val lead = if (!before.isNullOrEmpty() && !before[0].isWhitespace()) " " else ""
-            ic.commitText(lead + result, 1)
-            WritingTools.rememberForUndo("", lead + result)
-            resync(ime)
-        }
-        return true
     }
 
     /** "/write …": the command is swapped for the written text. */
