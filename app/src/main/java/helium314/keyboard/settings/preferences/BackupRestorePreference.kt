@@ -7,6 +7,7 @@ import android.os.Looper
 import android.widget.Toast
 import androidx.activity.compose.ManagedActivityResultLauncher
 import androidx.activity.result.ActivityResult
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -64,8 +65,10 @@ fun BackupRestorePreference(setting: Setting) {
     var askBackupPassword by rememberSaveable { mutableStateOf(false) }
     var lockedRestore by rememberSaveable { mutableStateOf<String?>(null) }
     val restoreLauncher = restoreLauncher(onLocked = { lockedRestore = it.toString() }) { error = it }
-    Preference(name = setting.title, onClick = { showDialog = true })
-    WeeklyBackupPreference()
+    Column {
+        Preference(name = setting.title, onClick = { showDialog = true })
+        WeeklyBackupPreference()
+    }
     if (askBackupPassword) PasswordDialog(
         title = "Lock your backup",
         text = "Pick a password. The backup is locked with it, and you'll need it to restore. Nobody else can open the file, " +
