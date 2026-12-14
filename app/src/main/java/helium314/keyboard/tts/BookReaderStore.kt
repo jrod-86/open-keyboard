@@ -159,7 +159,7 @@ object BookReaderStore {
             saveBookmarks(ctx, bookId, cur.filter { it.id != existing.id })
             false
         } else {
-            val snippet = text.trim().take(80).let { if (it.length == 80) "$it…" else it }
+            val snippet = text.trim().take(80).let { withEllipsis(it, 80) }
             val bm = ReaderBookmark("${chapterIndex}_${paragraphIndex}_${System.currentTimeMillis()}", chapterIndex, paragraphIndex, snippet)
             saveBookmarks(ctx, bookId, cur + bm)
             true
@@ -197,6 +197,9 @@ object BookReaderStore {
     private fun formatDate(ms: Long): String = runCatching {
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(if (ms > 0L) ms else System.currentTimeMillis()))
     }.getOrDefault("")
+
+    /** Truncates [text] to [maxLen] chars, appending an ellipsis (…) only when it exactly fills [maxLen]. */
+    internal fun withEllipsis(text: String, maxLen: Int): String = if (text.length == maxLen) "$text…" else text
 
     private fun saveIndex(ctx: Context, books: List<ReaderBook>) {
         val arr = JSONArray()
@@ -461,7 +464,7 @@ object BookReaderStore {
     fun fromPastedText(ctx: Context, title: String, text: String): ReaderBook {
         val paras = textToParagraphs(text)
         val autoTitle = title.trim().ifBlank {
-            paras.firstOrNull()?.take(48)?.trim()?.let { if (it.length == 48) "$it…" else it } ?: "Pasted text"
+            paras.firstOrNull()?.take(48)?.trim()?.let { withEllipsis(it, 48) } ?: "Pasted text"
         }
         return addBook(ctx, autoTitle, "", listOf(ReaderChapter(autoTitle, paras)))
     }

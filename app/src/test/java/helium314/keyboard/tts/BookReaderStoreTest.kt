@@ -495,4 +495,15 @@ class BookReaderStoreTest {
         assertEquals("2 KB", ReaderBook(id = "x", title = "t", sizeBytes = 0, totalWords = 300).sizeLabel())
         assertEquals("1 KB", ReaderBook(id = "x", title = "t", sizeBytes = 0, totalWords = 0).sizeLabel())
     }
+
+    // ---------- 19. withEllipsis helper (Part 2 refactor) ----------
+
+    @Test
+    fun withEllipsisAppendsEllipsisOnlyAtExactMaxLen() {
+        assertEquals("abc", BookReaderStore.withEllipsis("abc", 80))      // shorter than max: unchanged
+        assertEquals("abc\u2026", BookReaderStore.withEllipsis("abc", 3)) // exactly max: ellipsis appended
+        assertEquals("", BookReaderStore.withEllipsis("", 80))            // empty below max: unchanged
+        assertEquals("\u2026", BookReaderStore.withEllipsis("", 0))       // empty at max 0: ellipsis only
+        assertEquals("abcd", BookReaderStore.withEllipsis("abcd", 3))     // longer than max: unchanged (callers take() first)
+    }
 }
