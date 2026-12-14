@@ -180,11 +180,12 @@ class BeatClock { var ms by mutableLongStateOf(0L) }
 @Composable
 fun rememberBeatClock(ui: PlayerUi, running: Boolean): BeatClock {
     val clock = remember { BeatClock() }
-    // test 317: cap beat animations at ~30 fps instead of 120 fps withFrameNanos to keep the phone cool
-    LaunchedEffect(running) {
-        while (running) {
+    val visible = MusicState.visibleState.value
+    // test 317 / 438: cap beat animations at 25 fps and pause completely when screen off / backgrounded
+    LaunchedEffect(running, visible) {
+        while (running && visible) {
             clock.ms = ui.now()
-            kotlinx.coroutines.delay(33)
+            kotlinx.coroutines.delay(40)
         }
     }
     return clock

@@ -77,6 +77,7 @@ object TagEdit {
     /** set by the activity: reload the library */
     var afterSave: (() -> Unit)? = null
     private var waiting: Pair<Song, Map<FieldKey, String>>? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val FIELDS = listOf(
         FieldKey.TITLE to "Song name", FieldKey.ARTIST to "Artist", FieldKey.ALBUM to "Album", FieldKey.ALBUM_ARTIST to "Album artist",
@@ -109,7 +110,7 @@ object TagEdit {
 
     private fun writeInBackground(ctx: Context, s: Song, values: Map<FieldKey, String>) {
         val app = ctx.applicationContext
-        CoroutineScope(Dispatchers.IO).launch {
+        scope.launch {
             val err = runCatching { write(app, s, values) }.exceptionOrNull()
             if (err == null) {
                 // the phone re-reads the file in a while: show the new info straight away
@@ -289,8 +290,10 @@ object Announcer {
     fun style(ctx: Context) = prefs(ctx).getInt("ann_style", 0)
     /** test 330 (Jarrod): 0 = Short (~6-8 s), 1 = Medium (~12-15 s), 2 = Long (~18-22 s) */
     fun length(ctx: Context) = prefs(ctx).getInt("ann_len", 1).coerceIn(0, 2)
-    /** test 355 (Jarrod): 0 = Savannah (Zonos · richest), 1 = Heart (Kokoro · low battery) */
-    fun voiceEngine(ctx: Context) = prefs(ctx).getInt("ann_voice_eng", 0).coerceIn(0, 1)
+    /** test 355 / 454 (Jarrod): 0 = Savannah (Zonos · richest), 1 = Heart (Kokoro · low battery), 2 = Supertonic 3 (fast 44.1 kHz studio) */
+    fun voiceEngine(ctx: Context) = prefs(ctx).getInt("ann_voice_eng", 0).coerceIn(0, 2)
+    /** test 454 (Jarrod): chosen Supertonic 3 DJ voice id */
+    fun supertonicVoiceId(ctx: Context) = prefs(ctx).getString("ann_supertonic_voice", "f1") ?: "f1"
     /** test 341 (Jarrod): battery warning dialog when enabling DJ in Settings (dismissible with "Don't show again") */
     fun showBatteryWarn(ctx: Context) = !prefs(ctx).getBoolean("ann_no_batt_warn", false)
     fun hideBatteryWarn(ctx: Context) { prefs(ctx).edit().putBoolean("ann_no_batt_warn", true).apply() }
@@ -316,6 +319,7 @@ object Announcer {
                     ttsLock.withLock {
                         runCatching { helium314.keyboard.tts.ZonosTts.stop() }
                         runCatching { helium314.keyboard.tts.KokoroTts.release() }
+                        runCatching { helium314.keyboard.tts.SupertonicTts.release() }
                     }
                 }
             }
@@ -326,6 +330,7 @@ object Announcer {
                     ttsLock.withLock {
                         runCatching { helium314.keyboard.tts.ZonosTts.stop() }
                         runCatching { helium314.keyboard.tts.KokoroTts.release() }
+                        runCatching { helium314.keyboard.tts.SupertonicTts.release() }
                     }
                 }
             }
@@ -360,14 +365,21 @@ object Announcer {
     /** fade-out ramp duration before Savannah begins speaking */
     private const val FADE_OUT_MS = 700L
 
-    // test 317/355 (Jarrod): Savannah (Zonos) or Heart (Kokoro · low battery)
+    // test 317/355/454 (Jarrod): Savannah (Zonos), Heart (Kokoro · low battery), or Supertonic 3 (fast 44.1 kHz studio)
     private fun zonosVoice() = helium314.keyboard.tts.ZonosTts.VOICES.firstOrNull { it.id == "savannah" }
         ?: helium314.keyboard.tts.ZonosTts.VOICES[0]
     private fun kokoroHeart() = helium314.keyboard.tts.KokoroTts.VOICES.firstOrNull { it.id == "af_heart" }
         ?: helium314.keyboard.tts.KokoroTts.VOICES[0]
+    private fun supertonicVoice(ctx: Context) = helium314.keyboard.tts.SupertonicTts.VOICES.firstOrNull { it.id == supertonicVoiceId(ctx) }
+        ?: helium314.keyboard.tts.SupertonicTts.VOICES[0]
     fun zonosReady(ctx: Context) = helium314.keyboard.tts.ZonosTts.installed(ctx) && helium314.keyboard.tts.ZonosTts.supported(ctx)
     fun kokoroReady(ctx: Context) = helium314.keyboard.tts.KokoroTts.installed(ctx)
-    fun ready(ctx: Context) = if (voiceEngine(ctx) == 1) kokoroReady(ctx) else zonosReady(ctx)
+    fun supertonicReady(ctx: Context) = helium314.keyboard.tts.SupertonicTts.installed(ctx)
+    fun ready(ctx: Context) = when (voiceEngine(ctx)) {
+        1 -> kokoroReady(ctx)
+        2 -> supertonicReady(ctx)
+        else -> zonosReady(ctx)
+    }
 
     /** Keeps the active TTS engine warm between songs during playback (avoids reloading from flash on 3-8 min songs), unloading after 10 min idle. */
     private fun bumpIdleUnload() {
@@ -377,32 +389,43 @@ object Announcer {
             ttsLock.withLock {
                 runCatching { helium314.keyboard.tts.ZonosTts.stop() }
                 runCatching { helium314.keyboard.tts.KokoroTts.release() }
+                runCatching { helium314.keyboard.tts.SupertonicTts.release() }
             }
         }
     }
 
     private val ttsLock = kotlinx.coroutines.sync.Mutex()
-    /** Synthesises the line using the selected engine (Savannah 44.1 kHz or Kokoro Heart 24 kHz) with broadcast RMS loudness. */
+    /** Synthesises the line using the selected engine (Savannah 44.1 kHz, Kokoro Heart 24 kHz, or Supertonic 3 44.1 kHz) with broadcast RMS loudness. */
     private suspend fun speech(ctx: Context, text: String, cancel: () -> Boolean = { !on(ctx) }): Pair<FloatArray, Int> = ttsLock.withLock {
         idleUnloadJob?.cancel()
-        val useKokoro = voiceEngine(ctx) == 1
+        val eng = voiceEngine(ctx)
         val cleanText = helium314.keyboard.tts.ChatSpeaker.forSpeech(text)
         // test 360 (Jarrod): pin thread to lowest priority right before TTS so ONNX/Zonos worker threads never compete with music audio
         val prevPrio = runCatching { android.os.Process.getThreadPriority(android.os.Process.myTid()) }.getOrDefault(0)
         runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST) }
         val (out, rate) = try {
-            if (useKokoro) {
-                val k = kokoroHeart()
-                val prepared = helium314.keyboard.tts.Pronounce.prepare(cleanText, helium314.keyboard.tts.KokoroTts.knownWords(ctx, k))
-                // test 359/360 (Jarrod): 0.94x speed + 2-thread cap so music playback always keeps full CPU priority
-                val samples = helium314.keyboard.tts.KokoroTts.engine(ctx, k, maxThreads = 2).generate(prepared, k.sid, 0.94f).samples
-                warmBroadcastVoice(samples, helium314.keyboard.tts.KokoroTts.RATE) to helium314.keyboard.tts.KokoroTts.RATE
-            } else {
-                val parts = ArrayList<FloatArray>()
-                helium314.keyboard.tts.ZonosTts.speak(ctx, cleanText, zonosVoice(), null, cancel) { parts += it }
-                val buf = FloatArray(parts.sumOf { it.size }); var i = 0
-                for (p in parts) { System.arraycopy(p, 0, buf, i, p.size); i += p.size }
-                buf to helium314.keyboard.tts.ZonosTts.RATE
+            when (eng) {
+                1 -> {
+                    val k = kokoroHeart()
+                    val prepared = helium314.keyboard.tts.Pronounce.prepare(cleanText, helium314.keyboard.tts.KokoroTts.knownWords(ctx, k))
+                    // test 359/360 (Jarrod): 0.94x speed + 2-thread cap so music playback always keeps full CPU priority
+                    val raw = helium314.keyboard.tts.KokoroTts.engine(ctx, k, maxThreads = 2).generate(prepared, k.sid, 0.94f).samples
+                    val samples = helium314.keyboard.tts.KokoroTts.cleanAudio(raw, helium314.keyboard.tts.KokoroTts.RATE)
+                    warmBroadcastVoice(samples, helium314.keyboard.tts.KokoroTts.RATE) to helium314.keyboard.tts.KokoroTts.RATE
+                }
+                2 -> {
+                    val sv = supertonicVoice(ctx)
+                    // test 454 (Jarrod): Supertonic 3 44.1 kHz studio voice at 1.0x + 2-thread cap + FM broadcast EQ
+                    val samples = helium314.keyboard.tts.SupertonicTts.generate(ctx, sv, cleanText, speed = 1.0f, steps = 8, maxThreads = 2, isCancelled = cancel)
+                    warmBroadcastVoice(samples, helium314.keyboard.tts.SupertonicTts.RATE) to helium314.keyboard.tts.SupertonicTts.RATE
+                }
+                else -> {
+                    val parts = ArrayList<FloatArray>()
+                    helium314.keyboard.tts.ZonosTts.speak(ctx, cleanText, zonosVoice(), null, cancel) { parts += it }
+                    val buf = FloatArray(parts.sumOf { it.size }); var i = 0
+                    for (p in parts) { System.arraycopy(p, 0, buf, i, p.size); i += p.size }
+                    buf to helium314.keyboard.tts.ZonosTts.RATE
+                }
             }
         } finally {
             runCatching { android.os.Process.setThreadPriority(prevPrio) }
@@ -414,7 +437,7 @@ object Announcer {
         for (v in out) { if (kotlin.math.abs(v) > 0.01f) { sumSq += v * v; active++ } }
         val rms = if (active > 0) kotlin.math.sqrt(sumSq / active).toFloat() else 0.1f
         val gain = (0.28f / rms.coerceAtLeast(0.03f)).coerceIn(1.2f, 4.5f)
-        val drive = if (useKokoro) 1.05f else 1.15f
+        val drive = if (eng == 0) 1.15f else 1.05f
         val norm = kotlin.math.tanh(drive.toDouble()).toFloat()
         for (k in out.indices) out[k] = (kotlin.math.tanh((out[k] * gain * drive).toDouble()).toFloat() / norm).coerceIn(-0.98f, 0.98f)
         out to rate
@@ -426,7 +449,7 @@ object Announcer {
      * 1) 85 Hz HPF  2) +1.6 dB @ 160 Hz subtle warmth  3) +1.8 dB @ 2.8 kHz vocal clarity/presence
      * 4) -2.0 dB @ 5.8 kHz narrow de-esser  5) +1.0 dB @ 8.5 kHz open air  6) gentle compressor  7) tiny ~3.5% booth ambience.
      */
-    private fun warmBroadcastVoice(samples: FloatArray, rate: Int): FloatArray {
+    internal fun warmBroadcastVoice(samples: FloatArray, rate: Int): FloatArray {
         if (samples.size < 64) return samples
         val sr = rate.toDouble()
         fun applyBiquad(buf: FloatArray, b0: Double, b1: Double, b2: Double, a0: Double, a1: Double, a2: Double) {
@@ -520,12 +543,13 @@ object Announcer {
             say(r.audio, r.rate)
             return
         }
-        // 2b. ready and near the end: start at 65% of clip duration (+ fade-out + crossfade offset) before song end
-        // so ~65% plays over the finishing song's outro and ~35% lands over the new song's intro ("hitting the post")
+        // 2b. ready and near the end: start at 65% of clip duration (+ small 20% crossfade lead) before song end
+        // so ~65% plays over the finishing song's outro and ~35% lands clearly over the new song's intro ("hitting the post").
+        // Test 440 (Jarrod): previous 75% blendOffset + FADE_OUT_MS triggered 7.5s too early, finishing 100% before the swap!
         if (r != null && r.forId == next.id) {
             val clipMs = (r.audio.size * 1000L) / r.rate
-            val blendOffset = if (MusicSettings.blendOn) (MusicSettings.blendSec * 750L).toLong() else 0L
-            val startBeforeEndMs = ((clipMs * 65L) / 100L + FADE_OUT_MS + blendOffset).coerceIn(4_000L, 26_000L)
+            val blendOffset = if (MusicSettings.blendOn) (MusicSettings.blendSec * 200L).toLong() else 0L
+            val startBeforeEndMs = ((clipMs * 65L) / 100L + blendOffset).coerceIn(3_000L, 20_000L)
             if (left <= startBeforeEndMs && speaking?.isActive != true) {
                 ready = null; songsSince = 0; spokenFor = next.id
                 android.util.Log.w("OpenWaves", "announcer: talking into ${next.title} (clip=${clipMs}ms, rate=${r.rate}, blendOff=${blendOffset}ms, 65/35 trigger=${startBeforeEndMs}ms)")
@@ -579,9 +603,10 @@ object Announcer {
     private val recentAngles = ArrayDeque<Int>()
     private val recentLines = ArrayDeque<String>()
     private var sinceStationId = 2
+    private val historyLock = Any()
 
-    private fun pickFresh(size: Int, history: ArrayDeque<Int>): Int {
-        if (size <= 1) return 0
+    private fun pickFresh(size: Int, history: ArrayDeque<Int>): Int = synchronized(historyLock) {
+        if (size <= 1) return@synchronized 0
         val keep = (size * 3 / 4).coerceIn(1, 18)
         var idx = rng.nextInt(size)
         for (tries in 0 until 20) {
@@ -590,11 +615,11 @@ object Announcer {
         }
         history.addLast(idx)
         while (history.size > keep) history.removeFirst()
-        return idx
+        idx
     }
 
-    private fun pickFreshTagged(items: List<Pair<String, String>>, history: ArrayDeque<String>): String {
-        if (items.size <= 1) return items.firstOrNull()?.second.orEmpty()
+    private fun pickFreshTagged(items: List<Pair<String, String>>, history: ArrayDeque<String>): String = synchronized(historyLock) {
+        if (items.size <= 1) return@synchronized items.firstOrNull()?.second.orEmpty()
         val keep = (items.size * 3 / 4).coerceIn(1, 14)
         var pick = items[rng.nextInt(items.size)]
         for (tries in 0 until 20) {
@@ -603,7 +628,7 @@ object Announcer {
         }
         history.addLast(pick.first)
         while (history.size > keep) history.removeFirst()
-        return pick.second
+        pick.second
     }
 
     /** What the DJ says. Uses Instant built-in lines, Quick AI (1.1 GB), or Better AI (2.5 GB) with accuracy checks. */
@@ -633,8 +658,11 @@ object Announcer {
         val lenIdx = length(ctx)
         val who = STYLES.getOrElse(styleIdx) { STYLES[0] }.second
         // Drop the station name ("You're listening to Open Waves") naturally every ~3-5 songs, never back-to-back
-        val mentionStation = (sinceStationId >= 3 && rng.nextInt(3) == 0) || sinceStationId >= 5
-        sinceStationId = if (mentionStation) 0 else sinceStationId + 1
+        val mentionStation = synchronized(historyLock) {
+            val m = (sinceStationId >= 3 && rng.nextInt(3) == 0) || sinceStationId >= 5
+            sinceStationId = if (m) 0 else sinceStationId + 1
+            m
+        }
 
         val stationRule = if (mentionStation)
             "Naturally mention the station name 'Open Waves' once (e.g. 'You're listening to Open Waves')."
@@ -762,9 +790,11 @@ object Announcer {
                 )
             }
         }
-        val avoidRecent = if (recentLines.isEmpty()) "" else
-            " Recent lines you ALREADY said (DO NOT reuse their opening, structure, jokes, or phrasing): " +
-            recentLines.joinToString(" | ") { "\"${it.take(85)}\"" } + "."
+        val avoidRecent = synchronized(historyLock) {
+            if (recentLines.isEmpty()) "" else
+                " Recent lines you ALREADY said (DO NOT reuse their opening, structure, jokes, or phrasing): " +
+                recentLines.joinToString(" | ") { "\"${it.take(85)}\"" } + "."
+        }
         // Only show a verbatim example to Quick AI (1.5B); Better AI (4B) copies verbatim examples word-for-word!
         val exampleHint = if (mode == 2) "" else " Example: \"${example as String}\""
         val system = "You are $who. Current local time is $timeOfDay. Reply with ONLY what you say out loud: ${lenSpec as String}. " +
@@ -825,8 +855,10 @@ object Announcer {
                     ((titleWord == null || titleWord in low) || (artistWord == null || artistWord in low))
             }
         if (written != null) {
-            recentLines.addLast(written)
-            while (recentLines.size > 4) recentLines.removeFirst()
+            synchronized(historyLock) {
+                recentLines.addLast(written)
+                while (recentLines.size > 4) recentLines.removeFirst()
+            }
             return written
         }
         // test 350 (Jarrod): 5-hour zero-repeat persistent Fisher-Yates shuffle-bag engine for Instant mode & AI fallback
@@ -1156,13 +1188,16 @@ object Announcer {
 
     /** Plays it now (also the settings' "Hear a sample"). Smoothly fades the music down under the DJ voice, then fades back up. */
     fun say(audio: FloatArray, rate: Int = helium314.keyboard.tts.ZonosTts.RATE) {
+        if (rate <= 0 || audio.isEmpty()) return
         hush()
         speaking = scope.launch(Dispatchers.IO) {
             val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
             val format = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
             val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+            if (min <= 0) return@launch
             val t = runCatching { AudioTrack.Builder().setAudioAttributes(attrs).setAudioFormat(format).setBufferSizeInBytes(maxOf(min, rate * 4 / 2))
                 .setTransferMode(AudioTrack.MODE_STREAM).build() }.getOrNull() ?: return@launch
+            if (t.state != AudioTrack.STATE_INITIALIZED) { runCatching { t.release() }; return@launch }
             track = t
             try {
                 // test 319 (Jarrod): smooth fade-out down to 10% so Savannah is crystal clear over the music
@@ -1175,9 +1210,14 @@ object Announcer {
                     if (t.write(audio, i, n, AudioTrack.WRITE_BLOCKING) < 0) break
                     i += n
                 }
-                // let the last bit play out
-                val end = System.currentTimeMillis() + 1500
-                while (track === t && t.playbackHeadPosition < audio.size && System.currentTimeMillis() < end) kotlinx.coroutines.delay(50)
+                // test 459 (Jarrod): pad 220 ms of silence so Bluetooth / car AudioTrack pipelines flush the final syllable cleanly
+                val tailPad = rate / 5
+                if (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive != false && track === t) {
+                    t.write(FloatArray(tailPad), 0, tailPad, AudioTrack.WRITE_BLOCKING)
+                }
+                val targetFrames = audio.size + tailPad
+                val end = System.currentTimeMillis() + 1800
+                while (track === t && t.playbackHeadPosition < targetFrames && System.currentTimeMillis() < end) kotlinx.coroutines.delay(50)
                 // test 317: smooth fade-in into the next song
                 if (track === t) fadeDuck(1f, 1000)
             } catch (_: Exception) {
@@ -1201,7 +1241,11 @@ object Announcer {
         val app = ctx.applicationContext
         scope.launch {
             val msg = runCatching {
-                if (!ready(app)) return@runCatching if (voiceEngine(app) == 1) "First download the Heart (Kokoro) DJ voice above." else "First download the Savannah (Zonos) DJ voice above."
+                if (!ready(app)) return@runCatching when (voiceEngine(app)) {
+                    1 -> "First download the Heart (Kokoro) DJ voice above."
+                    2 -> "First download the Supertonic 3 DJ voices above."
+                    else -> "First download the Savannah (Zonos) DJ voice above."
+                }
                 val next = lib?.uniqueSongs?.filter { it.id != cur?.id }?.randomOrNull() ?: return@runCatching "No songs yet."
                 val line = line(app, cur, next)
                 val (audio, rate) = speech(app, line)
@@ -1233,6 +1277,10 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
     var kokoroReady by remember { mutableStateOf(Announcer.kokoroReady(ctx)) }
     var kokoroDl by remember { mutableStateOf<Float?>(null) }
     var kokoroErr by remember { mutableStateOf<String?>(null) }
+    var supertonicReady by remember { mutableStateOf(Announcer.supertonicReady(ctx)) }
+    var supertonicDl by remember { mutableStateOf<Float?>(null) }
+    var supertonicErr by remember { mutableStateOf<String?>(null) }
+    var supertonicVoiceId by remember { mutableStateOf(Announcer.supertonicVoiceId(ctx)) }
     var aiMode by remember { mutableIntStateOf(Announcer.aiMode(ctx)) }
     var quickReady by remember { mutableStateOf(helium314.keyboard.latin.WritingTools.isReady(ctx, helium314.keyboard.latin.WritingTools.QUICK)) }
     var betterReady by remember { mutableStateOf(helium314.keyboard.latin.WritingTools.isReady(ctx, helium314.keyboard.latin.WritingTools.BETTER)) }
@@ -1264,7 +1312,7 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
                 title = { Text("DJ uses extra battery") },
                 text = {
                     Column {
-                        Text("Generating the DJ's voice and AI lines right on your phone uses noticeably more battery — even when plugged into a car charger.\n\nTip: Using 'Heart (Kokoro)' voice, 'Every 3rd', or 'Short' saves a lot of battery.")
+                        Text("Generating the DJ's voice and AI lines right on your phone uses noticeably more battery — even when plugged into a car charger.\n\nTip: Using 'Supertonic 3' or 'Heart (Kokoro)' voice, 'Every 3rd', or 'Short' saves a lot of battery.")
                         Spacer(Modifier.height(10.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             androidx.compose.material3.Checkbox(checked = dontShowAgain, onCheckedChange = { dontShowAgain = it })
@@ -1286,15 +1334,30 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
         if (on) {
             Text("DJ voice", Modifier.padding(start = 16.dp, top = 4.dp), fontSize = 13.sp, color = dim)
             Row(Modifier.padding(horizontal = 16.dp).horizontalScroll(rememberScrollState())) {
-                chip("Savannah (Zonos)", voiceEng == 0) { voiceEng = 0; Announcer.set(ctx, "ann_voice_eng", 0) }
+                chip("Supertonic 3 (Fast · 44kHz)", voiceEng == 2) { voiceEng = 2; Announcer.set(ctx, "ann_voice_eng", 2) }
                 chip("Heart (Kokoro · Low battery)", voiceEng == 1) { voiceEng = 1; Announcer.set(ctx, "ann_voice_eng", 1) }
+                chip("Savannah (Zonos)", voiceEng == 0) { voiceEng = 0; Announcer.set(ctx, "ann_voice_eng", 0) }
             }
             Text(
-                if (voiceEng == 1) "🔋 Low battery · Lightweight Kokoro Heart voice (~155 MB) — ~5× faster and ~80% less battery."
-                else "🔋 Higher battery · Richest natural Zonos DJ voice (~1.1 GB).",
+                when (voiceEng) {
+                    2 -> "🔋 Low battery · Ultra-fast 44.1 kHz Supertonic 3 studio voices (~${(helium314.keyboard.tts.SupertonicTts.TOTAL_BYTES + 500_000) / 1_000_000} MB, 10 announcers)."
+                    1 -> "🔋 Low battery · Lightweight Kokoro Heart voice (~155 MB) — ~5× faster and ~80% less battery."
+                    else -> "🔋 Higher battery · Richest natural Zonos DJ voice (~1.1 GB)."
+                },
                 Modifier.padding(horizontal = 16.dp, vertical = 2.dp), fontSize = 12.sp, color = dim
             )
-            // test 319/355 (Jarrod): direct download button for whichever DJ voice is selected
+            if (voiceEng == 2) {
+                Text("Supertonic announcer", Modifier.padding(start = 16.dp, top = 4.dp), fontSize = 13.sp, color = dim)
+                Row(Modifier.padding(horizontal = 16.dp).horizontalScroll(rememberScrollState())) {
+                    for (sv in helium314.keyboard.tts.SupertonicTts.VOICES) {
+                        chip("${sv.flag} ${sv.name}", supertonicVoiceId == sv.id) {
+                            supertonicVoiceId = sv.id
+                            Announcer.set(ctx, "ann_supertonic_voice", sv.id)
+                        }
+                    }
+                }
+            }
+            // test 319/355/452 (Jarrod): direct download button for whichever DJ voice is selected
             if (voiceEng == 0 && !zonosReady && helium314.keyboard.tts.ZonosTts.supported(ctx)) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
                     Text("Needs the Savannah DJ voice (~1.1 GB, one-time download).", fontSize = 12.sp, color = Accent)
@@ -1337,6 +1400,29 @@ internal fun AnnouncerSettings(ui: PlayerUi?) {
                                 }
                             }
                         }, Modifier.padding(top = 4.dp)) { Text("Download DJ voice (Heart · 155 MB)", color = Accent) }
+                    }
+                }
+            } else if (voiceEng == 2 && !supertonicReady) {
+                val stMb = (helium314.keyboard.tts.SupertonicTts.missingBytes(ctx) + 500_000) / 1_000_000
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    Text("Needs the Supertonic 3 voices (~$stMb MB, one-time download — shared with TTS, Open Chat & Open Read).", fontSize = 12.sp, color = Accent)
+                    if (supertonicDl != null) {
+                        androidx.compose.material3.LinearProgressIndicator(progress = { supertonicDl ?: 0f }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp), color = Accent)
+                        Text("Downloading Supertonic 3 voices… ${((supertonicDl ?: 0f) * 100).toInt()}%", fontSize = 12.sp, color = dim)
+                    } else {
+                        supertonicErr?.let { Text(it, fontSize = 12.sp, color = Accent) }
+                        OutlinedButton({
+                            supertonicDl = 0f; supertonicErr = null
+                            dlScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                runCatching {
+                                    helium314.keyboard.tts.SupertonicTts.download(ctx, { false }) { p -> supertonicDl = p }
+                                }.onSuccess {
+                                    withContext(kotlinx.coroutines.Dispatchers.Main) { supertonicReady = Announcer.supertonicReady(ctx); supertonicDl = null }
+                                }.onFailure { e ->
+                                    withContext(kotlinx.coroutines.Dispatchers.Main) { supertonicErr = "Download failed: ${e.message}"; supertonicDl = null }
+                                }
+                            }
+                        }, Modifier.padding(top = 4.dp)) { Text("Download Supertonic 3 ($stMb MB)", color = Accent) }
                     }
                 }
             }

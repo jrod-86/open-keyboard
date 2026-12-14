@@ -6,12 +6,11 @@ import androidx.media3.common.Metadata
 import androidx.media3.extractor.metadata.id3.BinaryFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.extractor.metadata.vorbis.VorbisComment
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 
 /** One lyric line. [timeMs] is -1 for plain (not timed) lyrics. */
@@ -148,7 +147,7 @@ data class Lyrics(val lines: List<LyricLine>, val source: String) {
         }
 
         fun save(ctx: Context, song: Song, text: String) {
-            runCatching { cacheFile(ctx, song).apply { parentFile?.mkdirs() }.writeText(text) }
+            runCatching { WavesNet.writeTextAtomically(cacheFile(ctx, song), text) }
         }
 
         /**
@@ -158,12 +157,12 @@ data class Lyrics(val lines: List<LyricLine>, val source: String) {
         /** Test 308: LRCLIB often has a timed copy of a song under a slightly different name or album; its search finds it. */
         private fun searchSynced(song: Song): String? {
             fun q(s: String) = URLEncoder.encode(s, "UTF-8")
-            val body = runCatching {
-                val c = URL("https://lrclib.net/api/search?track_name=${q(song.title)}&artist_name=${q(song.artist)}").openConnection() as HttpURLConnection
-                c.connectTimeout = 8000; c.readTimeout = 10000
-                c.setRequestProperty("User-Agent", "OpenKeyboard-Music/1.0")
-                try { if (c.responseCode == 200) c.inputStream.bufferedReader().readText() else null } finally { c.disconnect() }
-            }.getOrNull() ?: return null
+            val body = try {
+                WavesNet.httpGetText(
+                    "https://lrclib.net/api/search?track_name=${q(song.title)}&artist_name=${q(song.artist)}",
+                    maxBytes = 2 * 1024 * 1024, connectMs = 8_000, readMs = 10_000, userAgent = "OpenKeyboard-Music/1.0",
+                )
+            } catch (ce: CancellationException) { throw ce } catch (_: Throwable) { null } ?: return null
             val arr = runCatching { org.json.JSONArray(body) }.getOrNull() ?: return null
             val secs = song.durationMs / 1000.0
             var best: String? = null; var bestGap = Double.MAX_VALUE
@@ -190,12 +189,9 @@ data class Lyrics(val lines: List<LyricLine>, val source: String) {
                 "https://lrclib.net/api/get?track_name=${q(song.title)}&artist_name=${q(song.artist)}",
             )
             for (u in urls) {
-                val body = runCatching {
-                    val c = URL(u).openConnection() as HttpURLConnection
-                    c.connectTimeout = 8000; c.readTimeout = 10000
-                    c.setRequestProperty("User-Agent", "OpenKeyboard-Music/1.0")
-                    try { if (c.responseCode == 200) c.inputStream.bufferedReader().readText() else null } finally { c.disconnect() }
-                }.getOrNull() ?: continue
+                val body = try {
+                    WavesNet.httpGetText(u, maxBytes = 2 * 1024 * 1024, connectMs = 8_000, readMs = 10_000, userAgent = "OpenKeyboard-Music/1.0")
+                } catch (ce: CancellationException) { throw ce } catch (_: Throwable) { null } ?: continue
                 val j = runCatching { JSONObject(body) }.getOrNull() ?: continue
                 val text = j.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
                     ?: searchSynced(song)

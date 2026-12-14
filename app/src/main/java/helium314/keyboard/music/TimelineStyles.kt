@@ -163,7 +163,8 @@ internal fun StyledProgressLine(
 ) {
     val activeAmp by animateFloatAsState(if (playing) 1f else 0f, tween(350), label = "tlAmp")
     val isGrad = TimelineStyles.colors.getOrElse(colorIdx) { TimelineStyles.colors[0] }.gradient != null
-    val needsAnim = playing && (styleIdx != 1 || isGrad)
+    val visible = MusicState.visibleState.value
+    val needsAnim = playing && visible && (styleIdx != 1 || isGrad)
     var phase by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(needsAnim) {
         if (!needsAnim) return@LaunchedEffect
@@ -171,7 +172,7 @@ internal fun StyledProgressLine(
         val p0 = phase
         while (true) {
             phase = p0 + ((System.nanoTime() - t0) / 1e9f) * 5.2f
-            delay(33) // ~30 fps cap
+            delay(42) // ~24 fps cap, pauses when screen off / backgrounded (test 438)
         }
     }
 

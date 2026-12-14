@@ -214,35 +214,51 @@ object Stems {
                     if (target.length() == f.size) continue
                     val part = File(d, f.name + ".part")
                     val digest = MessageDigest.getInstance("SHA-256")
-                    var url = URL(REPO + f.name)
-                    var conn: HttpURLConnection
-                    var redirects = 0
-                    while (true) { // Hugging Face sends you on to its file servers
-                        conn = url.openConnection() as HttpURLConnection
-                        conn.instanceFollowRedirects = false
-                        conn.connectTimeout = 20_000; conn.readTimeout = 60_000
-                        val code = conn.responseCode
-                        if (code in 300..399 && redirects++ < 6) { url = URL(url, conn.getHeaderField("Location")); conn.disconnect(); continue }
-                        if (code != 200) throw IllegalStateException("HTTP $code for ${f.name}")
-                        break
-                    }
+                    var activeConn: HttpURLConnection? = null
+                    // If the download job is cancelled mid-file, drop the socket with it.
+                    val reg = coroutineContext[Job]?.invokeOnCompletion { runCatching { activeConn?.disconnect() } }
                     try {
-                        conn.inputStream.use { input ->
-                            part.outputStream().use { out ->
-                                val buf = ByteArray(1 shl 16)
-                                while (true) {
-                                    coroutineContext.ensureActive()
-                                    val n = input.read(buf)
-                                    if (n < 0) break
-                                    out.write(buf, 0, n); digest.update(buf, 0, n); done += n
-                                    progress.value = done.toFloat() / total
+                        var url = URL(REPO + f.name)
+                        var redirects = 0
+                        while (true) { // Hugging Face sends you on to its file servers
+                            val conn = url.openConnection() as HttpURLConnection
+                            activeConn = conn
+                            conn.instanceFollowRedirects = false
+                            conn.connectTimeout = 20_000; conn.readTimeout = 60_000
+                            val code = try { conn.responseCode } catch (t: Throwable) { runCatching { conn.disconnect() }; throw t }
+                            if (code in 300..399) {
+                                val loc = conn.getHeaderField("Location")
+                                runCatching { conn.disconnect() }
+                                if (redirects++ >= 6) throw IllegalStateException("Too many redirects for ${f.name}")
+                                if (loc.isNullOrBlank()) throw IllegalStateException("Empty redirect for ${f.name}")
+                                url = URL(url, loc)
+                                continue
+                            }
+                            if (code != 200) { runCatching { conn.disconnect() }; throw IllegalStateException("HTTP $code for ${f.name}") }
+                            break
+                        }
+                        val conn = activeConn!!
+                        try {
+                            conn.inputStream.use { input ->
+                                part.outputStream().use { out ->
+                                    val buf = ByteArray(1 shl 16)
+                                    while (true) {
+                                        coroutineContext.ensureActive()
+                                        val n = input.read(buf)
+                                        if (n < 0) break
+                                        out.write(buf, 0, n); digest.update(buf, 0, n); done += n
+                                        progress.value = done.toFloat() / total
+                                    }
                                 }
                             }
-                        }
-                    } finally { conn.disconnect() }
-                    val hex = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (hex != f.sha || part.length() != f.size) { part.delete(); throw IllegalStateException("the download was damaged, try again") }
-                    if (!part.renameTo(target)) throw IllegalStateException("couldn't save ${f.name}")
+                        } finally { conn.disconnect() }
+                        val hex = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (hex != f.sha || part.length() != f.size) { part.delete(); throw IllegalStateException("the download was damaged, try again") }
+                        if (!WavesNet.replaceFileSafely(part, target)) throw IllegalStateException("couldn't save ${f.name}")
+                    } finally {
+                        reg?.dispose()
+                        runCatching { activeConn?.disconnect() }
+                    }
                 }
                 status.value = ""
                 withContext(Dispatchers.Main) { then() }
@@ -395,8 +411,10 @@ object Stems {
     private suspend fun separate(ctx: Context, l: FloatArray, r: FloatArray, out: File, progress: (Float) -> Unit) {
         val env = ai.onnxruntime.OrtEnvironment.getEnvironment()
         val opts = ai.onnxruntime.OrtSession.SessionOptions().apply { setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4)) }
-        val sessions = NAMES.map { env.createSession(File(dir(ctx), "$it.fp16.onnx").path, opts) }
+        val sessions = ArrayList<ai.onnxruntime.OrtSession>()
         try {
+            // createSession inside the try: a half-built set must still be closed
+            for (name in NAMES) sessions += env.createSession(File(dir(ctx), "$name.fp16.onnx").path, opts)
             StemDsp.separateWith(l, r, out, progress) { mag ->
                 sessions.map { s ->
                     ai.onnxruntime.OnnxTensor.createTensor(env, java.nio.FloatBuffer.wrap(mag), longArrayOf(2, 1, T.toLong(), F.toLong())).use { x ->
@@ -407,7 +425,10 @@ object Stems {
                     }
                 }
             }
-        } finally { sessions.forEach { runCatching { it.close() } } }
+        } finally {
+            sessions.forEach { runCatching { it.close() } }
+            runCatching { opts.close() }
+        }
     }
 
     // ---- playing the stems ----
@@ -445,6 +466,7 @@ object Stems {
     suspend fun export(ctx: Context, song: Song, each: Boolean): String = withContext(Dispatchers.IO) {
         val src = wav(ctx, song.id)
         if (!src.exists()) throw IllegalStateException("split the song first")
+        if (src.length() <= 44L) throw IllegalStateException("stem file is empty or damaged")
         val g = live.copyOf()
         val base = song.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(80)
         val names = if (each) NAMES.map { "$base ($it).wav" } else listOf("$base (my mix).wav")
@@ -453,7 +475,8 @@ object Stems {
             val frames = (src.length() - 44) / 16
             outs.forEach { StemDsp.writeWavHeader(it.first, 2, frames * 4) }
             src.inputStream().buffered(1 shl 16).use { input ->
-                input.skip(44)
+                val skipped = WavesNet.skipFully(input, 44L)
+                if (skipped < 44L) throw IllegalStateException("stem file header truncated")
                 val inBuf = ByteArray(16 * 4096)
                 val outBufs = Array(outs.size) { ByteBuffer.allocate(4 * 4096).order(ByteOrder.LITTLE_ENDIAN) }
                 while (true) {
@@ -653,7 +676,7 @@ class StemProcessor : BaseAudioProcessor() {
     private var glide = 1f / (44100 * 0.04f)
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT || inputAudioFormat.channelCount != 8) return AudioProcessor.AudioFormat.NOT_SET
+        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT || inputAudioFormat.channelCount != 8 || inputAudioFormat.sampleRate <= 0) return AudioProcessor.AudioFormat.NOT_SET
         glide = 1f / (inputAudioFormat.sampleRate * 0.04f)
         return AudioProcessor.AudioFormat(inputAudioFormat.sampleRate, 2, C.ENCODING_PCM_16BIT)
     }
@@ -668,7 +691,7 @@ class StemProcessor : BaseAudioProcessor() {
         for (f in 0 until frames) {
             var a = 0f; var b = 0f
             for (s in 0 until 4) {
-                val t = target[s]
+                val t = if (s < target.size) target[s] else 1f
                 if (g[s] != t) g[s] = if (g[s] < t) minOf(t, g[s] + glide) else maxOf(t, g[s] - glide)
                 a += inputBuffer.getShort(start + f * 16 + s * 4) * g[s]
                 b += inputBuffer.getShort(start + f * 16 + s * 4 + 2) * g[s]
@@ -678,4 +701,6 @@ class StemProcessor : BaseAudioProcessor() {
         inputBuffer.position(inputBuffer.limit())
         out.flip()
     }
+
+    override fun onReset() { g.fill(1f) }
 }

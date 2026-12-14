@@ -1,0 +1,701 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package helium314.keyboard.search
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun SearchTabContent(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onSubmitSearch: () -> Unit,
+    aiMode: OpenSearchAi.AiMode,
+    quickReady: Boolean,
+    betterReady: Boolean,
+    onSelectAiMode: (OpenSearchAi.AiMode) -> Unit,
+    aiRunning: Boolean,
+    aiStage: String,
+    aiStreamText: String,
+    aiTopics: List<String>,
+    aiResult: OpenSearchAi.AiAnswerResult?,
+    aiError: String?,
+    onAskLocalAi: () -> Unit,
+    onStopLocalAi: () -> Unit,
+    onDownloadAiModel: (OpenSearchAi.AiMode) -> Unit,
+    onSendAiToOpenRead: (String, String) -> Unit,
+    onCopyAiAnswer: (String, String) -> Unit,
+    installedModules: List<OpenSearchCatalog.InstalledModule>,
+    loadingModules: Boolean,
+    selectedModulePath: String?,
+    onSelectModule: (String?) -> Unit,
+    searching: Boolean,
+    loadingArticle: Boolean,
+    searchHits: List<ZimReader.SearchHit>,
+    sampleHits: List<ZimReader.SearchHit>,
+    recentQueries: List<String>,
+    brightKbServerUrl: String,
+    brightKbAsking: Boolean,
+    brightKbAnswer: BrightKbBridge.BrightKbAnswer?,
+    brightKbAskError: String?,
+    onAskBrightKb: () -> Unit,
+    onSendBrightKbToOpenRead: (BrightKbBridge.BrightKbAnswer) -> Unit,
+    onCopyBrightKb: (BrightKbBridge.BrightKbAnswer) -> Unit,
+    onOpenHit: (ZimReader.SearchHit) -> Unit,
+    onGoToModules: () -> Unit,
+    onQuickDownloadFeatured: (OpenSearchCatalog.FeaturedPack) -> Unit,
+) {
+    Column(Modifier.fillMaxSize()) {
+        // Search Input Bar + explicit Ask / Search action
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                modifier = Modifier.weight(1f),
+                placeholder = {
+                    Text(
+                        text = if (installedModules.isEmpty()) "Download a pack below, then search…"
+                        else if (aiMode == OpenSearchAi.AiMode.INSTANT) "Search offline (e.g. find water in desert…)"
+                        else "Ask anything offline (${aiMode.chipLabel})…",
+                        color = InkDim,
+                        fontSize = 13.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CardDark,
+                    unfocusedContainerColor = CardDark,
+                    focusedBorderColor = CrimsonAccent,
+                    unfocusedBorderColor = BorderSubtle,
+                    focusedTextColor = InkPrimary,
+                    unfocusedTextColor = InkPrimary,
+                    cursorColor = CrimsonSoft,
+                ),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSubmitSearch() }),
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        Text(
+                            text = "✕",
+                            color = InkSecondary,
+                            fontSize = 16.sp,
+                            modifier = Modifier
+                                .clickable { onQueryChange("") }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                },
+            )
+            if (aiMode != OpenSearchAi.AiMode.INSTANT && query.trim().length >= 2) {
+                Button(
+                    onClick = { if (aiRunning) onStopLocalAi() else onAskLocalAi() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (aiRunning) CardElevated else CrimsonAccent,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 15.dp),
+                ) {
+                    Text(
+                        text = if (aiRunning) "Stop" else "✨ Ask",
+                        color = Color.White,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+
+        // 3-Way Local Search Mode Selector: ⚡ Instant | ✨ Quick 1.5B | 🧠 Better 4B
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OpenSearchAi.AiMode.entries.forEach { mode ->
+                val selected = aiMode == mode
+                val ready = when (mode) {
+                    OpenSearchAi.AiMode.INSTANT -> true
+                    OpenSearchAi.AiMode.QUICK -> quickReady
+                    OpenSearchAi.AiMode.BETTER -> betterReady
+                }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(if (selected) CrimsonAccent.copy(alpha = 0.22f) else CardDark)
+                        .border(
+                            width = 1.dp,
+                            color = if (selected) CrimsonAccent else BorderSubtle,
+                            shape = RoundedCornerShape(11.dp),
+                        )
+                        .clickable { onSelectAiMode(mode) }
+                        .padding(horizontal = 6.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (mode != OpenSearchAi.AiMode.INSTANT) {
+                        Box(
+                            Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (ready) GreenReady else InkDim),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                    }
+                    Text(
+                        text = mode.chipLabel,
+                        color = if (selected) InkPrimary else InkSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        // Module filter pills (when multiple offline modules are installed)
+        if (installedModules.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChipPill(
+                    label = "All (${installedModules.size})",
+                    selected = selectedModulePath == null,
+                    onClick = { onSelectModule(null) },
+                )
+                installedModules.forEach { mod ->
+                    FilterChipPill(
+                        label = mod.title,
+                        selected = selectedModulePath == mod.file.absolutePath,
+                        onClick = { onSelectModule(mod.file.absolutePath) },
+                    )
+                }
+            }
+        }
+
+        if (loadingArticle) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .height(3.dp),
+                color = CrimsonAccent,
+                trackColor = BorderSubtle,
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Local Qwen AI Smart Search card (when Quick 1.5B or Better 4B is selected)
+            if (aiMode != OpenSearchAi.AiMode.INSTANT) {
+                val selectedReady = if (aiMode == OpenSearchAi.AiMode.QUICK) quickReady else betterReady
+                if (!selectedReady) {
+                    item(key = "ai_download_prompt") {
+                        val model = OpenSearchAi.modelFor(aiMode)!!
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(CardElevated)
+                                .border(1.dp, CrimsonAccent.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                                .padding(14.dp),
+                        ) {
+                            Text("${aiMode.fullLabel} isn't downloaded yet", color = InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Download once (${model.sizeText}, shared with Open Chat & Writing help) to get offline AI answers grounded in your downloaded libraries.",
+                                color = InkSecondary,
+                                fontSize = 12.5.sp,
+                                lineHeight = 18.sp,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Button(
+                                onClick = { onDownloadAiModel(aiMode) },
+                                colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                Text("Download ${model.label} (${model.sizeText})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                } else if (aiRunning || aiStreamText.isNotBlank() || aiError != null || query.trim().length >= 2) {
+                    item(key = "local_ai_card") {
+                        AiOfflineAnswerCard(
+                            query = query.trim(),
+                            aiMode = aiMode,
+                            running = aiRunning,
+                            stage = aiStage,
+                            streamText = aiStreamText,
+                            topics = aiTopics,
+                            result = aiResult,
+                            error = aiError,
+                            onAsk = onAskLocalAi,
+                            onStop = onStopLocalAi,
+                            onOpenSource = onOpenHit,
+                            onSendToOpenRead = onSendAiToOpenRead,
+                            onCopy = onCopyAiAnswer,
+                        )
+                    }
+                }
+            }
+
+            // Optional BrightKB LAN query trigger / answer card
+            if (brightKbServerUrl.isNotBlank() && query.trim().length >= 2) {
+                item(key = "brightkb_box") {
+                    BrightKbQueryCard(
+                        query = query.trim(),
+                        asking = brightKbAsking,
+                        answer = brightKbAnswer,
+                        error = brightKbAskError,
+                        onAsk = onAskBrightKb,
+                        onSendToOpenRead = onSendBrightKbToOpenRead,
+                        onCopy = onCopyBrightKb,
+                    )
+                }
+            }
+
+            // Empty-state onboarding when no .zim packs are installed yet
+            if (!loadingModules && installedModules.isEmpty()) {
+                item(key = "empty_onboarding") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(CardDark)
+                            .border(1.dp, BorderSubtle, RoundedCornerShape(18.dp))
+                            .padding(18.dp),
+                    ) {
+                        Text(
+                            "Your Offline Search Engine",
+                            color = InkPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Download compressed knowledge packs once and search hundreds of thousands of articles completely offline — then send any article straight to Open Read to listen with Supertonic 3.",
+                            color = InkSecondary,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "Quick-start packs:",
+                            color = InkPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OpenSearchCatalog.featuredPacks.take(3).forEach { pack ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 5.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CardElevated)
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(pack.title, color = InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("${pack.category} · ${pack.sizeLabel} · ${pack.articleHint}", color = InkSecondary, fontSize = 12.sp)
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Button(
+                                    onClick = { onQuickDownloadFeatured(pack) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text("Get", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onGoToModules,
+                            modifier = Modifier.fillMaxWidth(),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("Browse All Packs, Local Import & BrightKB →", color = InkPrimary, fontSize = 13.sp)
+                        }
+                    }
+                }
+            } else if (query.isBlank()) {
+                // Recent searches
+                if (recentQueries.isNotEmpty()) {
+                    item(key = "recent_header") {
+                        Text("Recent searches", color = InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(6.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            recentQueries.forEach { rq ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(CardDark)
+                                        .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                                        .clickable { onQueryChange(rq) }
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                ) {
+                                    Text(rq, color = InkPrimary, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Sample articles from installed packs
+                if (sampleHits.isNotEmpty()) {
+                    item(key = "explore_header") {
+                        Spacer(Modifier.height(4.dp))
+                        Text("Explore your offline library", color = InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    items(sampleHits, key = { "sample_${it.moduleFile.name}_${it.entryIndex}" }) { hit ->
+                        SearchHitCard(hit = hit, onClick = { onOpenHit(hit) })
+                    }
+                }
+            } else {
+                // Active search results
+                if (searching) {
+                    item(key = "searching_row") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 18.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(Modifier.size(20.dp), color = CrimsonAccent, strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Searching offline modules…", color = InkSecondary, fontSize = 14.sp)
+                        }
+                    }
+                } else if (searchHits.isEmpty()) {
+                    item(key = "no_hits") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(CardDark)
+                                .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp))
+                                .padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text("No offline article titles matched \"${query.trim()}\"", color = InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Try a shorter topic keyword (e.g. \"Magnesium\", \"Turmeric\", \"CPR\", \"Solar\") or add more packs in the Modules tab.",
+                                color = InkSecondary,
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+                } else {
+                    item(key = "hit_count") {
+                        Text(
+                            "${searchHits.size} offline result${if (searchHits.size == 1) "" else "s"}",
+                            color = InkSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    items(searchHits, key = { "${it.moduleFile.name}_${it.entryIndex}" }) { hit ->
+                        SearchHitCard(hit = hit, onClick = { onOpenHit(hit) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AiOfflineAnswerCard(
+    query: String,
+    aiMode: OpenSearchAi.AiMode,
+    running: Boolean,
+    stage: String,
+    streamText: String,
+    topics: List<String>,
+    result: OpenSearchAi.AiAnswerResult?,
+    error: String?,
+    onAsk: () -> Unit,
+    onStop: () -> Unit,
+    onOpenSource: (ZimReader.SearchHit) -> Unit,
+    onSendToOpenRead: (String, String) -> Unit,
+    onCopy: (String, String) -> Unit,
+) {
+    val activeBody = streamText.ifBlank { result?.answerText.orEmpty() }
+    val activeSources = result?.sources.orEmpty()
+    val matchesCurrentQuery = result != null && result.query.equals(query, ignoreCase = true) && result.mode == aiMode
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(CardElevated)
+            .border(1.dp, CrimsonAccent.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+            .padding(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "${aiMode.fullLabel} · Offline AI",
+                    color = CrimsonSoft,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                if (running && stage.isNotBlank()) {
+                    Text(stage, color = InkSecondary, fontSize = 11.5.sp)
+                }
+            }
+            if (running) {
+                TextButton(onClick = onStop, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text("Stop", color = CrimsonSoft, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+            } else if (!matchesCurrentQuery && query.length >= 2) {
+                Button(
+                    onClick = onAsk,
+                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text("✨ Generate Answer", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        if (running) {
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                color = CrimsonAccent,
+                trackColor = BorderSubtle,
+            )
+        }
+
+        if (topics.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                topics.forEach { t ->
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(BgDark)
+                            .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text(t, color = InkSecondary, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
+        error?.let {
+            Spacer(Modifier.height(8.dp))
+            Text(it, color = CrimsonSoft, fontSize = 12.5.sp)
+        }
+
+        if (activeBody.isNotBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = activeBody,
+                color = InkPrimary,
+                fontSize = 14.5.sp,
+                lineHeight = 22.sp,
+            )
+
+            if (activeSources.isNotEmpty() && !running) {
+                Spacer(Modifier.height(10.dp))
+                Text("Sources from your offline libraries:", color = InkSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    activeSources.forEachIndexed { idx, src ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(CardDark)
+                                .border(1.dp, GreenReady.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                .clickable { onOpenSource(src) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "[${idx + 1}] ${src.title}",
+                                color = InkPrimary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!running) {
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { onSendToOpenRead(result?.query ?: query, activeBody) },
+                        colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text("📖 Send to Open Read", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { onCopy(result?.query ?: query, activeBody) },
+                        border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Copy", color = InkPrimary, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrightKbQueryCard(
+    query: String,
+    asking: Boolean,
+    answer: BrightKbBridge.BrightKbAnswer?,
+    error: String?,
+    onAsk: () -> Unit,
+    onSendToOpenRead: (BrightKbBridge.BrightKbAnswer) -> Unit,
+    onCopy: (BrightKbBridge.BrightKbAnswer) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(CardElevated)
+            .border(1.dp, CrimsonAccent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+            .padding(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("⚡ BrightKB Bridge", color = CrimsonSoft, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Button(
+                onClick = onAsk,
+                enabled = !asking,
+                colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(if (asking) "Searching…" else "Ask BrightKB", fontSize = 12.sp)
+            }
+        }
+        if (asking) {
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(Modifier.fillMaxWidth(), color = CrimsonAccent, trackColor = BorderSubtle)
+        }
+        error?.let {
+            Spacer(Modifier.height(8.dp))
+            Text(it, color = CrimsonSoft, fontSize = 12.sp)
+        }
+        if (answer != null && answer.query.equals(query, ignoreCase = true)) {
+            Spacer(Modifier.height(10.dp))
+            Text(answer.answerText, color = InkPrimary, fontSize = 14.sp, lineHeight = 21.sp)
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onSendToOpenRead(answer) },
+                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text("📖 Send to Open Read", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = { onCopy(answer) },
+                    border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Copy", color = InkPrimary, fontSize = 13.sp)
+                }
+            }
+        }
+    }
+}

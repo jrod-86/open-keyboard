@@ -18,7 +18,13 @@ object ShuffleBag {
     private const val PREFS = "music_shuffle_bags"
     private const val MAX_STORED_BAGS = 60
 
+    /** test 462: one lock guards every bag mutation so concurrent callers can't interleave half-updates. */
+    private val lock = Any()
+
+    // test 462: whatever callers hand us, always keep the application context (no leaked Activity)
     @Volatile var appCtx: Context? = null
+        set(value) { field = value?.applicationContext }
+
     @Volatile private var activeKey: String? = null
     @Volatile private var activeSize: Int = 0
     @Volatile private var lastPlayedId: Long = -1L
@@ -40,22 +46,24 @@ object ShuffleBag {
     }
 
     /**
-     * Builds a no-repeat shuffle index order for [ids] (when 2 <= size <= 300):
+     * Builds a no-repeat shuffle index order for [ids] (when 2 <= unique songs <= 300):
      * all unplayed songs first (shuffled), then already-played songs (shuffled).
      * Resets the bag automatically once every song has been played, avoiding a boundary repeat.
-     * Returns null when size > 300 or size < 2 (caller falls back to normal shuffle).
+     * Returns null when the list has fewer than 2 unique songs or more than 300 entries (caller falls back to normal shuffle).
      */
-    fun buildOrder(ctx: Context, ids: List<Long>, pinIndex: Int = -1): IntArray? {
-        if (ids.size < 2 || ids.size > MAX_BAG_SIZE) {
+    fun buildOrder(ctx: Context, ids: List<Long>, pinIndex: Int = -1): IntArray? = synchronized(lock) {
+        // Keep only IDs that still exist in this playlist; test 462: size the bag by UNIQUE songs,
+        // so playlists containing duplicate tracks still reset cleanly once every unique track has played.
+        val idSet = ids.toHashSet()
+        val uniqueCount = idSet.size
+        if (uniqueCount < 2 || ids.size > MAX_BAG_SIZE) {
             activeKey = null
             activeSize = 0
-            return null
+            return@synchronized null
         }
         val key = keyFor(ids)
         val p = prefs(ctx)
         val stored = p.getString(key, null)?.split(',')?.mapNotNull { it.toLongOrNull() }?.toMutableSet() ?: HashSet()
-        // Keep only IDs that still exist in this playlist
-        val idSet = ids.toHashSet()
         stored.retainAll(idSet)
 
         val pinnedId = if (pinIndex in ids.indices) ids[pinIndex] else -1L
@@ -90,24 +98,24 @@ object ShuffleBag {
         for (i in playedIdx) order[k++] = i
 
         activeKey = key
-        activeSize = ids.size
+        activeSize = uniqueCount
         trimStoredBags(ctx, key)
-        return order
+        return@synchronized order
     }
 
     /** Prepares a no-repeat order to be installed the moment setMediaItems lands on ExoPlayer. Returns the first index to start on, or null for >300 songs. */
-    fun prepare(ids: List<Long>, pinIndex: Int = -1): Int? {
-        val ctx = appCtx ?: return null
-        val order = buildOrder(ctx, ids, pinIndex)
+    fun prepare(ids: List<Long>, pinIndex: Int = -1): Int? = synchronized(lock) {
+        val ctx = appCtx ?: return@synchronized null
+        val order = buildOrder(ctx, ids, pinIndex) // same lock: reentrant, no deadlock
         pendingOrder = order
         pendingSize = order?.size ?: 0
-        return order?.firstOrNull()
+        return@synchronized order?.firstOrNull()
     }
 
     /** Installs any prepared no-repeat ShuffleOrder onto [exo] (called from MusicService.onTimelineChanged). */
-    fun applyPending(exo: ExoPlayer) {
-        val order = pendingOrder ?: return
-        if (exo.mediaItemCount != pendingSize) return
+    fun applyPending(exo: ExoPlayer) = synchronized(lock) {
+        val order = pendingOrder ?: return@synchronized
+        if (exo.mediaItemCount != pendingSize) return@synchronized
         pendingOrder = null
         pendingSize = 0
         exo.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(order, System.nanoTime()))
@@ -115,37 +123,43 @@ object ShuffleBag {
 
     /** Applies a no-repeat ShuffleOrder for whatever queue is currently loaded in [exo] (when <= 300 songs). */
     fun applyForCurrentQueue(ctx: Context, exo: ExoPlayer) {
-        val n = exo.mediaItemCount
-        if (n < 2 || n > MAX_BAG_SIZE) { clearActive(); return }
-        val ids = List(n) { exo.getMediaItemAt(it).mediaId.toLongOrNull() ?: -(it.toLong() + 1L) }
-        val cur = exo.currentMediaItemIndex.takeIf { it in 0 until n } ?: -1
-        val order = buildOrder(ctx, ids, pinIndex = cur) ?: return
-        exo.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(order, System.nanoTime()))
+        synchronized(lock) {
+            val n = exo.mediaItemCount
+            if (n < 2 || n > MAX_BAG_SIZE) { clearActive(); return@synchronized }
+            val ids = List(n) { exo.getMediaItemAt(it).mediaId.toLongOrNull() ?: -(it.toLong() + 1L) }
+            val cur = exo.currentMediaItemIndex.takeIf { it in 0 until n } ?: -1
+            val order = buildOrder(ctx, ids, pinIndex = cur) ?: return@synchronized
+            exo.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(order, System.nanoTime()))
+        }
     }
 
     /** Called by MusicService when a song starts playing: marks it played in the active bag. */
     fun markPlayed(ctx: Context, songId: Long) {
         if (songId <= 0L) return
-        lastPlayedId = songId
-        val key = activeKey ?: return
-        val size = activeSize
-        if (size < 2 || size > MAX_BAG_SIZE) return
-        val p = prefs(ctx)
-        val set = p.getString(key, null)?.split(',')?.mapNotNull { it.toLongOrNull() }?.toMutableSet() ?: HashSet()
-        set.add(songId)
-        if (set.size >= size) {
-            // Every song in this <=300 playlist has now played — reset for the next cycle
-            p.edit().putString(key, "").apply()
-        } else {
-            p.edit().putString(key, set.joinToString(",")).apply()
+        synchronized(lock) {
+            lastPlayedId = songId
+            val key = activeKey ?: return@synchronized
+            val size = activeSize
+            if (size < 2 || size > MAX_BAG_SIZE) return@synchronized
+            val p = prefs(ctx)
+            val set = p.getString(key, null)?.split(',')?.mapNotNull { it.toLongOrNull() }?.toMutableSet() ?: HashSet()
+            set.add(songId)
+            if (set.size >= size) {
+                // Every unique song in this <=300 playlist has now played — reset for the next cycle
+                p.edit().putString(key, "").apply()
+            } else {
+                p.edit().putString(key, set.joinToString(",")).apply()
+            }
         }
     }
 
     fun clearActive() {
-        activeKey = null
-        activeSize = 0
-        pendingOrder = null
-        pendingSize = 0
+        synchronized(lock) {
+            activeKey = null
+            activeSize = 0
+            pendingOrder = null
+            pendingSize = 0
+        }
     }
 
     private fun trimStoredBags(ctx: Context, keepKey: String) {

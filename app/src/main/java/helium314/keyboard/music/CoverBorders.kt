@@ -268,11 +268,12 @@ object CoverBorders {
     ) {
         if (style !in 1..5) return
         val accent = Accent
+        val visible = MusicState.visibleState.value
         var t by remember { mutableFloatStateOf(0f) }
-        LaunchedEffect(style, playing) {
-            while (playing) {
-                t += 0.033f
-                delay(33)
+        LaunchedEffect(style, playing, visible) {
+            while (playing && visible) {
+                t += 0.042f
+                delay(42)
             }
         }
         val pad = 16.dp

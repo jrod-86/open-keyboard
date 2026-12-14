@@ -24,7 +24,8 @@ object ModelManager {
 
     private val known = listOf(
         Known("voice-models", "Voice typing", "Voice typing, Chat Talk mode, voice commands"),
-        Known("tts-models/kokoro-v1", "Kokoro voices", "TTS, Chat replies, Open Waves DJ"),
+        Known("tts-models/kokoro-v1", "Kokoro voices", "TTS, Open Chat, Open Read, Open Waves DJ"),
+        Known("tts-models/supertonic3-v1", "Supertonic 3 voices (44kHz)", "TTS, Open Chat, Open Read, Open Waves DJ"),
         Known("tts-models/zonos3-mini", "Zonos voices", "TTS, Open Waves DJ"),
         Known("tts-models/zonos3-clone", "Make a voice (cloning)", "TTS"),
         Known("tts-voices", "Voices you made", "TTS, Chat", userMade = true),
@@ -35,6 +36,7 @@ object ModelManager {
         Known("ocr-best", "Scan text (best)", "Scan text"),
         Known("sticker_sam", "Sticker cut-out", "Sticker maker"),
         Known("image_maker", "Local Image models", "Local Image"),
+        Known("knowledge-modules", "Open Search libraries", "Open Search"),
     )
 
     // the user's own things or small bits that aren't models
@@ -55,8 +57,8 @@ object ModelManager {
         listOfNotNull(ext, files).distinct().forEach { root ->
             File(root, "llm").listFiles()?.filter { it.isFile && !it.name.endsWith(".ok") && it.length() > 0 }?.forEach { f ->
                 val (name, usedBy) = when {
-                    f.name == WritingTools.QUICK.fileName -> "Writing model (Quick)" to "Smart compose, Writing help, AI writer, Chat, Open Waves DJ"
-                    f.name == WritingTools.BETTER.fileName -> "Writing model (Better)" to "Smart compose, Writing help, AI writer, Chat, Open Waves DJ"
+                    f.name == WritingTools.QUICK.fileName -> "Writing model (Quick)" to "Smart compose, Writing help, AI writer, Open Chat, Open Waves DJ, Open Search, Open Read"
+                    f.name == WritingTools.BETTER.fileName -> "Writing model (Better)" to "Smart compose, Writing help, AI writer, Open Chat, Open Waves DJ, Open Search, Open Read"
                     f.name.startsWith("madlad") -> "Khmer translator" to "Translate"
                     else -> f.name to "?"
                 }
@@ -109,6 +111,7 @@ object ModelManager {
             }
         }
         if (e.file.path.contains("kokoro")) runCatching { helium314.keyboard.tts.KokoroTts.release() }
+        if (e.file.path.contains("supertonic")) runCatching { helium314.keyboard.tts.SupertonicTts.release() }
         if (e.file.path.contains("zonos")) runCatching { helium314.keyboard.tts.ZonosTts.stop() }
         val ok = if (e.file.isDirectory) e.file.deleteRecursively() else e.file.delete().also { File(e.file.path + ".ok").delete() }
         WritingTools.forgetReady()
