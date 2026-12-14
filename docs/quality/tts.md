@@ -24,3 +24,11 @@
 1. **Never log user-facing or generated text to logcat:** Logging `"${line.length} chars"` gives you the exact same timing/debugging visibility without leaking private content into system logs.
 2. **Abort oversized downloads mid-stream, not just at the end:** You already had exact byte sizes and SHA-256 hashes for every Kokoro/Zonos/VoiceClone file — adding a 3-line `checkNotOversized(wrote, f.size)` inside the read loop stops a misbehaving server immediately instead of filling storage first.
 3. **Manual redirect loops beat `HttpURLConnection` auto-redirects:** `VoiceClone` previously relied on auto-redirects, which don't let you enforce `https://` on every hop; a 6-line manual loop reuses `checkedHttpsRedirect()` identically across all three downloaders.
+
+---
+
+## Round 5 — Part 2 Refactor Pass (2026-12-14)
+- **What was tidied:** Extracted `internal fun sha256Hex(digest: MessageDigest): String` in `app/src/main/java/helium314/keyboard/tts/KokoroTts.kt` (next to `checkedHttpsRedirect` and `checkNotOversized`) and replaced the three identical `digest.digest().joinToString("") { "%02x".format(it) }` expressions across `KokoroTts.kt`, `ZonosTts.kt`, and `VoiceClone.kt`. Added 1 unit test (`sha256HexMatchesKnownVectors`) in `TtsHardeningTest.kt`; all 77/77 TTS tests passed before and after.
+- **Lessons for Jarrod:**
+  1. **One copy of every formatting rule:** All three TTS model downloaders now format SHA-256 checksums through one helper, so they can never drift apart.
+  2. **Pure helpers are trivial to pin:** Moving that one-liner into `sha256Hex` let us verify it against standard SHA-256 test vectors (`""` and `"abc"`) with zero network calls.
