@@ -246,7 +246,7 @@ class ScanTextActivity : Activity() {
                 } }
                 disconnect()
             }
-            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val hex = sha256Hex(digest)
             if (hex != BEST_SHA256 || tmp.length() != BEST_SIZE) { tmp.delete(); return null }
             tmp.renameTo(target)
             runOnUiThread { status.text = "Reading the text…" }
