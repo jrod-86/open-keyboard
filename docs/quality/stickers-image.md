@@ -25,3 +25,11 @@
 1. **Measure real assets before picking a size cap:** Local Critic's Gate 2 check caught that a 50 MB download cap would have broken 7 of your existing sticker packs (`tuxedo-cat-animated.zip` is 101.9 MB!) — measuring against `origin/stickers` first let us set safe 200 MiB / 250 MiB caps with zero breakage.
 2. **Validate path segments in EVERY `ContentProvider` method, not just `openAssetFile`:** Any exported provider (like WhatsApp's sticker provider) can be queried by other apps; sharing one `safePathSegment()` helper across `query()` and `openAssetFile()` closes both doors.
 3. **Never use an unbounded `mutableMapOf<String, Bitmap>` for remote thumbnails:** Swapping to `LruCache<String, Bitmap>(64)` is a 3-line change that is both bounded and thread-safe.
+
+---
+
+## Round 5 — Part 2 Refactor Pass (2026-12-14)
+- **What was tidied:** Extracted `internal fun writeAtomically(dest: File, bytes: ByteArray, suffix: String)` in `app/src/main/java/helium314/keyboard/media/Media.kt`, deduplicating the temp-write-and-rename sequence shared by `MediaSender.sendPackSticker` and `MediaSender.prefetchAlts` while keeping exact temp suffixes (`".part" + threadId` and `".pre"`). Added 1 unit test (`writeAtomicallyCreatesParentDirsWritesBytesAndLeavesNoTempFile`) in `MediaUnitTest.kt`; all 38/38 media tests passed before and after.
+- **Lessons for Jarrod:**
+  1. **Atomic writes in one place:** Both sticker sending and background prefetching now share one temp-file-then-rename helper so partial files can never be seen.
+  2. **Pure file helpers are directly testable:** Pulling the file-write sequence out of the IME-bound `MediaSender` methods let us verify parent-dir creation, byte equality, and temp-file cleanup in a plain unit test.
