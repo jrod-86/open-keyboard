@@ -271,25 +271,6 @@ class ChatAiUnitTest {
         assertEquals("world is nice", SmartCompose.tidy("I said hello", "World is nice"))
     }
 
-    // ---------- AiWriter.voiceAsk ----------
-
-    @Test
-    fun voiceAskMatchesPoliteWritingRequests() {
-        assertTrue(AiWriter.voiceAsk.matches("write a birthday message"))
-        assertTrue(AiWriter.voiceAsk.matches("hey keyboard, can you write an email to mom"))
-        assertTrue(AiWriter.voiceAsk.matches("please draft a poem about rain"))
-        assertTrue(AiWriter.voiceAsk.matches("Could you write us a thank you note"))
-        assertTrue(AiWriter.voiceAsk.matches("WRITE A JOKE"))
-    }
-
-    @Test
-    fun voiceAskIgnoresUnrelatedSpeech() {
-        assertFalse(AiWriter.voiceAsk.matches("what's the weather today"))
-        assertFalse(AiWriter.voiceAsk.matches("write a car")) // no known "thing" noun
-        assertFalse(AiWriter.voiceAsk.matches("tell me a story about cats"))
-        assertFalse(AiWriter.voiceAsk.matches("read me the note"))
-    }
-
     // ---------- ChatActivity.REFUSAL & HEADING ----------
 
     @Test

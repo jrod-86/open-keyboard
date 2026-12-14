@@ -161,7 +161,7 @@ class VoiceInputController(
             return
         }
         finishKeyboardComposing()
-        pending.clear(); current = ""; committed.clear()
+        pending.clear(); current = ""
         region = VoicePrefs.region(ime)
         translateTo = helium314.keyboard.latin.MadladTranslator.voiceTarget(ime)
         translateTo?.let { tag ->
@@ -480,27 +480,7 @@ class VoiceInputController(
 
     /** Moves the spoken sentence to the waiting list and asks the accuracy model for its version. */
     private fun endSentence(session: Int, streamingText: String, audio: FloatArray) {
-        // Chat's box (Hands-free): "how are you today, send" sends, even said without a pause before "send" (test 206)
-        val chatBox = helium314.keyboard.latin.ChatActivity.isChatBox(ime.currentInputEditorInfo)
-        val saidSend = chatBox && VoiceCommands.endsWithSend(streamingText)
-        if (saidSend && VoiceCommands.withoutSend(streamingText).isBlank()) {
-            main.post { if (session == sessionId) { current = ""; render() } }
-            onFinal { main.post { if (session == sessionId) runAction(VoiceCommands.Action.SEND) } }
-            return
-        }
-        // "change dinner to lunch" / "make that shorter" (test 219): edits what was already written
-        VoiceCommands.edit(streamingText)?.let { edit ->
-            main.post { if (session == sessionId) { current = ""; render() } }
-            onFinal { main.post { if (session == sessionId) runEdit(edit, streamingText) } }
-            return
-        }
-        VoiceCommands.action(streamingText)?.let { action ->
-            main.post { if (session == sessionId) { current = ""; render() } }
-            // run after the sentences before it have been written
-            onFinal { main.post { if (session == sessionId) runAction(action) } }
-            return
-        }
-        val shown = formatStreaming(if (saidSend) VoiceCommands.withoutSend(streamingText) else streamingText)
+        val shown = formatStreaming(streamingText)
         main.post {
             if (session != sessionId) return@post
             pending.addLast(shown); current = ""
@@ -509,10 +489,7 @@ class VoiceInputController(
         onFinal {
             val final = runCatching { VoiceEngine.transcribeFinal(ime, audio) }
                 .onFailure { Log.e(TAG, "accuracy model failed", it) }.getOrNull()
-            var heard = final?.takeIf { it.isNotBlank() } ?: shown
-            // the accuracy model may hear the "send" the live one missed, or the other way round
-            val send = chatBox && (saidSend || VoiceCommands.endsWithSend(heard))
-            if (chatBox) heard = VoiceCommands.withoutSend(heard)
+            val heard = final?.takeIf { it.isNotBlank() } ?: shown
             val english = VoiceCommands.punctuate(VoiceSpelling.apply(heard, VoicePrefs.region(ime)))
             val to = translateTo
             val text = if (to == null) english
@@ -520,7 +497,6 @@ class VoiceInputController(
             main.post {
                 if (session != sessionId) return@post
                 commitOldest(text)
-                if (send) runAction(VoiceCommands.Action.SEND)
             }
         }
     }
@@ -543,8 +519,6 @@ class VoiceInputController(
         if (appClearedBox()) return
         pending.removeFirst()
         if (finalText.isBlank()) { render(); return } // only noise in that sentence
-        // "write a birthday message for my wife": the AI writer writes it instead
-        if (helium314.keyboard.latin.AiWriter.fromVoice(ime, finalText)) { if (running) stop(); render(); return }
         val ic = ic() ?: return
         ic.beginBatchEdit()
         val noLead = finalText.isEmpty() || finalText[0] in ",.!?;:…)\n"
@@ -554,8 +528,6 @@ class VoiceInputController(
         // inside this batch edit gets the text from before it (Claude app, 17 Nov logs): the first sentence into
         // an empty box looked like "the app sent the message" and the mic turned itself off.
         lastClearCheck = android.os.SystemClock.uptimeMillis()
-        committed.addLast(piece)
-        if (committed.size > 20) committed.removeFirst()
         needsLeadingSpace = !(finalText.endsWith("\n") || finalText.endsWith("("))
         wrote = true
         render()
@@ -589,87 +561,7 @@ class VoiceInputController(
         return true
     }
 
-    private val committed = ArrayDeque<String>()
     private var lastClearCheck = 0L
-
-    /** Spoken commands: "delete that", "send", "stop listening", "clear all". */
-    private fun runAction(action: VoiceCommands.Action) {
-        val ic = ic() ?: return
-        when (action) {
-            VoiceCommands.Action.DELETE_THAT -> {
-                val last = committed.removeLastOrNull() ?: return
-                if (ic.getTextBeforeCursor(last.length, 0)?.toString() == last) ic.deleteSurroundingText(last.length, 0)
-                val before = ic.getTextBeforeCursor(1, 0)
-                needsLeadingSpace = !before.isNullOrEmpty() && !before[0].isWhitespace()
-                resync()
-            }
-            VoiceCommands.Action.CLEAR_ALL -> {
-                ic.beginBatchEdit()
-                ic.finishComposingText()
-                ic.performContextMenuAction(android.R.id.selectAll)
-                ic.commitText("", 1)
-                ic.endBatchEdit()
-                committed.clear(); wrote = false; needsLeadingSpace = false
-                resync()
-            }
-            VoiceCommands.Action.STOP -> stop()
-            VoiceCommands.Action.SEND -> {
-                stop()
-                val options = ime.currentInputEditorInfo?.imeOptions ?: 0
-                val editorAction = options and android.view.inputmethod.EditorInfo.IME_MASK_ACTION
-                // Open Keyboard (test 227, Jarrod: "send message closed the keyboard and didn't send"): Done only closes
-                // the keyboard, it never sends. Most messaging apps have their own send button that a keyboard can't
-                // press, so in those the text just stays for you to send.
-                val sendLike = options and android.view.inputmethod.EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0 && (
-                        editorAction == android.view.inputmethod.EditorInfo.IME_ACTION_SEND ||
-                        editorAction == android.view.inputmethod.EditorInfo.IME_ACTION_GO ||
-                        editorAction == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH)
-                main.postDelayed({
-                    ic()?.finishComposingText()
-                    if (sendLike) ic()?.performEditorAction(editorAction)
-                    else toast("This app doesn't let keyboards send. Tap its send button.")
-                }, 300)
-            }
-        }
-    }
-
-    /**
-     * Runs a voice editing command. "change X to Y" swaps the last X in the text before the cursor (if X isn't there,
-     * it was a normal sentence after all and is typed as said). "make that shorter" runs that Writing help button.
-     */
-    private fun runEdit(edit: VoiceCommands.Edit, said: String) {
-        val ic = ic() ?: return
-        when (edit) {
-            is VoiceCommands.Edit.Replace -> {
-                val before = ic.getTextBeforeCursor(2000, 0)?.toString().orEmpty()
-                val at = before.lastIndexOf(edit.old, ignoreCase = true)
-                if (at < 0) {
-                    // not an edit after all: write it like any other sentence
-                    val text = formatStreaming(said)
-                    val noLead = text.isEmpty() || text[0] in ",.!?;:…)\n"
-                    ic.commitText((if (noLead) "" else lead()) + text, 1)
-                    needsLeadingSpace = true
-                    resync(); return
-                }
-                // keep a capital letter if the old word had one
-                val replacement = if (before[at].isUpperCase()) edit.new.replaceFirstChar { it.titlecase() } else edit.new
-                val after = before.length - (at + edit.old.length)
-                ic.beginBatchEdit()
-                ic.finishComposingText()
-                ic.deleteSurroundingText(before.length - at, 0)
-                ic.commitText(replacement + before.substring(at + edit.old.length), 1)
-                ic.endBatchEdit()
-                Log.i(TAG, "voice edit: replaced a word ($after characters after it kept)")
-                resync()
-            }
-            is VoiceCommands.Edit.Rewrite -> {
-                if (running) stop()
-                ic.finishComposingText()
-                resync()
-                if (!helium314.keyboard.latin.WritingTools.runNamed(ime, edit.label)) toast("Writing help needs its model downloaded first")
-            }
-        }
-    }
 
     private fun finishIfIdle() {
         if (running || pending.isNotEmpty()) return

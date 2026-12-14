@@ -11,11 +11,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * Safety-net tests for the voice typing feature (App 4, Job 4b): spoken commands, punctuation,
+ * Safety-net tests for the voice typing feature (App 4, Job 4b): punctuation,
  * spelling regions, model download URLs and voice preferences. Deterministic, no mic needed.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -26,120 +25,6 @@ class VoiceUnitTest {
     @Before
     fun setUp() {
         ctx = ApplicationProvider.getApplicationContext()
-        // Make every voice command switch explicitly on, so Plugins state left over from
-        // another test class (shared JVM) can never make these tests flake.
-        Plugins.set(ctx, "voice_commands", true)
-        for (id in listOf("vc_delete", "vc_send", "vc_stop", "vc_clear", "vc_punctuation", "vc_change", "vc_rewrite", "vc_write"))
-            Plugins.set(ctx, id, true)
-    }
-
-    // ---------- VoiceCommands.action ----------
-
-    @Test
-    fun `action recognises delete-that commands including capitals and punctuation`() {
-        assertEquals(VoiceCommands.Action.DELETE_THAT, VoiceCommands.action("delete that"))
-        assertEquals(VoiceCommands.Action.DELETE_THAT, VoiceCommands.action("Delete That."))
-        assertEquals(VoiceCommands.Action.DELETE_THAT, VoiceCommands.action("undo that"))
-        assertEquals(VoiceCommands.Action.DELETE_THAT, VoiceCommands.action("scratch that"))
-        assertEquals(VoiceCommands.Action.DELETE_THAT, VoiceCommands.action("delete"))
-    }
-
-    @Test
-    fun `action recognises common mis-hearings of delete that`() {
-        for (mishearing in listOf("delete it", "delete this", "delete the", "the lead that", "deleted that", "delete dat", "remove that", "erase that"))
-            assertEquals(VoiceCommands.Action.DELETE_THAT, VoiceCommands.action(mishearing), "mishearing: $mishearing")
-    }
-
-    @Test
-    fun `action only sends on a full send-message command`() {
-        assertNull(VoiceCommands.action("send"), "bare 'send' in a sentence must never send by accident")
-        assertEquals(VoiceCommands.Action.SEND, VoiceCommands.action("send message"))
-        assertEquals(VoiceCommands.Action.SEND, VoiceCommands.action("send the message"))
-        assertEquals(VoiceCommands.Action.SEND, VoiceCommands.action("Send My Message"))
-        assertNull(VoiceCommands.action("please send message now"), "not the whole sentence")
-    }
-
-    @Test
-    fun `action recognises stop and clear-all commands`() {
-        assertEquals(VoiceCommands.Action.STOP, VoiceCommands.action("stop listening"))
-        assertEquals(VoiceCommands.Action.STOP, VoiceCommands.action("stop voice typing"))
-        assertEquals(VoiceCommands.Action.CLEAR_ALL, VoiceCommands.action("clear all"))
-        assertEquals(VoiceCommands.Action.CLEAR_ALL, VoiceCommands.action("delete all"))
-        assertEquals(VoiceCommands.Action.CLEAR_ALL, VoiceCommands.action("clear everything"))
-    }
-
-    @Test
-    fun `action ignores ordinary sentences`() {
-        assertNull(VoiceCommands.action("I want to buy some milk for dinner"))
-        assertNull(VoiceCommands.action("the cat sat on the mat"))
-        assertNull(VoiceCommands.action(""))
-    }
-
-    // ---------- VoiceCommands.edit ----------
-
-    @Test
-    fun `edit replaces one phrase with another`() {
-        val edit = requireNotNull(VoiceCommands.edit("change dinner to lunch"))
-        assertTrue(edit is VoiceCommands.Edit.Replace)
-        val replace = edit as VoiceCommands.Edit.Replace
-        assertEquals("dinner", replace.old)
-        assertEquals("lunch", replace.new)
-
-        val replace2 = VoiceCommands.edit("replace colour with color") as VoiceCommands.Edit.Replace
-        assertEquals("colour", replace2.old)
-        assertEquals("color", replace2.new)
-
-        // trailing full stop is allowed
-        val punctuated = VoiceCommands.edit("change dinner to lunch.") as VoiceCommands.Edit.Replace
-        assertEquals("dinner", punctuated.old)
-        assertEquals("lunch", punctuated.new)
-    }
-
-    @Test
-    fun `edit accepts up to a four-word old phrase`() {
-        val edit = VoiceCommands.edit("change the big red apple to a pear") as VoiceCommands.Edit.Replace
-        assertEquals("the big red apple", edit.old)
-        assertEquals("a pear", edit.new)
-    }
-
-    @Test
-    fun `edit rejects an old phrase of more than four words`() {
-        assertNull(VoiceCommands.edit("change the very big red apple to a pear"))
-        assertNull(VoiceCommands.edit("replace the milk from the fridge with juice"))
-    }
-
-    @Test
-    fun `edit recognises rewrite commands`() {
-        val shorter = VoiceCommands.edit("make that shorter") as VoiceCommands.Edit.Rewrite
-        assertEquals("Shorter", shorter.label)
-        val friendlier = VoiceCommands.edit("make it a bit more friendly") as VoiceCommands.Edit.Rewrite
-        assertEquals("Friendlier", friendlier.label)
-        val professional = VoiceCommands.edit("make this more professional") as VoiceCommands.Edit.Rewrite
-        assertEquals("Professional", professional.label)
-    }
-
-    @Test
-    fun `edit ignores unknown rewrite labels and unrelated sentences`() {
-        assertNull(VoiceCommands.edit("make that rainbow"))
-        assertNull(VoiceCommands.edit("hello there how are you"))
-    }
-
-    // ---------- VoiceCommands.endsWithSend / withoutSend ----------
-
-    @Test
-    fun `trailing send is matched and stripped`() {
-        assertTrue(VoiceCommands.endsWithSend("hey there send"))
-        assertTrue(VoiceCommands.endsWithSend("hey there send it"))
-        assertTrue(VoiceCommands.endsWithSend("buy milk, send."))
-        assertEquals("hey there", VoiceCommands.withoutSend("hey there send"))
-        assertEquals("hey there", VoiceCommands.withoutSend("hey there send it"))
-        assertEquals("buy milk", VoiceCommands.withoutSend("buy milk, send."))
-    }
-
-    @Test
-    fun `send in the middle of a sentence is not a send command`() {
-        assertFalse(VoiceCommands.endsWithSend("send me the report"))
-        assertEquals("send me the report", VoiceCommands.withoutSend("send me the report"))
     }
 
     // ---------- VoiceCommands.punctuate ----------
@@ -147,6 +32,14 @@ class VoiceUnitTest {
     @Test
     fun `punctuate turns spoken comma into a comma`() {
         assertEquals("hello, world", VoiceCommands.punctuate("hello comma world"))
+    }
+
+    @Test
+    fun `punctuate works with no voice_commands plugin enabled`() {
+        // R6.6: spoken punctuation is always on during voice typing, no plugin switch needed
+        Plugins.set(ctx, "voice_commands", false)
+        assertEquals("hello, world", VoiceCommands.punctuate("hello comma world"))
+        assertEquals("\n", VoiceCommands.punctuate("new line"))
     }
 
     @Test
