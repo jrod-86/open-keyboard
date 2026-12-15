@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package helium314.keyboard.tts
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * R7-4 (Supertonic 3 chunking): chunking must split strictly at sentence boundaries, never
+ * mid-word, group short sentences up to the ceiling, and trim per-chunk edge silence without
+ * clicks. Plain JUnit — all functions under test are pure.
+ */
+class SupertonicChunkingTest {
+
+    // ---- splitSentences: strict sentence boundaries ----
+
+    @Test
+    fun `semicolons and colons do not split normal sentences`() {
+        val text = "one; two: three"
+        assertEquals(listOf(text), SupertonicTts.splitSentences(text))
+    }
+
+    @Test
+    fun `splits cleanly at dot exclamation question and newline`() {
+        val endings = listOf(".", "!", "?")
+        val sentences = (1..8).map {
+            "Sentence number $it with enough words to force the chunk buffer to flush" + endings[it % 3]
+        }
+        val text = sentences.take(4).joinToString(" ") + "\n" + sentences.drop(4).joinToString(" ")
+        val parts = SupertonicTts.splitSentences(text)
+        assertTrue("chunking must flush at boundaries, got: $parts", parts.size > 1)
+        for (p in parts) {
+            assertTrue("chunk must end at a sentence boundary: $p", endsAtSentenceBoundary(p))
+            assertFalse("chunk must not contain a newline: $p", p.contains('\n'))
+        }
+        assertEquals(text.replace("\n", " "), parts.joinToString(" "))
+    }
+
+    @Test
+    fun `short sentences are grouped but never exceed the ceiling`() {
+        val text = (1..40).joinToString(" ") { "Sentence number $it is short." }
+        val parts = SupertonicTts.splitSentences(text)
+        assertTrue("expected multiple chunks", parts.size > 1)
+        for (p in parts) {
+            assertTrue("chunk too long (${p.length}): $p", p.length <= SupertonicTts.CHUNK_CEILING)
+            assertTrue("chunk must end at a sentence boundary: $p", endsAtSentenceBoundary(p))
+        }
+        assertEquals(text, parts.joinToString(" "))
+    }
+
+    @Test
+    fun `overlong sentence is split at clause punctuation and reconstructs exactly`() {
+        val clause = "and then it kept going on for a very long while"
+        val sentence = (1..12).joinToString(", ") { "$clause $it" }
+        assertTrue(sentence.length > SupertonicTts.CHUNK_CEILING)
+        val parts = SupertonicTts.splitSentences(sentence)
+        assertTrue("expected clause splits", parts.size > 1)
+        assertEquals(sentence, parts.joinToString(" "))
+        for (p in parts) assertTrue("chunk too long (${p.length})", p.length <= SupertonicTts.CHUNK_CEILING)
+    }
+
+    @Test
+    fun `punctuation free long text splits at whitespace only and never mid-word`() {
+        val words = (1..200).joinToString(" ") { "word$it" }
+        assertTrue(words.length > SupertonicTts.CHUNK_CEILING)
+        val parts = SupertonicTts.splitSentences(words)
+        assertTrue("expected whitespace splits", parts.size > 1)
+        assertEquals(words, parts.joinToString(" "))
+        for (p in parts) {
+            assertTrue("chunk too long (${p.length})", p.length <= SupertonicTts.CHUNK_CEILING)
+            // every token is a whole word — a mid-word cut would leave a fragment like "rd123"
+            assertTrue("mid-word fragment in: $p", p.split(" ").all { it.startsWith("word") })
+        }
+    }
+
+    // ---- trimEdgeSilence ----
+
+    private fun tone(samples: Int, sr: Int): FloatArray =
+        FloatArray(samples) { (kotlin.math.sin(2.0 * Math.PI * 220.0 * it / sr)).toFloat() * 0.5f }
+
+    @Test
+    fun `trimEdgeSilence trims 500ms zeros around a 200ms tone within limits`() {
+        val sr = 1000
+        val input = FloatArray(500 + 200 + 500)
+        val t = tone(200, sr)
+        t.forEachIndexed { i, v -> input[500 + i] = v }
+        val out = SupertonicTts.trimEdgeSilence(input, sr)
+        assertTrue("too long after trim: ${out.size}", out.size <= 25 + 200 + 60)
+        assertTrue("all speech must be kept: ${out.size}", out.size >= 200)
+        var peak = 0f
+        for (v in out) peak = maxOf(peak, kotlin.math.abs(v))
+        assertTrue("speech lost during trim", peak >= 0.4f)
+        assertEquals("fade-in must start at zero", 0.0f, out[0], 1e-6f)
+        assertEquals("fade-out must end at zero", 0.0f, out[out.lastIndex], 1e-6f)
+    }
+
+    @Test
+    fun `trimEdgeSilence applies click-free fade to tone-only input`() {
+        val sr = 1000
+        val out = SupertonicTts.trimEdgeSilence(tone(200, sr), sr)
+        assertEquals(200, out.size)
+        assertEquals(0.0f, out[0], 1e-6f)
+        assertEquals(0.0f, out[out.lastIndex], 1e-6f)
+    }
+
+    @Test
+    fun `trimEdgeSilence handles all-silence and empty input safely`() {
+        val sr = 1000
+        assertEquals(0, SupertonicTts.trimEdgeSilence(FloatArray(500) { 0.001f }, sr).size)
+        assertEquals(0, SupertonicTts.trimEdgeSilence(FloatArray(0), sr).size)
+    }
+
+    // ---- generation config: no per-chunk double silence ----
+
+    @Test
+    fun `gen config has no per-chunk double silence padding`() {
+        val cfg = SupertonicTts.buildGenConfig(SupertonicTts.VOICES[0], 1.0f, 8)
+        val sd = cfg.extra?.get("silence_duration")
+        assertNotEquals("0.22", sd)
+        assertEquals("0.0", sd)
+    }
+
+    // ---- BookReader silence gating helper ----
+
+    @Test
+    fun `endsAtSentenceBoundary pins`() {
+        assertTrue(endsAtSentenceBoundary("Hello world."))
+        assertTrue(endsAtSentenceBoundary("He said, \"Hi!\""))
+        assertFalse(endsAtSentenceBoundary("walking down the road,"))
+        assertFalse(endsAtSentenceBoundary("walking down the road"))
+    }
+}

@@ -297,6 +297,7 @@ private class ReaderSpeaker {
         val samples: FloatArray,
         val wordEnds: FloatArray,
         val isParaEnd: Boolean,
+        val endsSentence: Boolean,
     )
 
     private class ScheduledChunk(
@@ -458,7 +459,7 @@ private class ReaderSpeaker {
         // Ordered 12-chunk queue of Futures: 2 parallel 2-thread Kokoro workers synthesize chunks k and k+1
         // simultaneously on 4 big cores (~1.9x throughput speedup, dropping RTF well below 1.0!)
         val pending = ArrayBlockingQueue<Future<ReadyChunk>>(12)
-        val endMarker = ReadyChunk(-1, 0, FloatArray(0), FloatArray(0), true)
+        val endMarker = ReadyChunk(-1, 0, FloatArray(0), FloatArray(0), true, true)
         val producerError = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val lastGenMs = java.util.concurrent.atomic.AtomicLong(0L)
         val lastAudioMs = java.util.concurrent.atomic.AtomicLong(0L)
@@ -503,6 +504,7 @@ private class ReaderSpeaker {
                         if (speakText.isEmpty()) continue
                         val paraIdxCopy = idx
                         val isLastInPara = ci == chunks.lastIndex
+                        val endsSentence = endsAtSentenceBoundary(cWords.joinToString(" "))
                         val seqNum = seq
                         val slot = seqNum % 2
                         seq++
@@ -548,7 +550,7 @@ private class ReaderSpeaker {
                                     val tag = if (isSupertonic) "st3" else "slot=$slot"
                                     android.util.Log.w("OpenReader", "Chunk #$n [$tag]: gen=${genMs}ms audio=${audioMs}ms rtf=${"%.2f".format(genMs.toFloat() / audioMs)} (${cWords.size}w, q=${pending.size}/12)")
                                 }
-                                ReadyChunk(paraIdxCopy, wOff, samples, wordTimeline(cWords), isLastInPara)
+                                ReadyChunk(paraIdxCopy, wOff, samples, wordTimeline(cWords), isLastInPara, endsSentence)
                             } catch (e: Exception) {
                                 if (gen.get() == myGen) producerError.compareAndSet(null, e.message ?: "Could not generate speech")
                                 endMarker
@@ -682,7 +684,7 @@ private class ReaderSpeaker {
                         val (spStart, spEnd) = speechBounds(ready.samples)
                         val silenceFrames = when {
                             ready.isParaEnd && ready.paraIndex + 1 < paragraphs.size -> (rate * 0.28f).toInt()
-                            !ready.isParaEnd -> (rate * 0.09f).toInt()
+                            ready.endsSentence -> (rate * 0.09f).toInt()
                             else -> 0
                         }
                         timeline.add(
@@ -2824,6 +2826,17 @@ private fun paginateParagraphs(paragraphs: List<String>, fontSize: Float): List<
     }
     pages += start until paragraphs.size
     return pages
+}
+
+/** True when [text] ends a sentence: last punctuation is `.`/`!`/`?`, optionally followed by closing quotes/brackets. */
+internal fun endsAtSentenceBoundary(text: String): Boolean {
+    val t = text.trimEnd()
+    if (t.isEmpty()) return false
+    var i = t.lastIndex
+    while (i >= 0 && (t[i] == '"' || t[i] == '\'' || t[i] == '\u201d' || t[i] == '\u2019' || t[i] == ')' || t[i] == ']')) i--
+    if (i < 0) return false
+    val c = t[i]
+    return c == '.' || c == '!' || c == '?'
 }
 
 private fun isSentenceEnd(word: String): Boolean {
