@@ -348,11 +348,13 @@ object SupertonicTts {
         val start = (first - leadKeep).coerceAtLeast(0)
         val end = (last + trailKeep).coerceAtMost(samples.lastIndex)
         val out = samples.copyOfRange(start, end + 1)
-        val fade = ((sampleRate * 0.005f).toInt()).coerceIn(1, out.size / 2)
-        for (i in 0 until fade) {
-            val g = 0.5f * (1f - kotlin.math.cos(Math.PI * i / fade).toFloat())
-            out[i] *= g
-            out[out.lastIndex - i] *= g
+        if (out.size >= 2) {
+            val fade = ((sampleRate * 0.005f).toInt()).coerceIn(1, out.size / 2)
+            for (i in 0 until fade) {
+                val g = 0.5f * (1f - kotlin.math.cos(Math.PI * i / fade).toFloat())
+                out[i] *= g
+                out[out.lastIndex - i] *= g
+            }
         }
         return out
     }
