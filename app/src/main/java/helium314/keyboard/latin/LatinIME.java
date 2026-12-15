@@ -827,10 +827,16 @@ public class LatinIME extends InputMethodService implements
      * handoff is only consumed into a real text field with a live connection;
      * Plugins.deliverPending keeps pending text on a refused commit for the next try.
      */
-    /** R7-2: one-shot retry for the AI writer handoff when the input connection is dead. */
-    private final Runnable mHandoffRetry = () -> deliverPendingHandoff(getCurrentInputEditorInfo());
+    /** R7-2: bounded retry for the AI writer handoff when the input connection is transiently dead. */
+    private int mHandoffRetriesLeft = 0;
+    private final Runnable mHandoffRetry = () -> deliverPendingHandoff(getCurrentInputEditorInfo(), false);
 
     private void deliverPendingHandoff(final EditorInfo editorInfo) {
+        deliverPendingHandoff(editorInfo, true);
+    }
+
+    private void deliverPendingHandoff(final EditorInfo editorInfo, final boolean resetRetries) {
+        if (resetRetries) mHandoffRetriesLeft = 3;
         final InputConnection pluginIc = getCurrentInputConnection();
         // R7-2: commitText() is one-way async Binder IPC and returns true even on a dead
         // editor, so probe the connection live BEFORE consuming the handoff or clearing
@@ -844,13 +850,16 @@ public class LatinIME extends InputMethodService implements
             }
         }
         if (Plugins.INSTANCE.deliverPending(pluginIc)) {
+            mHandoffRetriesLeft = 0;
             final ExtractedText ex = pluginIc.getExtractedText(new ExtractedTextRequest(), 0);
             if (ex != null && ex.selectionStart >= 0)
                 mInputLogic.resyncAfterVoiceInput(ex.startOffset + ex.selectionStart, ex.startOffset + ex.selectionEnd);
-        } else if (!liveIc && (AiWriterHandoff.INSTANCE.hasPending(this) || Plugins.INSTANCE.hasPending())) {
+        } else if (!liveIc && mHandoffRetriesLeft > 0
+                && (AiWriterHandoff.INSTANCE.hasPending(this) || Plugins.INSTANCE.hasPending())) {
             // R7-2: apps like Facebook Messenger fire a transient disconnected onStartInput
             // right after AiWriterActivity.finish(), then reconnect ~90 ms later without a
-            // second onStartInput. Retry once shortly so the writer's text is not lost.
+            // second onStartInput. Retry up to 3 times (360 ms total) so the writer's text is not lost.
+            mHandoffRetriesLeft--;
             mHandler.removeCallbacks(mHandoffRetry);
             mHandler.postDelayed(mHandoffRetry, 120L);
         }
