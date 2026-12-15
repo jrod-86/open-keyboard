@@ -21,7 +21,7 @@
 |---|---|---|---|---|---|---|---|---|
 | 1 | helium314.keyboard.CharacterIteratorTest | CharacterIteratorTest.kt | 4 | 2 | 2 | 0 | 40.2 s | **FAIL** |
 | 2 | helium314.keyboard.InputTest | InputTest.kt | 6 | 0 | 6 | 0 | 39.7 s | **FAIL** |
-| 3 | helium314.keyboard.ParserTest | KeyboardParserTest.kt | 46 | 42 | 4 | 0 | 39.7 s | **FAIL** |
+| 3 | helium314.keyboard.ParserTest | ParserTest.kt | 46 | 42 | 4 | 0 | 39.7 s | **FAIL** |
 | 4 | helium314.keyboard.KeySpecParserTest | KeySpecParserTest.kt | 2 | 2 | 0 | 0 | 22.9 s | PASS |
 | 5 | helium314.keyboard.LayoutTest | LayoutTest.kt | 1 | 1 | 0 | 0 | 23.2 s | PASS |
 | 6 | helium314.keyboard.PronounceTest | PronounceTest.kt | 1 | 1 | 0 | 0 | 23.6 s | PASS¹ |
@@ -50,12 +50,12 @@
 ² TagWriterTest returns early unless the `TAG_SAMPLES` env var is set — vacuous pass.
 ³ BuildEmojiDictTest is `Assume.assumeTrue(false)`-skipped unless the `EMOJI_COMBINED` env var is set.
 
-Note: `KeyboardParserTest.kt` declares `class ParserTest` (KeyboardParserTest.kt:47); `Shadows.kt` is a helper file, not a test class. 26 test classes in total.
+Note: `ParserTest.kt` declares `class ParserTest` (ParserTest.kt:47); `Shadows.kt` is a helper file, not a test class. 26 test classes in total.
 
 ## HANG results
 
 **No class HUNG.** All 26 completed within the 90 s limit. Contrary to the job spec's warning,
-`ParserTest` (KeyboardParserTest.kt) did **not** hang when run individually with `--tests` — it
+`ParserTest` (ParserTest.kt) did **not** hang when run individually with `--tests` — it
 finished in 39.7 s (46 tests, 4 failed). The hang presumably only occurs in the full unfiltered
 `testDebugUnitTest` run; per the spec, that run was never executed here.
 
@@ -76,11 +76,11 @@ So on Windows the fallback lookup throws `NoSuchElementException: Array contains
 On Android devices and on Linux/macOS CI the separator is `/`, so this does not occur there —
 it is a **test-environment (Robolectric-on-Windows) issue, not an app bug**. All parser code is
 unchanged since the HeliBoard import (`git log 3f8e152..HEAD` shows no changes to
-`keyboard_parser/`, `LayoutUtils.kt`, `LayoutType.kt`, or `KeyboardParserTest.kt`).
+`keyboard_parser/`, `LayoutUtils.kt`, `LayoutType.kt`, or `ParserTest.kt`).
 (The JVM stack traces report `LayoutUtils.kt:85`, but the file is 62 lines — stale/inlined debug info;
 the real throw site is LayoutUtils.kt:36.)
 
-### helium314.keyboard.ParserTest — 4 failures (KeyboardParserTest.kt)
+### helium314.keyboard.ParserTest — 4 failures (ParserTest.kt)
 
 All four are exactly the tests that load layouts **from assets** (the other 42 parse JSON strings
 inline and pass). Identical exception in all four:
@@ -90,10 +90,10 @@ createCacheLambda (80) → parseLayout (43) → KeyboardParser.parseLayout (63).
 
 | Method | File:line | Triage | Reason |
 |---|---|---|---|
-| `canLoadKeyboard` | KeyboardParserTest.kt:449 | Expected failure (test-only) | Loads `qwerty` from assets; empty `assets.list("layouts\main")` on Windows (root cause A). Passes on Linux/macOS/Android. |
-| `dvorak has 4 rows` | KeyboardParserTest.kt:456 | Expected failure (test-only) | Loads `dvorak` from assets; same root cause A. |
-| `de_DE has extra keys` | KeyboardParserTest.kt:463 | Expected failure (test-only) | Loads `qwertz+` (GERMANY) from assets; same root cause A. |
-| `popup key count does not depend on shift for (for simple layout)` | KeyboardParserTest.kt:476 | Expected failure (test-only) | Loads `qwerty` twice from assets; same root cause A. |
+| `canLoadKeyboard` | ParserTest.kt:449 | Expected failure (test-only) | Loads `qwerty` from assets; empty `assets.list("layouts\main")` on Windows (root cause A). Passes on Linux/macOS/Android. |
+| `dvorak has 4 rows` | ParserTest.kt:456 | Expected failure (test-only) | Loads `dvorak` from assets; same root cause A. |
+| `de_DE has extra keys` | ParserTest.kt:463 | Expected failure (test-only) | Loads `qwertz+` (GERMANY) from assets; same root cause A. |
+| `popup key count does not depend on shift for (for simple layout)` | ParserTest.kt:476 | Expected failure (test-only) | Loads `qwerty` twice from assets; same root cause A. |
 
 ### helium314.keyboard.InputTest — 6 failures (all tests)
 
