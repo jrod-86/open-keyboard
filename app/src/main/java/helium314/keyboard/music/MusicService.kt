@@ -80,6 +80,13 @@ internal fun reconcileSavedModes(savedShuffle: Boolean, savedRepeat: Int): Shuff
 internal fun shouldAnnounceOnTransition(reason: Int): Boolean = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
 
 /**
+ * Spec R7-3: mirror rule - every non-AUTO transition (SEEK, REPEAT, PLAYLIST_CHANGED)
+ * must discard any pending DJ announcement instead of speaking it later as a
+ * "late-ready intro" once the new song is already playing.
+ */
+internal fun shouldCancelPendingAnnouncement(reason: Int): Boolean = !shouldAnnounceOnTransition(reason)
+
+/**
  * Open Keyboard Music (test 229): plays music in the background, with lock screen, notification,
  * headphone and Bluetooth controls (Media3). Lives in its own ":music" process so it never slows typing.
  */
@@ -163,7 +170,11 @@ class MusicService : MediaLibraryService() {
                     PlayerWidget.update(this@MusicService)
                     // test 314: stem mode on: get this song and the next one split, and play the split versions
                     handler.post { runCatching { Stems.songChanged(this@MusicService) } }
-                    if (shouldAnnounceOnTransition(reason)) Announcer.songStarted(this@MusicService, mediaItem?.mediaId?.toLongOrNull())
+                    if (shouldAnnounceOnTransition(reason)) {
+                        Announcer.songStarted(this@MusicService, mediaItem?.mediaId?.toLongOrNull())
+                    } else if (shouldCancelPendingAnnouncement(reason)) {
+                        Announcer.cancelPending() // spec R7-3: manual skip / repeat / playlist change stay 100% silent
+                    }
                     // test 311: long tracks carry on from where you stopped
                     if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
                         val id = mediaItem?.mediaId?.toLongOrNull()
