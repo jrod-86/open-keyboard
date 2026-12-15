@@ -24,6 +24,9 @@ object SupertonicTts {
     private const val TAG = "SupertonicTts"
     const val RATE = 44100
 
+    /** Max characters per TTS chunk; sentences longer than this are split at clause punctuation. */
+    const val CHUNK_CEILING = 340
+
     class Voice(
         val id: String,
         val sid: Int,
@@ -172,7 +175,7 @@ object SupertonicTts {
                 ),
                 numThreads = threads,
             ),
-            maxNumSentences = 1,
+            maxNumSentences = 4,
         )
         val t0 = System.currentTimeMillis()
         val e = OfflineTts(config = config)
@@ -191,13 +194,13 @@ object SupertonicTts {
         }
     }
 
-    private fun buildGenConfig(voice: Voice, speed: Float, steps: Int): GenerationConfig = GenerationConfig(
+    internal fun buildGenConfig(voice: Voice, speed: Float, steps: Int): GenerationConfig = GenerationConfig(
         sid = voice.sid,
         speed = speed.coerceIn(0.6f, 1.8f),
         numSteps = steps.coerceIn(3, 12),
         extra = mapOf(
             "lang" to "en",
-            "silence_duration" to "0.22",
+            "silence_duration" to "0.0",
             "max_len" to "300",
         ),
     )
@@ -220,7 +223,7 @@ object SupertonicTts {
             val eng = engineLocked(ctx, maxThreads)
             if (isCancelled()) return FloatArray(0)
             val raw = eng.generateWithConfig(clean, buildGenConfig(voice, speed, steps)).samples
-            return polish(raw)
+            return trimEdgeSilence(polish(raw), RATE)
         } finally {
             lock.unlock()
         }
@@ -260,13 +263,26 @@ object SupertonicTts {
         }
     }
 
-    private fun splitSentences(text: String): List<String> {
-        val raw = text.split(Regex("(?<=[.!?;:])\\s+|\\n+")).map { it.trim() }.filter { it.isNotEmpty() }
-        if (raw.size <= 1) return listOf(text)
+    /**
+     * Splits text into TTS chunks strictly at sentence boundaries: `[.!?]+` followed by whitespace
+     * or a newline. Short sentences are grouped up to [CHUNK_CEILING] characters; a single sentence
+     * longer than that is split at clause punctuation (`,` `;` `:` em/en dash) with a whitespace
+     * fallback, never mid-word.
+     */
+    internal fun splitSentences(text: String): List<String> {
+        val sentences = text.split(Regex("\\n+|(?<=[.!?]+)\\s+")).map { it.trim() }.filter { it.isNotEmpty() }
         val out = ArrayList<String>()
         val buf = StringBuilder()
-        for (s in raw) {
-            if (buf.isNotEmpty() && buf.length + s.length > 220) {
+        for (s in sentences) {
+            if (s.length > CHUNK_CEILING) {
+                if (buf.isNotEmpty()) {
+                    out += buf.toString().trim()
+                    buf.setLength(0)
+                }
+                out += splitLongSentence(s)
+                continue
+            }
+            if (buf.isNotEmpty() && buf.length + 1 + s.length > CHUNK_CEILING) {
                 out += buf.toString().trim()
                 buf.setLength(0)
             }
@@ -274,6 +290,70 @@ object SupertonicTts {
             buf.append(s)
         }
         if (buf.isNotEmpty()) out += buf.toString().trim()
+        return out.filter { it.isNotEmpty() }
+    }
+
+    /** Splits one overlong sentence at clause punctuation near the ceiling, else at whitespace; never mid-word. */
+    private fun splitLongSentence(sentence: String): List<String> {
+        val out = ArrayList<String>()
+        var rest = sentence
+        while (rest.length > CHUNK_CEILING) {
+            var cut = -1
+            for (i in CHUNK_CEILING downTo 1) {
+                val c = rest[i - 1]
+                if (c == ',' || c == ';' || c == ':' || c == '\u2014' || c == '\u2013') {
+                    cut = i
+                    break
+                }
+            }
+            if (cut < 0) {
+                for (i in CHUNK_CEILING downTo 1) {
+                    if (rest[i - 1].isWhitespace()) {
+                        cut = i
+                        break
+                    }
+                }
+            }
+            if (cut < 0) cut = rest.length
+            out += rest.substring(0, cut).trim()
+            rest = rest.substring(cut).trim()
+        }
+        if (rest.isNotEmpty()) out += rest
+        return out
+    }
+
+    /**
+     * Trims leading/trailing silence from synthesized audio so chunks neither start nor end with
+     * dead air, then applies a ~5 ms cosine fade at both edges to avoid clicks.
+     */
+    internal fun trimEdgeSilence(
+        samples: FloatArray,
+        sampleRate: Int,
+        maxLeadMs: Int = 25,
+        maxTrailMs: Int = 60,
+        threshold: Float = 0.008f,
+    ): FloatArray {
+        if (samples.isEmpty()) return samples
+        var first = -1
+        var last = -1
+        for (i in samples.indices) {
+            if (kotlin.math.abs(samples[i]) >= threshold) {
+                if (first < 0) first = i
+                last = i
+            }
+        }
+        if (first < 0) return FloatArray(0)
+        val leadKeep = (sampleRate * maxLeadMs / 1000).coerceAtMost(first)
+        val trailKeep = (sampleRate * maxTrailMs / 1000).coerceAtMost(samples.lastIndex - last)
+        val start = (first - leadKeep).coerceAtLeast(0)
+        val end = (last + trailKeep).coerceAtMost(samples.lastIndex)
+        val out = samples.copyOfRange(start, end + 1)
+        val fade = ((sampleRate * 0.005f).toInt()).coerceIn(1, out.size / 2)
+        for (i in 0 until fade) {
+            val g = 0.5f * (1f - kotlin.math.cos(Math.PI * i / fade).toFloat())
+            out[i] *= g
+            out[out.lastIndex - i] *= g
+        }
         return out
     }
 
