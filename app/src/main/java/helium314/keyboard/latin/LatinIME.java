@@ -827,9 +827,16 @@ public class LatinIME extends InputMethodService implements
      * handoff is only consumed into a real text field with a live connection;
      * Plugins.deliverPending keeps pending text on a refused commit for the next try.
      */
+    /** R7-2: one-shot retry for the AI writer handoff when the input connection is dead. */
+    private final Runnable mHandoffRetry = () -> deliverPendingHandoff(getCurrentInputEditorInfo());
+
     private void deliverPendingHandoff(final EditorInfo editorInfo) {
         final InputConnection pluginIc = getCurrentInputConnection();
-        if (AiWriterHandoff.INSTANCE.shouldConsume(editorInfo, pluginIc != null)) {
+        // R7-2: commitText() is one-way async Binder IPC and returns true even on a dead
+        // editor, so probe the connection live BEFORE consuming the handoff or clearing
+        // Plugins.pending.
+        final boolean liveIc = AiWriterHandoff.INSTANCE.isConnectionLive(pluginIc);
+        if (AiWriterHandoff.INSTANCE.shouldConsume(editorInfo, liveIc)) {
             final AiWriterHandoff.Payload handoff = AiWriterHandoff.INSTANCE.consume(this);
             if (handoff != null) {
                 Plugins.INSTANCE.setPending(handoff.getText());
@@ -840,6 +847,12 @@ public class LatinIME extends InputMethodService implements
             final ExtractedText ex = pluginIc.getExtractedText(new ExtractedTextRequest(), 0);
             if (ex != null && ex.selectionStart >= 0)
                 mInputLogic.resyncAfterVoiceInput(ex.startOffset + ex.selectionStart, ex.startOffset + ex.selectionEnd);
+        } else if (!liveIc && (AiWriterHandoff.INSTANCE.hasPending(this) || Plugins.INSTANCE.hasPending())) {
+            // R7-2: apps like Facebook Messenger fire a transient disconnected onStartInput
+            // right after AiWriterActivity.finish(), then reconnect ~90 ms later without a
+            // second onStartInput. Retry once shortly so the writer's text is not lost.
+            mHandler.removeCallbacks(mHandoffRetry);
+            mHandler.postDelayed(mHandoffRetry, 120L);
         }
     }
 
@@ -1045,6 +1058,9 @@ public class LatinIME extends InputMethodService implements
             // Open Keyboard: coming back from copying a code in another app, offer it straight away
             if (hasSuggestionStripView() && isTextFieldEmpty() && tryShowClipboardSuggestion())
                 mSuggestionStripView.setToolbarVisibility(false);
+            // Open Keyboard (R7-2): coming back from AiWriterActivity, the real input connection
+            // may be live again even without a fresh onStartInput; try delivering handoffs too.
+            deliverPendingHandoff(getCurrentInputEditorInfo());
         }
     }
 
