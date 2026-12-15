@@ -34,6 +34,7 @@ object SupertonicTts {
         val female: Boolean,
         val flag: String,
         val about: String,
+        val grade: String = "",
     )
 
     private const val REPO =
@@ -42,19 +43,18 @@ object SupertonicTts {
     private class ModelFile(val localName: String, val size: Long, val sha: String)
 
     // 10 curated studio speakers in Supertonic 3 voice.bin (sid 0..4 Female F1..F5, sid 5..9 Male M1..M5)
+    // Jarrod's ratings; listed highest-rated first (see VoiceCatalog).
     val VOICES = listOf(
-        // Female
-        Voice("f1", 0, "Aria", true, "🇺🇸", "Warm & natural · studio default"),
-        Voice("f2", 1, "Maya", true, "🇺🇸", "Calm & smooth"),
-        Voice("f3", 2, "Chloe", true, "🇺🇸", "Bright & clear"),
-        Voice("f4", 3, "Zoe", true, "🇺🇸", "Crisp & energetic"),
-        Voice("f5", 4, "Clara", true, "🇬🇧", "Warm British narrator"),
-        // Male
-        Voice("m1", 5, "Liam", false, "🇺🇸", "Rich & steady narrator"),
-        Voice("m2", 6, "Noah", false, "🇺🇸", "Deep & resonant"),
-        Voice("m3", 7, "Ethan", false, "🇺🇸", "Lively & conversational"),
-        Voice("m4", 8, "Lucas", false, "🇺🇸", "Smooth & relaxed"),
-        Voice("m5", 9, "Arthur", false, "🇬🇧", "Refined British narrator"),
+        Voice("f1", 0, "Aria", true, "🇺🇸", "Warm & natural · studio default", "A+"),
+        Voice("m1", 5, "Liam", false, "🇺🇸", "Rich & steady narrator", "A+"),
+        Voice("f2", 1, "Maya", true, "🇺🇸", "Calm & smooth", "A"),
+        Voice("f3", 2, "Chloe", true, "🇺🇸", "Bright & clear", "A-"),
+        Voice("m4", 8, "Lucas", false, "🇺🇸", "Smooth & relaxed", "A-"),
+        Voice("m5", 9, "Arthur", false, "🇬🇧", "Refined British narrator", "A-"),
+        Voice("f5", 4, "Clara", true, "🇬🇧", "Warm British narrator", "B+"),
+        Voice("m3", 7, "Ethan", false, "🇺🇸", "Lively & conversational", "B+"),
+        Voice("m2", 6, "Noah", false, "🇺🇸", "Deep & resonant", "B"),
+        Voice("f4", 3, "Zoe", true, "🇺🇸", "Crisp & energetic", "C"),
     )
 
     private val FILES = listOf(

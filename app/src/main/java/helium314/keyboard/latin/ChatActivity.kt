@@ -30,6 +30,7 @@ import helium314.keyboard.media.UiKit
 import helium314.keyboard.tts.ChatSpeaker
 import helium314.keyboard.tts.TextToSpeechActivity
 import helium314.keyboard.tts.TtsVoice
+import helium314.keyboard.tts.VoicePickerDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
@@ -838,9 +839,10 @@ class ChatActivity : Activity(), Themed {
     /** Each character keeps their own voice; until one is picked, a fitting one (robots get different ones each). */
     private fun currentVoice(): TtsVoice? {
         val p = personality
+        val saved = prefs.getString("voice_" + p.id, null)
+        if (saved != null) ChatSpeaker.voices(this).firstOrNull { it.id == saved }?.let { return it }
         val voices = voicesFor(p)
         if (voices.isEmpty()) return null
-        voices.firstOrNull { it.id == prefs.getString("voice_" + p.id, null) }?.let { return it }
         val builtIn = voices
         return builtIn[ChatPersonalities.ALL.indexOf(p).coerceAtLeast(0) % builtIn.size]
     }
@@ -853,30 +855,15 @@ class ChatActivity : Activity(), Themed {
     }
 
     private fun pickVoice() {
-        val voices = voicesFor(personality)
-        if (voices.isEmpty()) { noVoices(); return }
-        val cur = currentVoice()
-        val labels = voices.map { v ->
-            val engine = when (v.engine) {
-                TextToSpeechActivity.SUPERTONIC -> "Supertonic"
-                else -> "Kokoro"
-            }
-            "${v.badge} ${v.name} · ${v.about} ($engine)"
+        if (voicesFor(personality).isEmpty()) { noVoices(); return }
+        VoicePickerDialog.show(this, "${personality.name}'s voice", currentVoice()?.id) { v ->
+            prefs.edit().putString("voice_" + personality.id, v.id).apply()
+            speakOn = true
+            refreshChips()
+            speaker.begin(v); speaker.add("Hi, I'm ${personality.name}. Let's chat!")
+            speaker.finish { updateSendButton() }
+            updateSendButton()
         }
-        AlertDialog.Builder(this)
-            .setTitle("${personality.name}'s voice")
-            .setSingleChoiceItems(labels.toTypedArray(), voices.indexOf(cur)) { d, which ->
-                prefs.edit().putString("voice_" + personality.id, voices[which].id).apply()
-                speakOn = true
-                d.dismiss()
-                refreshChips()
-                val v = voices[which]
-                speaker.begin(v); speaker.add("Hi, I'm ${personality.name}. Let's chat!")
-                speaker.finish { updateSendButton() }
-                updateSendButton()
-            }
-            .setNegativeButton("Close", null)
-            .show()
     }
 
     private fun noVoices() {

@@ -257,7 +257,7 @@ private data class ReaderVoice(
     val supertonic: SupertonicTts.Voice? = null,
 )
 
-private fun allKokoroVoices(): List<ReaderVoice> = KokoroTts.VOICES.map { v ->
+private fun allKokoroVoices(): List<ReaderVoice> = VoiceCatalog.sortByGrade(KokoroTts.VOICES) { it.grade }.map { v ->
     ReaderVoice(
         id = v.id,
         engine = TextToSpeechActivity.KOKORO,
@@ -270,14 +270,14 @@ private fun allKokoroVoices(): List<ReaderVoice> = KokoroTts.VOICES.map { v ->
     )
 }
 
-private fun allSupertonicVoices(): List<ReaderVoice> = SupertonicTts.VOICES.map { v ->
+private fun allSupertonicVoices(): List<ReaderVoice> = VoiceCatalog.sortByGrade(SupertonicTts.VOICES) { it.grade }.map { v ->
     ReaderVoice(
         id = "st_" + v.id,
         engine = TextToSpeechActivity.SUPERTONIC,
         name = v.name,
         flag = v.flag,
         female = v.female,
-        rankLabel = "HD",
+        rankLabel = v.grade.ifBlank { "—" },
         about = v.about,
         supertonic = v,
     )

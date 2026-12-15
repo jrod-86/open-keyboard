@@ -65,8 +65,8 @@ class TextToSpeechActivity : Activity(), Themed {
             SUPERTONIC, "pocket" -> SUPERTONIC
             else -> KOKORO
         }
-        val KOKORO_VOICES = KokoroTts.VOICES.map { TtsVoice(KOKORO, it.id, it.name, it.female, if (it.british) "🇬🇧" else "🇺🇸", it.about, kokoro = it) }
-        val SUPERTONIC_VOICES = SupertonicTts.VOICES.map { TtsVoice(SUPERTONIC, "st_" + it.id, it.name, it.female, it.flag, it.about, supertonic = it) }
+        val KOKORO_VOICES = KokoroTts.VOICES.map { TtsVoice(KOKORO, it.id, it.name, it.female, it.grade, it.about, kokoro = it) }
+        val SUPERTONIC_VOICES = SupertonicTts.VOICES.map { TtsVoice(SUPERTONIC, "st_" + it.id, it.name, it.female, it.grade, it.about, supertonic = it) }
     }
 
     private val prefs by lazy { getSharedPreferences("text_to_speech", MODE_PRIVATE) }
@@ -261,7 +261,7 @@ class TextToSpeechActivity : Activity(), Themed {
         buildVoices(); refresh(); warm()
     }
 
-    /** Voice cards, three to a row: women first, then men. */
+    /** Voice cards, three to a row: men first, then women; each section sorted highest-rated first. */
     private fun buildVoices() {
         voicesBox.removeAllViews(); voiceCards.clear()
         val all = voicesOf(engine)
@@ -273,7 +273,13 @@ class TextToSpeechActivity : Activity(), Themed {
             }
             voicesBox.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8f) })
         }
-        for (female in listOf(true, false)) rows(all.filter { it.female == female }.map { voiceCard(it) })
+        fun section(title: String, voices: List<TtsVoice>) {
+            if (voices.isEmpty()) return
+            voicesBox.addView(label(title))
+            rows(VoiceCatalog.sortByGrade(voices) { it.kokoro?.grade ?: it.supertonic?.grade ?: "" }.map { voiceCard(it) })
+        }
+        section("MALES", all.filter { !it.female })
+        section("FEMALES", all.filter { it.female })
     }
 
     private fun label(t: String) = TextView(this).apply {
