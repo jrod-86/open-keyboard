@@ -1175,6 +1175,26 @@ object Announcer {
         ready?.let { if (it.forId == id && speaking?.isActive != true) ready = null }
     }
 
+    /**
+     * Spec R7-3: a manual skip (SEEK), repeat (REPEAT) or playlist change (PLAYLIST_CHANGED)
+     * must be 100% silent from the DJ. Drops any pre-built intro, cancels in-flight synthesis
+     * and stops the speaking voice, so tick() can never fire a "late-ready intro" after a skip.
+     */
+    fun cancelPending() {
+        ready = null
+        makingJob?.cancel(); makingJob = null
+        making = -1
+        hush()
+    }
+
+    /** Spec R7-3 test hook: seed a pre-built ready clip (e.g. song B's intro) for unit tests. */
+    internal fun setReadyForTest(forId: Long, audio: FloatArray, rate: Int) {
+        ready = Ready(forId, audio, rate)
+    }
+
+    /** Spec R7-3 test hook: true while a pre-built ready clip is pending. */
+    internal fun hasReadyForTest(): Boolean = ready != null
+
     /** Smoothly ramps Eq.duck from its current value to [target] over [ms] ms. */
     private suspend fun fadeDuck(target: Float, ms: Long) {
         val start = Eq.duck

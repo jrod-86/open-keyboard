@@ -155,4 +155,32 @@ class ShuffleRepeatDjRuleTest {
             player.release()
         }
     }
+
+    // ---- spec R7-3: non-AUTO transitions must cancel any pending DJ announcement ----
+
+    @Test
+    fun onlyAutomaticTransitionsAnnounceCancelPendingMirrorRule() {
+        assertTrue(shouldCancelPendingAnnouncement(Player.MEDIA_ITEM_TRANSITION_REASON_SEEK))
+        assertTrue(shouldCancelPendingAnnouncement(Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED))
+        assertTrue(shouldCancelPendingAnnouncement(Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT))
+        assertFalse(shouldCancelPendingAnnouncement(Player.MEDIA_ITEM_TRANSITION_REASON_AUTO))
+        // mirror invariant with the announce rule for every known transition reason
+        for (reason in listOf(
+            Player.MEDIA_ITEM_TRANSITION_REASON_AUTO,
+            Player.MEDIA_ITEM_TRANSITION_REASON_SEEK,
+            Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT,
+            Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
+        )) {
+            assertEquals(!shouldAnnounceOnTransition(reason), shouldCancelPendingAnnouncement(reason))
+        }
+    }
+
+    @Test
+    fun cancelPendingClearsPreBuiltIntroSoLateReadyIntroCannotFire() {
+        // seed the pre-built song B intro that tick() would otherwise fire after a manual skip
+        Announcer.setReadyForTest(42L, floatArrayOf(0.1f, 0.2f, 0.3f), 24000)
+        assertTrue(Announcer.hasReadyForTest())
+        Announcer.cancelPending()
+        assertFalse("cancelPending() must drop the pre-built ready clip", Announcer.hasReadyForTest())
+    }
 }
