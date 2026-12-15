@@ -211,7 +211,7 @@ None of these violate the GPL-3.0-only rule for the shipped app (GPL-compatible 
 
 27 test files, **none** covering this audit surface:
 
-- Root: CharacterIteratorTest, InputTest, KeyboardParserTest, KeySpecParserTest, LayoutTest, PronounceTest, SaveGestureDataTest, Shadows, SpellCheckerTest, SubtypeTest, VoiceCloneTest, WordIteratorTest, XLinkTest.
+- Root: CharacterIteratorTest, InputTest, ParserTest, KeySpecParserTest, LayoutTest, PronounceTest, SaveGestureDataTest, Shadows, SpellCheckerTest, SubtypeTest, VoiceCloneTest, WordIteratorTest, XLinkTest.
 - `latin/`: DictionaryTest, InputLogicTest, LocaleUtilsTest, ScriptUtilsTest, StringUtilsTest, SuggestTest.
 - `media/StickerSharePolicyTest`; `music/`: ChromaprintTest, LoudnessTest, PlaylistImportTest, PopularityTest, StemsTest, TagWriterTest; `tools/BuildEmojiDictTest`.
 
