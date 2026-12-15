@@ -3,6 +3,7 @@ package helium314.keyboard.settings.preferences
 
 import android.content.Intent
 import android.content.SharedPreferences
+import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import androidx.activity.compose.ManagedActivityResultLauncher
@@ -47,7 +48,7 @@ import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -115,29 +116,40 @@ fun BackupRestorePreference(setting: Setting) {
 private fun backupLauncher(onError: (String) -> Unit): ManagedActivityResultLauncher<Intent, ActivityResult> {
     val ctx = LocalContext.current
     return filePicker { uri ->
-        val wait = CountDownLatch(1)
         val password = pendingPassword
         pendingPassword = null
         val plainFile = File(ctx.cacheDir, "backup-plain.tmp")
-        ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
-            try {
-                val target = if (password != null) plainFile.outputStream() else ctx.getActivity()?.contentResolver?.openOutputStream(uri)
-                target?.use { os ->
-                    writeBackupZip(ctx, os)
-                }
-                if (password != null) {
-                    ctx.getActivity()?.contentResolver?.openOutputStream(uri)?.use { BackupCrypto.encrypt(plainFile, it, password) }
-                }
-            } catch (t: Throwable) {
-                onError("b" + t.message)
-                Log.w("AdvancedScreen", "error during backup", t)
-            } finally {
-                plainFile.delete()
-                password?.fill(' ')
-                wait.countDown()
+        runBackupToUri(ctx, uri, password, plainFile, onError)
+    }
+}
+
+/**
+ * Open Keyboard (R7-1): runs the backup on the background executor WITHOUT blocking the main
+ * thread (the old latch-based wait ANR'd the UI while the SAF stream was slow).
+ * Errors are posted back to the main looper; the in-flight flag is always cleared when done.
+ */
+internal fun runBackupToUri(
+    ctx: android.content.Context, uri: android.net.Uri, password: CharArray?, plainFile: File,
+    onError: (String) -> Unit,
+) {
+    if (!backupOrRestoreInFlight.compareAndSet(false, true)) return
+    ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
+        try {
+            val target = if (password != null) plainFile.outputStream() else ctx.contentResolver.openOutputStream(uri)
+            target?.use { os ->
+                writeBackupZip(ctx, os)
             }
+            if (password != null) {
+                ctx.contentResolver.openOutputStream(uri)?.use { BackupCrypto.encrypt(plainFile, it, password) }
+            }
+        } catch (t: Throwable) {
+            Handler(Looper.getMainLooper()).post { onError("b" + t.message) }
+            Log.w("AdvancedScreen", "error during backup", t)
+        } finally {
+            plainFile.delete()
+            password?.fill(' ')
+            backupOrRestoreInFlight.set(false)
         }
-        wait.await()
     }
 }
 
@@ -150,8 +162,9 @@ private fun restoreLauncher(onLocked: (android.net.Uri) -> Unit, onError: (Strin
     }
 }
 
-private fun doRestore(ctx: android.content.Context, uri: android.net.Uri, password: CharArray?, onError: (String) -> Unit) {
-        val wait = CountDownLatch(1)
+internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, password: CharArray?, onError: (String) -> Unit) {
+        if (!backupOrRestoreInFlight.compareAndSet(false, true)) return
+        val mainHandler = Handler(Looper.getMainLooper())
         ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
             val restoredDb = ctx.getDatabasePath(Database.NAME + "_restored")
             val oldPrefs = ctx.prefs().all.toMap()
@@ -161,7 +174,7 @@ private fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passwo
             val filesDir2 = File(filesDir.absolutePath + "2")
             val deviceProtectedFilesDir2 = File(deviceProtectedFilesDir.absolutePath + "2")
             filesDir.renameTo(filesDir2)
-            deviceProtectedFilesDir2.renameTo(deviceProtectedFilesDir2)
+            deviceProtectedFilesDir.renameTo(deviceProtectedFilesDir2)
             try {
                 var anyMatch = false
                 val plainFile = File(ctx.cacheDir, "restore-plain.tmp")
@@ -236,9 +249,9 @@ private fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passwo
                 File(filesDir2, "voice-models").takeIf { it.isDirectory }?.renameTo(File(filesDir, "voice-models"))
                 filesDir2.deleteRecursively()
                 deviceProtectedFilesDir2.deleteRecursively()
-                if (Looper.myLooper() == null)
-                    Looper.prepare()
-                Toast.makeText(ctx, ctx.getString(R.string.backup_restored), Toast.LENGTH_LONG).show()
+                mainHandler.post {
+                    Toast.makeText(ctx, ctx.getString(R.string.backup_restored), Toast.LENGTH_LONG).show()
+                }
             } catch (t: Throwable) {
                 filesDir.deleteRecursively()
                 filesDir2.renameTo(filesDir)
@@ -252,24 +265,27 @@ private fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passwo
                     clear()
                     putAllFromMap(this, oldProtectedPrefs)
                 }
-                onError("r" + t.message)
+                mainHandler.post { onError("r" + t.message) }
                 Log.w("AdvancedScreen", "error during restore", t)
             } finally {
-                wait.countDown()
+                password?.fill(' ')
+                backupOrRestoreInFlight.set(false)
+            }
+            // Post-restore reload: always run it (as before), but on the main thread.
+            mainHandler.post {
+                checkVersionUpgrade(ctx)
+                transferOldPinnedClips(ctx)
+                Settings.getInstance().startListener()
+                SubtypeSettings.reloadEnabledSubtypes(ctx)
+                val newDictBroadcast = Intent(DictionaryPackConstants.NEW_DICTIONARY_INTENT_ACTION)
+                ctx.sendBroadcast(newDictBroadcast)
+                LayoutUtilsCustom.onLayoutFileChanged()
+                LayoutUtilsCustom.removeMissingLayouts(ctx)
+                (ctx.getActivity() as? SettingsActivity)?.prefChanged()
+                SupportedEmojis.load(ctx)
+                KeyboardSwitcher.getInstance().setThemeNeedsReload()
             }
         }
-        wait.await()
-        checkVersionUpgrade(ctx)
-        transferOldPinnedClips(ctx)
-        Settings.getInstance().startListener()
-        SubtypeSettings.reloadEnabledSubtypes(ctx)
-        val newDictBroadcast = Intent(DictionaryPackConstants.NEW_DICTIONARY_INTENT_ACTION)
-        ctx.getActivity()?.sendBroadcast(newDictBroadcast)
-        LayoutUtilsCustom.onLayoutFileChanged()
-        LayoutUtilsCustom.removeMissingLayouts(ctx)
-        (ctx.getActivity() as? SettingsActivity)?.prefChanged()
-        SupportedEmojis.load(ctx)
-        KeyboardSwitcher.getInstance().setThemeNeedsReload()
     }
 
 @Suppress("UNCHECKED_CAST") // it is checked... but whatever (except string set, because can't check for that))
@@ -413,6 +429,9 @@ internal val backupFilePatterns by lazy { listOf(
 
 private var pendingPassword: CharArray? = null
 
+/** Open Keyboard (R7-1): guards against two backup/restore runs overlapping each other. */
+internal val backupOrRestoreInFlight = AtomicBoolean(false)
+
 private fun launchBackup(ctx: android.content.Context, launcher: ManagedActivityResultLauncher<Intent, ActivityResult>) {
     val currentDate = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Calendar.getInstance().time)
     val locked = pendingPassword != null
@@ -420,7 +439,8 @@ private fun launchBackup(ctx: android.content.Context, launcher: ManagedActivity
     val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
         .setType(if (locked) "application/octet-stream" else "application/zip")
         .putExtra(Intent.EXTRA_TITLE, name)
-    launcher.launch(intent)
+    runCatching { launcher.launch(intent) }
+        .onFailure { Log.w("AdvancedScreen", "could not open the backup file picker", it) }
 }
 
 @Composable
