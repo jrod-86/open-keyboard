@@ -177,10 +177,16 @@ object Plugins {
     fun deliverPending(ic: InputConnection?): Boolean {
         val text = pending ?: return false
         ic ?: return false
+        // Open Keyboard (R7-2): commitText() returns true even on a dead editor, so probe
+        // the connection live first; keep pending for the retry when it is not.
+        if (!AiWriterHandoff.isConnectionLive(ic)) return false
         if (!ic.commitText(text, 1)) return false // commit refused: keep pending for the next try
         pending = null
         return true
     }
+
+    /** Open Keyboard (R7-2): non-destructive check that an answer is waiting to be typed. */
+    fun hasPending(): Boolean = pending != null
 
     fun setPending(text: String) { pending = text }
 }

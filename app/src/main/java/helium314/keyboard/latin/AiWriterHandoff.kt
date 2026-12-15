@@ -14,6 +14,8 @@ package helium314.keyboard.latin
 import android.content.Context
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
 import org.json.JSONObject
 import java.io.File
 
@@ -34,6 +36,24 @@ object AiWriterHandoff {
         if (editorInfo.privateImeOptions == AiWriter.MIC_OPTION) return false
         return hasConnection
     }
+
+    /**
+     * Open Keyboard (R7-2): is this [InputConnection] still attached to a live editor?
+     * `commitText()` is one-way async Binder IPC and returns true even on a dead editor,
+     * so probe it synchronously first. A disconnected IC answers null to both queries;
+     * only a null [ic] or a definite double-null answer means dead. No side effects,
+     * and no user text is ever logged here.
+     */
+    fun isConnectionLive(ic: InputConnection?): Boolean {
+        if (ic == null) return false
+        return runCatching {
+            ic.getExtractedText(ExtractedTextRequest(), 0) != null
+                || ic.getTextBeforeCursor(1, 0) != null
+        }.getOrDefault(false)
+    }
+
+    /** Open Keyboard (R7-2): non-destructive check that a handoff is waiting. */
+    fun hasPending(ctx: Context): Boolean = File(ctx.noBackupFilesDir, FILE_NAME).exists()
 
     fun write(ctx: Context, text: String, undoOriginal: String, undoResult: String) {
         val dir = ctx.noBackupFilesDir

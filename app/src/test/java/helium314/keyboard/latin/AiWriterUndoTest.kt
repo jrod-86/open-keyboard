@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Context
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
@@ -25,6 +27,10 @@ class AiWriterUndoTest {
     @Test
     fun pluginPendingTextIsCommittedOnceAndCleared() {
         val ic = Mockito.mock(InputConnection::class.java)
+        // R7-2: a live connection must answer the liveness probe, otherwise deliverPending
+        // refuses at the probe before it ever reaches commitText.
+        Mockito.`when`(ic.getExtractedText(Mockito.any(ExtractedTextRequest::class.java), Mockito.anyInt()))
+            .thenReturn(ExtractedText())
         // deliverPending now only clears pending when the commit is accepted, so stub it true.
         Mockito.`when`(ic.commitText("hello from the plugin", 1)).thenReturn(true)
         Plugins.setPending("hello from the plugin")
@@ -38,6 +44,12 @@ class AiWriterUndoTest {
     fun pluginPendingTextSurvivesRefusedCommitsAndRetriesUntilAccepted() {
         val good = Mockito.mock(InputConnection::class.java)
         val refusing = Mockito.mock(InputConnection::class.java)
+        // R7-2: both connections must pass the liveness probe, so the refused-commit path
+        // (not a dead-connection refusal) is what gets exercised.
+        Mockito.`when`(good.getExtractedText(Mockito.any(ExtractedTextRequest::class.java), Mockito.anyInt()))
+            .thenReturn(ExtractedText())
+        Mockito.`when`(refusing.getExtractedText(Mockito.any(ExtractedTextRequest::class.java), Mockito.anyInt()))
+            .thenReturn(ExtractedText())
         Mockito.`when`(refusing.commitText("kept answer", 1)).thenReturn(false)
         Plugins.setPending("kept answer")
         assertFalse(Plugins.deliverPending(null), "null connection must not deliver")
@@ -71,8 +83,13 @@ class AiWriterUndoTest {
             // Transient failures must not lose the text (R6-3):
             assertFalse(Plugins.deliverPending(null), "cycle $cycle: a null IC keeps pending")
             val refusing = Mockito.mock(InputConnection::class.java)
+            // R7-2: live-connection stubs so deliverPending reaches commitText.
+            Mockito.`when`(refusing.getExtractedText(Mockito.any(ExtractedTextRequest::class.java), Mockito.anyInt()))
+                .thenReturn(ExtractedText())
             Mockito.`when`(refusing.commitText(result, 1)).thenReturn(false)
             assertFalse(Plugins.deliverPending(refusing), "cycle $cycle: a refused commit keeps pending")
+            Mockito.`when`(ic.getExtractedText(Mockito.any(ExtractedTextRequest::class.java), Mockito.anyInt()))
+                .thenReturn(ExtractedText())
             Mockito.`when`(ic.commitText(result, 1)).thenReturn(true)
             assertTrue(Plugins.deliverPending(ic), "cycle $cycle: text delivered")
             assertFalse(handoffFile(ctx).exists(), "cycle $cycle: handoff file consumed")
@@ -106,6 +123,90 @@ class AiWriterUndoTest {
             "the writer's own talk box must not consume the handoff"
         )
         assertFalse(AiWriterHandoff.shouldConsume(realField, false), "no input connection")
+    }
+
+    @Test
+    fun isConnectionLiveProbesBothQueriesAndNeverCrashes() {
+        assertFalse(AiWriterHandoff.isConnectionLive(null), "null connection is not live")
+        val dead = Mockito.mock(InputConnection::class.java)
+        // Mockito's default answers are null for both queries: a disconnected IC.
+        assertFalse(AiWriterHandoff.isConnectionLive(dead), "both queries null: disconnected")
+        val extractedLive = Mockito.mock(InputConnection::class.java)
+        Mockito.`when`(extractedLive.getExtractedText(Mockito.any(ExtractedTextRequest::class.java), Mockito.anyInt()))
+            .thenReturn(ExtractedText())
+        assertTrue(AiWriterHandoff.isConnectionLive(extractedLive), "extracted text answers: live")
+        val cursorLive = Mockito.mock(InputConnection::class.java)
+        Mockito.`when`(cursorLive.getTextBeforeCursor(1, 0)).thenReturn("")
+        assertTrue(AiWriterHandoff.isConnectionLive(cursorLive), "before-cursor answers: live")
+        val crashing = Mockito.mock(InputConnection::class.java)
+        Mockito.`when`(crashing.getExtractedText(Mockito.any(ExtractedTextRequest::class.java), Mockito.anyInt()))
+            .thenThrow(RuntimeException("dead binder"))
+        Mockito.`when`(crashing.getTextBeforeCursor(1, 0)).thenThrow(RuntimeException("dead binder"))
+        assertFalse(AiWriterHandoff.isConnectionLive(crashing), "a crashing probe is not live")
+    }
+
+    @Test
+    fun disconnectedIcDefersHandoffAndPendingUntilLiveIcArrives() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        handoffFile(ctx).delete()
+        // Simulate the :chat process having written the writer's answer to the handoff file:
+        AiWriterHandoff.write(ctx, "messenger answer", "", "messenger answer")
+        assertTrue(AiWriterHandoff.hasPending(ctx), "the written handoff must be reported")
+        val realField = EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT }
+        // Messenger fires a transient onStartInput with a disconnected IC right after
+        // AiWriterActivity.finish(), then reconnects ~90 ms later.
+        val deadIc = Mockito.mock(InputConnection::class.java) // both liveness probes answer null
+        assertFalse(AiWriterHandoff.isConnectionLive(deadIc), "the transient IC must probe as dead")
+        assertFalse(
+            AiWriterHandoff.shouldConsume(realField, AiWriterHandoff.isConnectionLive(deadIc)),
+            "a dead connection must not consume the handoff"
+        )
+        assertTrue(AiWriterHandoff.hasPending(ctx), "the handoff file must still be there")
+        Plugins.setPending("messenger answer")
+        assertFalse(Plugins.deliverPending(deadIc), "a dead connection must refuse the commit")
+        Mockito.verify(deadIc, Mockito.never()).commitText(Mockito.anyString(), Mockito.anyInt())
+        assertTrue(Plugins.hasPending(), "pending text must survive the dead connection")
+        assertTrue(handoffFile(ctx).exists(), "the handoff file must not be consumed on a dead IC")
+        // The real InputConnection arrives ~90 ms later:
+        val liveIc = Mockito.mock(InputConnection::class.java)
+        Mockito.`when`(liveIc.getExtractedText(Mockito.any(ExtractedTextRequest::class.java), Mockito.anyInt()))
+            .thenReturn(ExtractedText())
+        Mockito.`when`(liveIc.commitText("messenger answer", 1)).thenReturn(true)
+        assertTrue(AiWriterHandoff.isConnectionLive(liveIc), "the reconnected IC probes as live")
+        assertTrue(
+            AiWriterHandoff.shouldConsume(realField, AiWriterHandoff.isConnectionLive(liveIc)),
+            "a live connection must consume the handoff"
+        )
+        val payload = AiWriterHandoff.consume(ctx)
+        assertNotNull(payload, "the payload must survive until the real connection arrives")
+        Plugins.setPending(payload.text)
+        assertTrue(Plugins.deliverPending(liveIc), "the text must be delivered on the live connection")
+        Mockito.verify(liveIc).commitText("messenger answer", 1)
+        assertFalse(Plugins.hasPending(), "pending cleared after delivery")
+        assertFalse(handoffFile(ctx).exists(), "handoff file gone after consumption")
+    }
+
+    @Test
+    fun hasPendingIsNonDestructive() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        handoffFile(ctx).delete()
+        assertFalse(AiWriterHandoff.hasPending(ctx), "no handoff yet")
+        assertFalse(Plugins.hasPending(), "no pending text yet")
+        AiWriterHandoff.write(ctx, "kept for later", "", "kept for later")
+        assertTrue(AiWriterHandoff.hasPending(ctx), "written handoff must be pending")
+        Plugins.setPending("kept for later")
+        assertTrue(Plugins.hasPending(), "pending text must be reported")
+        // Repeated checks must not consume anything:
+        assertTrue(AiWriterHandoff.hasPending(ctx), "hasPending must not consume the file")
+        assertTrue(Plugins.hasPending(), "hasPending must not clear pending")
+        val payload = AiWriterHandoff.consume(ctx)
+        assertEquals("kept for later", payload?.text)
+        val liveIc = Mockito.mock(InputConnection::class.java)
+        Mockito.`when`(liveIc.getExtractedText(Mockito.any(ExtractedTextRequest::class.java), Mockito.anyInt()))
+            .thenReturn(ExtractedText())
+        Mockito.`when`(liveIc.commitText("kept for later", 1)).thenReturn(true)
+        assertTrue(Plugins.deliverPending(liveIc), "deliver the leftover pending text (keeps isolation)")
+        assertFalse(Plugins.hasPending(), "pending cleared at the end of the test")
     }
 
     @Test
