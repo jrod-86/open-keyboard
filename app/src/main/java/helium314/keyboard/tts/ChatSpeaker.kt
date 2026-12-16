@@ -33,6 +33,9 @@ class ChatSpeaker(context: Context) {
         private val END = Any()
 
         /** The voices Open Chat can speak with: fast real-time Supertonic 3 + Kokoro. Zonos removed from Open Chat (test 452/454, Jarrod). */
+        /** Reading speed is snapped to 5% steps and clamped to 0.5f..2.0f (Open Read behaviour). */
+        internal fun clampedSpeed(speed: Float): Float = VoicePickerDialog.clampSpeed(speed)
+
         fun voices(ctx: Context): List<TtsVoice> {
             val out = ArrayList<TtsVoice>()
             if (SupertonicTts.installed(ctx)) out += TextToSpeechActivity.SUPERTONIC_VOICES
@@ -79,10 +82,10 @@ class ChatSpeaker(context: Context) {
     val speaking get() = session?.let { !it.stopped && !it.finishedPlaying } ?: false
 
     /** Starts a new reply in [voice]; anything still being said stops. */
-    fun begin(voice: TtsVoice) {
+    fun begin(voice: TtsVoice, speed: Float = 1.0f) {
         stop()
         main.removeCallbacks(releaser)
-        session = Session(voice).also { it.start() }
+        session = Session(voice, clampedSpeed(speed)).also { it.start() }
     }
 
     /** Adds the next sentence(s) of the reply. */
@@ -122,7 +125,7 @@ class ChatSpeaker(context: Context) {
         Log.i(TAG, "voice engines freed")
     }
 
-    private inner class Session(val voice: TtsVoice) {
+    private inner class Session(val voice: TtsVoice, private val ttsSpeed: Float) {
         val sentences = LinkedBlockingQueue<Any>()
         private val audio = LinkedBlockingQueue<Any>()
         @Volatile var stopped = false
@@ -259,7 +262,7 @@ class ChatSpeaker(context: Context) {
             when (voice.engine) {
                 TextToSpeechActivity.SUPERTONIC -> {
                     val s = voice.supertonic!!
-                    SupertonicTts.generateStream(ctx, s, text, speed = 1.0f, steps = 8, maxThreads = 2, isCancelled = { stopped }) { samples ->
+                    SupertonicTts.generateStream(ctx, s, text, speed = ttsSpeed, steps = 8, maxThreads = 2, isCancelled = { stopped }) { samples ->
                         audio.put(samples)
                         !stopped
                     }
@@ -267,7 +270,7 @@ class ChatSpeaker(context: Context) {
                 else -> {
                     val k = voice.kokoro!!
                     val ready = Pronounce.prepare(text, KokoroTts.knownWords(ctx, k))
-                    KokoroTts.engine(ctx, k).generateWithCallback(ready, k.sid, 1.0f, SpeechChunks { samples ->
+                    KokoroTts.engine(ctx, k).generateWithCallback(ready, k.sid, ttsSpeed, SpeechChunks { samples ->
                         if (stopped) return@SpeechChunks 0
                         audio.put(KokoroTts.cleanAudio(samples, KokoroTts.RATE))
                         1

@@ -106,6 +106,7 @@ class ChatActivity : Activity(), Themed {
     private lateinit var speakChip: TextView
     private lateinit var voiceChip: TextView
     private lateinit var talkChip: TextView
+    private lateinit var speedChip: TextView
     private lateinit var modelCard: LinearLayout
     private lateinit var face: TalkingFace
     private var destroyed = false
@@ -120,6 +121,11 @@ class ChatActivity : Activity(), Themed {
     // Talk mode (Jarrod, test 205): opt-in hands-free chat. It is OFF every time Chat opens, so the mic never starts
     // by itself on opening (test 204); only once you tap 🎙️ Talk mode does it listen, and again after each answer.
     private var talkMode = false
+
+    /** Chat's reading speed, Open Read style: 50%..200% in 5% steps, kept in "chat_tts_speed". */
+    private var chatTtsSpeed: Float
+        get() = VoicePickerDialog.clampSpeed(prefs.getFloat("chat_tts_speed", VoicePickerDialog.DEFAULT_SPEED))
+        set(v) { prefs.edit().putFloat("chat_tts_speed", v).apply() }
 
     private val t get() = pageTheme
 
@@ -167,9 +173,11 @@ class ChatActivity : Activity(), Themed {
         val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4f), 0, dp(6f)) }
         speakChip = chip("") { toggleSpeak() }
         voiceChip = chip("") { pickVoice() }
+        speedChip = chip("") { pickSpeed() }
         talkChip = chip("") { toggleTalk() }
         chips.addView(speakChip, LinearLayout.LayoutParams(0, dp(40f), 1f).apply { marginEnd = dp(4f) })
         chips.addView(voiceChip, LinearLayout.LayoutParams(0, dp(40f), 1f).apply { marginStart = dp(2f); marginEnd = dp(2f) })
+        chips.addView(speedChip, LinearLayout.LayoutParams(0, dp(40f), 1f).apply { marginStart = dp(2f); marginEnd = dp(2f) })
         chips.addView(talkChip, LinearLayout.LayoutParams(0, dp(40f), 1f).apply { marginStart = dp(4f) })
         root.addView(chips)
 
@@ -283,7 +291,7 @@ class ChatActivity : Activity(), Themed {
         if (talkMode) hideKeyboard() // stops the mic while it answers and talks
 
         val voice = if (speakOn) currentVoice() else null
-        if (voice != null) speaker.begin(voice)
+        if (voice != null) speaker.begin(voice, chatTtsSpeed)
         var spokenTo = 0
         var finished = false // pieces still on their way to the screen are dropped once the whole answer is in
         val started = System.currentTimeMillis()
@@ -336,7 +344,7 @@ class ChatActivity : Activity(), Themed {
             if (out != null && isRepetitive(tidy(out)) && !destroyed) {
                 Log.i(TAG, "detected repeated reply from prior turn, flushing KV cache and retrying fresh")
                 WritingTools.forgetChat()
-                if (voice != null) { speaker.stop(); speaker.begin(voice) }
+                if (voice != null) { speaker.stop(); speaker.begin(voice, chatTtsSpeed) }
                 spokenTo = 0
                 val freshOut = ask(
                     "$text\n\n(Reply directly to what the user just said using completely new wording. Do NOT repeat any sentences or questions from your earlier replies.)",
@@ -815,7 +823,7 @@ class ChatActivity : Activity(), Themed {
                 }
                 else -> {
                     val v = currentVoice() ?: run { pickVoice(); return@setItems }
-                    speaker.begin(v); speaker.add(m.text); speaker.finish { updateSendButton() }
+                    speaker.begin(v, chatTtsSpeed); speaker.add(m.text); speaker.finish { updateSendButton() }
                     updateSendButton()
                 }
             }
@@ -860,9 +868,17 @@ class ChatActivity : Activity(), Themed {
             prefs.edit().putString("voice_" + personality.id, v.id).apply()
             speakOn = true
             refreshChips()
-            speaker.begin(v); speaker.add("Hi, I'm ${personality.name}. Let's chat!")
+            speaker.begin(v, chatTtsSpeed); speaker.add("Hi, I'm ${personality.name}. Let's chat!")
             speaker.finish { updateSendButton() }
             updateSendButton()
+        }
+    }
+
+    /** Open Read style speed slider dialog; the chip label updates live. */
+    private fun pickSpeed() {
+        VoicePickerDialog.showSpeedDialog(this, chatTtsSpeed) { s ->
+            chatTtsSpeed = s
+            refreshChips()
         }
     }
 
@@ -922,6 +938,8 @@ class ChatActivity : Activity(), Themed {
         UiKit.setChosen(voiceChip, false, t.text)
         talkChip.text = if (talkMode) "🎙️ Hands-free: on" else "🎙️ Hands-free"
         UiKit.setChosen(talkChip, talkMode, t.text)
+        speedChip.text = "\u26A1 ${VoicePickerDialog.formatSpeedPercent(chatTtsSpeed)}"
+        UiKit.setChosen(speedChip, false, t.text)
     }
 
     private fun showHelp() {
