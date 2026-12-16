@@ -112,21 +112,6 @@ object VoicePickerDialog {
         val quick = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
         }
-        fun quickButton(text: String, target: Float) = TextView(activity).apply {
-            this.text = text; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.DEFAULT_BOLD; setTextColor(accent)
-            gravity = Gravity.CENTER
-            val pad = dp(activity, 9f)
-            setPadding(pad, pad / 2, pad, pad / 2)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(activity, 10f).toFloat()
-                setColor(Color.TRANSPARENT); setStroke(dp(activity, 1f), accent)
-            }
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            lp.marginStart = dp(activity, 8f)
-            layoutParams = lp
-            setOnClickListener { apply(target) }
-        }
         // quick buttons aim relative to the current speed; -5%, normal speed, +5%
         quick.addView(TextView(activity).apply {
             text = "-5%"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -255,9 +240,8 @@ object VoicePickerDialog {
             setPadding(pad, pad, pad, dp(activity, 18f))
             background = GradientDrawable().apply {
                 setColor(if (night) UiKit.cardColor(activity) else Color.WHITE)
-                cornerRadii = floatArrayOf(0f, 0f, 0f, 0f,
-                    dp(activity, 20f).toFloat(), dp(activity, 20f).toFloat(),
-                    dp(activity, 20f).toFloat(), dp(activity, 20f).toFloat())
+                val r = dp(activity, 20f).toFloat()
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
             }
         }
 
@@ -431,8 +415,8 @@ object VoicePickerDialog {
                     lp.bottomMargin = dp(activity, 6f)
                     layoutParams = lp
                 }
-                row.addView(cellOrSpacer(activity, males.getOrNull(rowIndex), selectedId, night, onPick))
-                row.addView(cellOrSpacer(activity, females.getOrNull(rowIndex), selectedId, night, onPick))
+                row.addView(cellOrSpacer(activity, males.getOrNull(rowIndex), selectedId, night, isRightCol = false, onPick))
+                row.addView(cellOrSpacer(activity, females.getOrNull(rowIndex), selectedId, night, isRightCol = true, onPick))
                 gridRows.addView(row)
             }
         }
@@ -445,20 +429,22 @@ object VoicePickerDialog {
      * voice dismisses the sheet and passes the chosen voice to [onPick]. */
     fun show(activity: Activity, title: String, selectedId: String?, onPick: (TtsVoice) -> Unit) {
         val dialog = bottomSheet(activity)
-        dialog.setContentView(buildContentView(activity, title, selectedId,
+        val content = buildContentView(activity, title, selectedId,
             onDismiss = { dialog.dismiss() },
             onRequestDownload = null,
-            onPick = { v -> dialog.dismiss(); onPick(v) }))
+            onPick = { v -> dialog.dismiss(); onPick(v) })
+        dialog.setContentView(scrollOf(activity, content))
         dialog.show()
         dockBottom(dialog)
     }
 
     /** One voice cell, or an empty weight-1f spacer when this column has no voice for the row. */
     private fun cellOrSpacer(
-        activity: Activity, v: TtsVoice?, selectedId: String?, night: Boolean, onPick: (TtsVoice) -> Unit,
+        activity: Activity, v: TtsVoice?, selectedId: String?, night: Boolean, isRightCol: Boolean, onPick: (TtsVoice) -> Unit,
     ): View {
-        val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        val margin = dp(activity, 8f)
+        val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            if (isRightCol) marginStart = dp(activity, 8f)
+        }
         if (v == null) return View(activity).apply { layoutParams = lp }
         val selected = v.id == selectedId
         val accent = UiKit.ACCENT
@@ -473,7 +459,7 @@ object VoicePickerDialog {
                 setColor(if (selected) (accent and 0xFFFFFF or (0x2E shl 24)) else UiKit.cardColor(activity))
                 if (selected) setStroke(dp(activity, 1f), accent) else setStroke(dp(activity, 1f), UiKit.lineColor(activity))
             }
-            layoutParams = lp.apply { marginStart = if (cellMarginStart(activity)) 0 else margin }
+            layoutParams = lp
             setOnClickListener { onPick(v) }
         }
         val grade = v.kokoro?.grade ?: v.supertonic?.grade ?: ""
@@ -520,8 +506,6 @@ object VoicePickerDialog {
         return cell
     }
 
-    private fun cellMarginStart(activity: Activity): Boolean = false
-
     private fun pillStyle(pill: TextView, selected: Boolean, night: Boolean) {
         if (selected) {
             pill.setTextColor(Color.WHITE)
@@ -543,9 +527,8 @@ object VoicePickerDialog {
         val dialog = Dialog(activity)
         val bg = GradientDrawable().apply {
             setColor(if (UiKit.night(activity)) UiKit.cardColor(activity) else Color.WHITE)
-            cornerRadii = floatArrayOf(0f, 0f, 0f, 0f,
-                dp(activity, 20f).toFloat(), dp(activity, 20f).toFloat(),
-                dp(activity, 20f).toFloat(), dp(activity, 20f).toFloat())
+            val r = dp(activity, 20f).toFloat()
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
         }
         dialog.window?.setBackgroundDrawable(bg)
         return dialog
