@@ -6,10 +6,12 @@ import android.net.Uri
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import helium314.keyboard.latin.utils.ExecutorUtils
+import helium314.keyboard.latin.utils.prefs
 import helium314.keyboard.settings.preferences.backupOrRestoreInFlight
 import helium314.keyboard.settings.preferences.MAX_ENTRY_BYTES
 import helium314.keyboard.settings.preferences.MAX_TOTAL_BYTES
 import helium314.keyboard.settings.preferences.doRestore
+import helium314.keyboard.settings.preferences.preserveNonBackupFiles
 import helium314.keyboard.settings.preferences.writeBackupZip
 import helium314.keyboard.latin.R
 import android.widget.Toast
@@ -184,6 +186,108 @@ class BackupRestoreHardeningTest {
         )
         assertTrue(errors.isEmpty(), "blocked runs must not report errors: $errors")
         assertTrue(backupOrRestoreInFlight.get(), "guard must stay set while a run is in flight")
+    }
+
+    // ---- R9-1 pins: restore preserves all non-backup app data ----------------------
+
+    @Test
+    fun r91RestorePreservesAllNonBackupAppDataAndRevertsKeyboardPref() {
+        val filesDir = ctx.filesDir
+        fun seed(relative: String, content: String) {
+            val f = File(filesDir, relative)
+            f.parentFile?.mkdirs()
+            f.writeText(content)
+        }
+        seed("books/demo.epub", "BOOK-CONTENT")
+        seed("tts/kokoro/model.onnx", "KOKORO-MODEL")
+        seed("voice-models/nemotron.bin", "NEMOTRON-BIN")
+        seed("music/smart_playlists.json", "PLAYLIST-JSON")
+        seed("chat/chats/1.json", "CHAT-JSON")
+        seed("plugin-store.json", "PLUGIN-STORE")
+        seed("blacklists/test.txt", "v1")
+        ctx.prefs().edit().putBoolean("r91_test_key", true).commit()
+        val zipFile = File(ctx.cacheDir, "r91-preserve.zip")
+        zipFile.outputStream().use { writeBackupZip(ctx, it) }
+
+        // mutate state after the backup: a clean restore must overwrite all of it
+        ctx.prefs().edit().putBoolean("r91_test_key", false).commit()
+        File(filesDir, "blacklists/test.txt").writeText("v2")
+        File(filesDir, "blacklists/extra.txt").writeText("extra-not-in-backup")
+
+        val errors = mutableListOf<String>()
+        doRestore(ctx, Uri.fromFile(zipFile), null, { errors.add(it) })
+        pumpUntil(20_000) { errors.isNotEmpty() || !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(errors.isEmpty(), "restore must report zero errors, got: $errors")
+        assertFalse(backupOrRestoreInFlight.get(), "guard must be cleared after the restore")
+        assertEquals("BOOK-CONTENT", File(filesDir, "books/demo.epub").readText(), "books/ must survive the restore")
+        assertEquals("KOKORO-MODEL", File(filesDir, "tts/kokoro/model.onnx").readText(), "tts/ must survive the restore")
+        assertEquals("NEMOTRON-BIN", File(filesDir, "voice-models/nemotron.bin").readText(), "voice-models/ must survive the restore")
+        assertEquals("PLAYLIST-JSON", File(filesDir, "music/smart_playlists.json").readText(), "music/ must survive the restore")
+        assertEquals("CHAT-JSON", File(filesDir, "chat/chats/1.json").readText(), "chat/ must survive the restore")
+        assertEquals("PLUGIN-STORE", File(filesDir, "plugin-store.json").readText(), "plugin-store.json must survive the restore")
+        assertTrue(ctx.prefs().getBoolean("r91_test_key", false), "the backed-up pref must be restored")
+        assertEquals("v1", File(filesDir, "blacklists/test.txt").readText(), "backup-managed file must be restored from the zip")
+        assertFalse(File(filesDir, "blacklists/extra.txt").exists(), "post-backup backup-pattern file must not be resurrected")
+    }
+
+    @Test
+    fun r91RestoreRollbackOnCorruptZipPreservesEverything() {
+        val filesDir = ctx.filesDir
+        fun seed(relative: String, content: String) {
+            val f = File(filesDir, relative)
+            f.parentFile?.mkdirs()
+            f.writeText(content)
+        }
+        seed("books/keep.epub", "KEEP-EPUB")
+        seed("blacklists/keep.txt", "KEEP-TXT")
+        ctx.prefs().edit().putBoolean("r91_keep", true).commit()
+
+        val corrupt = File(ctx.cacheDir, "r91-corrupt.zip")
+        corrupt.writeText("not a valid zip")
+
+        val errors = mutableListOf<String>()
+        doRestore(ctx, Uri.fromFile(corrupt), null, { errors.add(it) })
+        pumpUntil(20_000) { errors.isNotEmpty() && !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(1, errors.size, "exactly one restore error expected, got: $errors")
+        assertTrue(errors[0].startsWith("r"), "restore errors use the 'r' prefix, got: ${errors[0]}")
+        assertFalse(backupOrRestoreInFlight.get(), "guard must be cleared after the failed restore")
+        assertEquals("KEEP-EPUB", File(filesDir, "books/keep.epub").readText(), "non-backup data must survive the rollback")
+        assertEquals("KEEP-TXT", File(filesDir, "blacklists/keep.txt").readText(), "backup-managed data must survive the rollback")
+        assertTrue(ctx.prefs().getBoolean("r91_keep", false), "prefs must be rolled back to their pre-restore values")
+    }
+
+    @Test
+    fun r91PreserveNonBackupFilesMovesOnlyNonBackupDataAndNeverOverwrites() {
+        val base = File(ctx.cacheDir, "r91-preserve-unit")
+        val oldDir = File(base, "old")
+        val newDir = File(base, "new")
+        fun seedOld(relative: String, content: String) {
+            val f = File(oldDir, relative)
+            f.parentFile?.mkdirs()
+            f.writeText(content)
+        }
+        seedOld("books/demo.epub", "OLD-BOOK")
+        seedOld("plain.txt", "OLD-PLAIN")
+        seedOld("blacklists/b1.txt", "OLD-BLACKLIST")
+        seedOld("design_background.png", "OLD-BG")
+        seedOld("clipboard/c1.txt", "OLD-CLIP")
+        seedOld("sticker-packs/p1/a.webp", "OLD-STICKER")
+        val restoredPlain = File(newDir, "plain.txt")
+        restoredPlain.parentFile?.mkdirs()
+        restoredPlain.writeText("RESTORED-PLAIN")
+
+        preserveNonBackupFiles(oldDir, newDir)
+
+        assertEquals("OLD-BOOK", File(newDir, "books/demo.epub").readText(), "non-backup directory must be moved")
+        assertEquals("RESTORED-PLAIN", File(newDir, "plain.txt").readText(), "existing restored file must not be overwritten")
+        assertFalse(File(newDir, "blacklists/b1.txt").exists(), "backup-managed blacklist file must not be moved")
+        assertFalse(File(newDir, "design_background.png").exists(), "backup-managed design background must not be moved")
+        assertFalse(File(newDir, "clipboard/c1.txt").exists(), "backup-managed clipboard file must not be moved")
+        assertFalse(File(newDir, "sticker-packs/p1/a.webp").exists(), "backup-managed sticker pack must not be moved")
     }
     // ---- helpers -------------------------------------------------------------------
 
