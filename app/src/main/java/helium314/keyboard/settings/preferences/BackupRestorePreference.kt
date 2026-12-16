@@ -225,7 +225,7 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                                 remainingTotal -= bytes.size
                                 val prefLines = String(bytes).split("\n")
                                 val prefs = ctx.prefs()
-                                prefs.edit { clear() }
+                                prefs.edit(commit = true) { clear() }
                                 anyMatch = true
                                 readJsonLinesToSettings(prefLines, prefs)
                             } else if (entry.name.startsWith("extra_prefs")) {
@@ -241,7 +241,7 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                                 remainingTotal -= bytes.size
                                 val prefLines = String(bytes).split("\n")
                                 val protectedPrefs = ctx.protectedPrefs()
-                                protectedPrefs.edit { clear() }
+                                protectedPrefs.edit(commit = true) { clear() }
                                 readJsonLinesToSettings(prefLines, protectedPrefs)
                                 anyMatch = true
                             }
@@ -255,8 +255,9 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                     throw Exception("nothing to restore in the given file")
 
                 Database.copyFromDb(restoredDb, ctx)
-                // Open Keyboard: keep downloaded voice models, they are too big for a backup
-                File(filesDir2, "voice-models").takeIf { it.isDirectory }?.renameTo(File(filesDir, "voice-models"))
+                // Open Keyboard (R9-1): move back ALL non-backup app data (books/, tts/, music/, chat/, plugin-store.json, ...) instead of only the voice models.
+                preserveNonBackupFiles(filesDir2, filesDir)
+                preserveNonBackupFiles(deviceProtectedFilesDir2, deviceProtectedFilesDir)
                 filesDir2.deleteRecursively()
                 deviceProtectedFilesDir2.deleteRecursively()
                 mainHandler.post {
@@ -267,11 +268,11 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                 filesDir2.renameTo(filesDir)
                 deviceProtectedFilesDir.deleteRecursively()
                 deviceProtectedFilesDir2.renameTo(deviceProtectedFilesDir)
-                ctx.prefs().edit {
+                ctx.prefs().edit(commit = true) {
                     clear()
                     putAllFromMap(this, oldPrefs)
                 }
-                ctx.protectedPrefs().edit {
+                ctx.protectedPrefs().edit(commit = true) {
                     clear()
                     putAllFromMap(this, oldProtectedPrefs)
                 }
@@ -286,6 +287,7 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                 checkVersionUpgrade(ctx)
                 transferOldPinnedClips(ctx)
                 Settings.getInstance().startListener()
+                Settings.getInstance().onSharedPreferenceChanged(ctx.prefs(), null)
                 SubtypeSettings.reloadEnabledSubtypes(ctx)
                 val newDictBroadcast = Intent(DictionaryPackConstants.NEW_DICTIONARY_INTENT_ACTION)
                 ctx.sendBroadcast(newDictBroadcast)
@@ -335,7 +337,7 @@ private fun readJsonLinesToSettings(list: List<String>, prefs: SharedPreferences
                 "string set settings" -> Json.decodeFromString<Map<String, Set<String>>>(i.next()).forEach { e.putStringSet(it.key, it.value) }
             }
         }
-        e.apply()
+        e.commit()
         return true
     } catch (e: Exception) {
         return false
@@ -497,6 +499,52 @@ private fun PasswordDialog(
 /** Open Keyboard (Job 2c): true when the device-protected files dir canonicalizes to the same directory. */
 internal fun deviceProtectedWalkIsDuplicate(filesDir: File, protectedFilesDir: File): Boolean =
     runCatching { filesDir.canonicalFile == protectedFilesDir.canonicalFile }.getOrDefault(false)
+
+/**
+ * Open Keyboard (R9-1): after a backup restore, move every file the backup did NOT manage
+ * (e.g. books/, tts/, music/, chat/, plugin-store.json) from the old files dir ([oldDir]) back
+ * into the restored dir ([newDir]), so restoring a keyboard backup no longer deletes the rest
+ * of the app's data. Backup-managed files (matching [backupFilePatterns]) stay behind in
+ * [oldDir] and are deleted by the caller's deleteRecursively().
+ */
+internal fun preserveNonBackupFiles(oldDir: File, newDir: File) {
+    if (!oldDir.exists() || !oldDir.isDirectory) return
+    if (deviceProtectedWalkIsDuplicate(oldDir, newDir)) return
+    newDir.mkdirs()
+    preserveNonBackupChildren(oldDir, oldDir, newDir)
+}
+
+private fun preserveNonBackupChildren(oldRoot: File, dir: File, newRoot: File) {
+    val children = dir.listFiles() ?: return
+    for (child in children) {
+        val rel = child.relativeTo(oldRoot).path
+        if (child.isDirectory) {
+            val target = File(newRoot, rel)
+            val hasBackupFilesInside = child.walkTopDown().any {
+                f -> f.isFile && backupFilePatterns.any { f.relativeTo(oldRoot).path.matches(it) }
+            }
+            if (!target.exists() && !hasBackupFilesInside) {
+                // Fast path: move the whole directory (O(1) rename within the same volume).
+                if (!child.renameTo(target)) {
+                    child.copyTo(target, overwrite = false)
+                    child.deleteRecursively()
+                }
+            } else {
+                preserveNonBackupChildren(oldRoot, child, newRoot)
+            }
+        } else {
+            if (backupFilePatterns.any { rel.matches(it) }) continue // backup-managed, left for deleteRecursively
+            val target = File(newRoot, rel)
+            if (!target.exists()) {
+                target.parentFile?.mkdirs()
+                if (!child.renameTo(target)) {
+                    child.copyTo(target, overwrite = false)
+                    child.delete()
+                }
+            }
+        }
+    }
+}
 
 /** Open Keyboard: the backup zip itself, used by the Backup button and the weekly automatic backup. */
 internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream) {
