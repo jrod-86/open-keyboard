@@ -132,7 +132,12 @@ internal fun runBackupToUri(
     ctx: android.content.Context, uri: android.net.Uri, password: CharArray?, plainFile: File,
     onError: (String) -> Unit,
 ) {
-    if (!backupOrRestoreInFlight.compareAndSet(false, true)) return
+    val mainHandler = Handler(Looper.getMainLooper())
+    if (!backupOrRestoreInFlight.compareAndSet(false, true)) {
+        mainHandler.post { Toast.makeText(ctx, "Backup already in progress", Toast.LENGTH_SHORT).show() }
+        return
+    }
+    mainHandler.post { Toast.makeText(ctx, "Saving backup…", Toast.LENGTH_SHORT).show() }
     ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
         try {
             val target = if (password != null) plainFile.outputStream() else ctx.contentResolver.openOutputStream(uri)
@@ -142,8 +147,9 @@ internal fun runBackupToUri(
             if (password != null) {
                 ctx.contentResolver.openOutputStream(uri)?.use { BackupCrypto.encrypt(plainFile, it, password) }
             }
+            mainHandler.post { Toast.makeText(ctx, "Backup saved", Toast.LENGTH_LONG).show() }
         } catch (t: Throwable) {
-            Handler(Looper.getMainLooper()).post { onError("b" + t.message) }
+            mainHandler.post { onError("b" + t.message) }
             Log.w("AdvancedScreen", "error during backup", t)
         } finally {
             plainFile.delete()
@@ -163,8 +169,12 @@ private fun restoreLauncher(onLocked: (android.net.Uri) -> Unit, onError: (Strin
 }
 
 internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, password: CharArray?, onError: (String) -> Unit) {
-        if (!backupOrRestoreInFlight.compareAndSet(false, true)) return
         val mainHandler = Handler(Looper.getMainLooper())
+        if (!backupOrRestoreInFlight.compareAndSet(false, true)) {
+            mainHandler.post { Toast.makeText(ctx, "Backup or restore already in progress", Toast.LENGTH_SHORT).show() }
+            return
+        }
+        mainHandler.post { Toast.makeText(ctx, "Restoring backup…", Toast.LENGTH_SHORT).show() }
         ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
             val restoredDb = ctx.getDatabasePath(Database.NAME + "_restored")
             val oldPrefs = ctx.prefs().all.toMap()
@@ -352,7 +362,8 @@ internal fun putAllFromMap(editor: SharedPreferences.Editor, map: Map<String, An
 
 /** Open Keyboard (Job 2c): zip-bomb caps for restore — per-entry and total decompressed limits. */
 internal const val MAX_ENTRY_BYTES = 256L * 1024 * 1024
-internal const val MAX_TOTAL_BYTES = 1024L * 1024 * 1024
+// R8-1: total restore cap raised to 4 GB (was 1 GB). Per-entry cap stays 256 MB, prefs stay 16 MB.
+internal const val MAX_TOTAL_BYTES = 4L * 1024 * 1024 * 1024
 private const val MAX_PREFS_BYTES = 16L * 1024 * 1024
 
 /**
@@ -411,19 +422,25 @@ internal fun restoreEntryToDir(zip: ZipInputStream, baseDir: File, entryName: St
 private const val PREFS_FILE_NAME = "preferences.json"
 private const val PROTECTED_PREFS_FILE_NAME = "protected_preferences.json"
 
-internal val backupFilePatterns by lazy { listOf(
-    "blacklists${File.separator}.*\\.txt".toRegex(),
-    "layouts${File.separator}.*${LayoutUtilsCustom.CUSTOM_LAYOUT_PREFIX}+\\..{0,4}".toRegex(), // can't expect a period at the end, as this would break restoring older backups
-    "dicts${File.separator}.*${File.separator}.*user\\.dict".toRegex(),
-    "UserHistoryDictionary.*${File.separator}UserHistoryDictionary.*\\.(body|header)".toRegex(),
-    "custom_background_image.*".toRegex(),
-    "custom_font".toRegex(),
-    "custom_emoji_font".toRegex(),
-    "clipboard/.*".toRegex(),
-    // Open Keyboard: design picture and installed sticker packs
-    "design_background\\.png".toRegex(),
-    "sticker-packs${File.separator}.*".toRegex(),
-) }
+internal val backupFilePatterns by lazy {
+    // R8-1: File.separator must be regex-escaped. On Windows it is '\', which produced an
+    // invalid escape sequence (PatternSyntaxException) when the lazy compiled. Regex.escape
+    // makes it a literal on both platforms (Android '/' unchanged; Windows '\' becomes escaped).
+    val sep = Regex.escape(File.separator)
+    listOf(
+        "blacklists${sep}.*\\.txt".toRegex(),
+        "layouts${sep}.*${LayoutUtilsCustom.CUSTOM_LAYOUT_PREFIX}+\\..{0,4}".toRegex(), // can't expect a period at the end, as this would break restoring older backups
+        "dicts${sep}.*${sep}.*user\\.dict".toRegex(),
+        "UserHistoryDictionary.*${sep}UserHistoryDictionary.*\\.(body|header)".toRegex(),
+        "custom_background_image.*".toRegex(),
+        "custom_font".toRegex(),
+        "custom_emoji_font".toRegex(),
+        // clipboard: separator-agnostic so both '/' (Android) and '\' (Windows) names match
+        "clipboard[/\\\\].*".toRegex(),
+        // Open Keyboard: design picture and installed sticker packs
+        "design_background\\.png".toRegex(),
+        "sticker-packs${sep}.*".toRegex(),
+    ) }
 
 // ---- Open Keyboard: password-locked backups ----
 

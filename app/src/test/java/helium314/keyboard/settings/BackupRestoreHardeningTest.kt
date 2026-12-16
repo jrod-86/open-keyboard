@@ -7,6 +7,13 @@ import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import helium314.keyboard.latin.utils.ExecutorUtils
 import helium314.keyboard.settings.preferences.backupOrRestoreInFlight
+import helium314.keyboard.settings.preferences.MAX_ENTRY_BYTES
+import helium314.keyboard.settings.preferences.MAX_TOTAL_BYTES
+import helium314.keyboard.settings.preferences.doRestore
+import helium314.keyboard.settings.preferences.writeBackupZip
+import helium314.keyboard.latin.R
+import android.widget.Toast
+import org.robolectric.shadows.ShadowToast
 import helium314.keyboard.settings.preferences.runBackupToUri
 import org.junit.After
 import org.junit.Before
@@ -108,6 +115,76 @@ class BackupRestoreHardeningTest {
         assertFalse(backupOrRestoreInFlight.get(), "guard must be cleared when the run finishes")
     }
 
+    // ---- R8-1 pins: 4 GB total cap + lifecycle toasts ---------------------------
+
+    @Test
+    fun r81CapConstantsPinned() {
+        assertTrue(
+            MAX_TOTAL_BYTES >= 4L * 1024 * 1024 * 1024,
+            "MAX_TOTAL_BYTES must be at least 4 GB, got $MAX_TOTAL_BYTES"
+        )
+        assertEquals(256L * 1024 * 1024, MAX_ENTRY_BYTES, "MAX_ENTRY_BYTES must remain 256 MB")
+    }
+
+    @Test
+    fun r81RoundTripWriteBackupZipToRestore() {
+        val zipFile = File(ctx.cacheDir, "r81-roundtrip.zip")
+        zipFile.outputStream().use { writeBackupZip(ctx, it) }
+        ShadowToast.reset()
+        val errors = mutableListOf<String>()
+        doRestore(ctx, Uri.fromFile(zipFile), null, { errors.add(it) })
+        pumpUntil(20_000) { errors.isNotEmpty() || !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(errors.isEmpty(), "round-trip must report zero errors, got: $errors")
+        assertFalse(backupOrRestoreInFlight.get(), "guard must be cleared after the round-trip")
+        assertTrue(
+            ShadowToast.showedToast("Restoring backup\u2026"),
+            "expected the 'Restoring backup...' lifecycle toast"
+        )
+        assertTrue(
+            ShadowToast.showedToast(ctx.getString(R.string.backup_restored)),
+            "expected the restore-success toast"
+        )
+    }
+
+    @Test
+    fun r81BackupToUriLifecycleToasts() {
+        val target = File(ctx.cacheDir, "r81-backup.zip")
+        val plainFile = File(ctx.cacheDir, "r81-plain.tmp")
+        ShadowToast.reset()
+        val errors = mutableListOf<String>()
+        runBackupToUri(ctx, Uri.fromFile(target), null, plainFile, { errors.add(it) })
+        pumpUntil(20_000) { errors.isNotEmpty() || !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(errors.isEmpty(), "backup must succeed, got: $errors")
+        assertTrue(ShadowToast.showedToast("Saving backup\u2026"), "expected the 'Saving backup...' toast")
+        assertTrue(ShadowToast.showedToast("Backup saved"), "expected the 'Backup saved' toast")
+        assertEquals("Backup saved", ShadowToast.getTextOfLatestToast())
+        assertEquals(Toast.LENGTH_LONG, ShadowToast.getLatestToast()?.getDuration())
+    }
+
+    @Test
+    fun r81OverlappingGuardToasts() {
+        backupOrRestoreInFlight.set(true) // simulate an in-flight run
+        ShadowToast.reset()
+        val errors = mutableListOf<String>()
+        val bogusUri = Uri.fromFile(File(ctx.cacheDir, "r81-no-such-dir/backup.zip"))
+        runBackupToUri(ctx, bogusUri, null, File(ctx.cacheDir, "r81-no-such.tmp"), { errors.add(it) })
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(
+            ShadowToast.showedToast("Backup already in progress"),
+            "blocked backup must toast 'Backup already in progress'"
+        )
+        assertEquals(Toast.LENGTH_SHORT, ShadowToast.getLatestToast()?.getDuration())
+        doRestore(ctx, bogusUri, null, { errors.add(it) })
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(
+            ShadowToast.showedToast("Backup or restore already in progress"),
+            "blocked restore must toast 'Backup or restore already in progress'"
+        )
+        assertTrue(errors.isEmpty(), "blocked runs must not report errors: $errors")
+        assertTrue(backupOrRestoreInFlight.get(), "guard must stay set while a run is in flight")
+    }
     // ---- helpers -------------------------------------------------------------------
 
     /** Idle the Robolectric main looper repeatedly until [condition] holds or [timeoutMs] passes. */
