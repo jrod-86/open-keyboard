@@ -337,30 +337,8 @@ private class ReaderSpeaker {
         pool?.shutdownNow(); pool = null
     }
 
-    /**
-     * Splits a paragraph's words into natural sentence-sized chunks (10..28 words) so Kokoro avoids per-call overhead.
-     * When [fastFirstChunk] is true (very first paragraph after tapping Play), keeps the opening chunk short (6..12 words)
-     * so audio begins playing in ~2-3 s instead of waiting ~10 s for a 28-word chunk (test 447, Jarrod).
-     */
-    private fun splitSentenceChunks(words: List<String>, fastFirstChunk: Boolean = false): List<Pair<Int, List<String>>> {
-        if (words.isEmpty()) return emptyList()
-        val out = ArrayList<Pair<Int, List<String>>>()
-        var start = 0
-        for (i in words.indices) {
-            val len = i - start + 1
-            val isFirst = fastFirstChunk && out.isEmpty()
-            val minSent = if (isFirst) 5 else 10
-            val softMax = if (isFirst) 9 else 24
-            val hardMax = if (isFirst) 12 else 28
-            val endOfSent = isSentenceEnd(words[i]) && len >= minSent
-            val tooLong = len >= softMax && (words[i].endsWith(',') || words[i].endsWith(';') || words[i].endsWith(':') || len >= hardMax)
-            if (endOfSent || tooLong || i == words.lastIndex) {
-                out += start to words.subList(start, i + 1)
-                start = i + 1
-            }
-        }
-        return out
-    }
+    // Chunk splitting lives in the top-level internal splitReaderSentenceChunks (R8-2, Jarrod),
+    // so SupertonicChunkingTest exercises the exact production call site.
 
     /** Computes normalized cumulative end-fractions [0..1] for each word in a chunk using length + punctuation pauses. */
     private fun wordTimeline(words: List<String>): FloatArray {
@@ -490,7 +468,7 @@ private class ReaderSpeaker {
                     val text = paragraphs[idx].trim()
                     if (text.isEmpty()) { idx++; continue }
                     val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                    val chunks = splitSentenceChunks(words, fastFirstChunk = (seq == 0))
+                    val chunks = splitReaderSentenceChunks(words, fastFirstChunk = (seq == 0))
                     for (ci in chunks.indices) {
                         if (gen.get() != myGen) return@Thread
                         // Thermal protection (test 418, Jarrod): if phone gets hot, pace pre-generation to <=2 chunks ahead so it cools down
@@ -674,6 +652,17 @@ private class ReaderSpeaker {
                         return@Thread
                     }
                     if (!started) {
+                        if (isSupertonic && ready.samples.size < rate * 5) {
+                            // R8-2 (Jarrod): a short opening Supertonic chunk (< 5 s of audio) would starve the
+                            // AudioTrack while chunk #2 synthesizes on the single worker thread. Pre-buffer chunk
+                            // #2 before playback starts (the end marker resolves instantly, so this is skipped
+                            // for it) so even a short opening clause plays 100% gaplessly into chunk #2.
+                            val next = pending.peek()
+                            if (next != null && !next.isDone) {
+                                android.util.Log.w("OpenReader", "Pre-buffering short first chunk (${ready.samples.size} < ${rate * 5} samples); awaiting chunk #2 before play")
+                                runCatching { next.get() }
+                            }
+                        }
                         if (!pausedForFocus) at.play()
                         sThread.start()
                         started = true
@@ -2842,6 +2831,54 @@ internal fun endsAtSentenceBoundary(text: String): Boolean {
 private fun isSentenceEnd(word: String): Boolean {
     val t = word.trimEnd('"', '\'', '”', '’', ')', ']')
     return t.endsWith('.') || t.endsWith('!') || t.endsWith('?') || t.endsWith('…')
+}
+
+/** True when [word] ends a clause: `,`/`;`/`:`/em-dash/en-dash, optionally followed by closing quotes/brackets (R8-2, Jarrod). */
+internal fun isClauseEnd(word: String): Boolean {
+    val t = word.trimEnd('"', '\'', '\u201d', '\u2019', ')', ']')
+    return t.endsWith(',') || t.endsWith(';') || t.endsWith(':') || t.endsWith('\u2014') || t.endsWith('\u2013')
+}
+
+/**
+ * Splits a paragraph's words into natural sentence-sized chunks so Supertonic never starves the
+ * AudioTrack mid-sentence (R8-2, Jarrod):
+ * - Smooth startup ramp when [fastFirstChunk] is true (Chunk 0: 5/12/16, Chunk 1: 6/12/15,
+ *   Chunk 2: 8/18/21, Chunk 3+: 10/24/28) so a short opening chunk is never followed by a
+ *   28-word chunk whose single-worker generation time outruns playback (test 465 stall).
+ * - Prefers sentence/clause boundaries: the latest clause end in the window is remembered and
+ *   backtracked to at hardMax instead of slicing mid-phrase ("horn on | the giant").
+ * Invariant: chunks.flatMap { it.second } == words with exact contiguous start offsets.
+ */
+internal fun splitReaderSentenceChunks(words: List<String>, fastFirstChunk: Boolean = false): List<Pair<Int, List<String>>> {
+    if (words.isEmpty()) return emptyList()
+    val out = ArrayList<Pair<Int, List<String>>>()
+    var start = 0
+    var lastClauseEnd = -1
+    for (i in words.indices) {
+        val len = i - start + 1
+        val idx = out.size
+        val (minSent, softMax, hardMax) = when {
+            !fastFirstChunk -> Triple(10, 24, 28)
+            idx == 0 -> Triple(5, 12, 16)
+            idx == 1 -> Triple(6, 12, 15)
+            idx == 2 -> Triple(8, 18, 21)
+            else -> Triple(10, 24, 28)
+        }
+        val minClause = if (idx == 0) 4 else 6
+        if (isClauseEnd(words[i]) && len >= minClause) lastClauseEnd = i
+        val endOfSent = isSentenceEnd(words[i]) && len >= minSent
+        val clauseAtSoftMax = len >= softMax && isClauseEnd(words[i])
+        val tooLong = len >= hardMax
+        if (endOfSent || clauseAtSoftMax || tooLong || i == words.lastIndex) {
+            // Backtrack to the latest clause boundary instead of slicing mid-phrase (R8-2); only
+            // fall back to i when no sentence/clause boundary exists in this chunk window.
+            val cutAt = if (tooLong && !endOfSent && !clauseAtSoftMax && lastClauseEnd >= start) lastClauseEnd else i
+            out += start to words.subList(start, cutAt + 1)
+            start = cutAt + 1
+            lastClauseEnd = -1
+        }
+    }
+    return out
 }
 
 private fun sentenceRange(words: List<String>, activeIdx: Int): IntRange {

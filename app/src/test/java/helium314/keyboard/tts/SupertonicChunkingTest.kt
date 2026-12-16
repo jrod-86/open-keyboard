@@ -131,4 +131,56 @@ class SupertonicChunkingTest {
         assertFalse(endsAtSentenceBoundary("walking down the road,"))
         assertFalse(endsAtSentenceBoundary("walking down the road"))
     }
+
+    // ---- R8-2: splitReaderSentenceChunks smooth ramp + clause-boundary backtracking ----
+
+    @Test
+    fun `jarrod sentence chunk 0 cuts at clause and chunk 1 stays at most 15 words`() {
+        val words = "When the floodwaters rise, Manu ties his vessel to a horn on the giant fish's head using a cosmic serpent as a rope to save humanity from the deluge.".split(" ")
+        val chunks = splitReaderSentenceChunks(words, fastFirstChunk = true)
+        assertTrue("expected multiple chunks, got ${chunks.size}", chunks.size >= 2)
+        val first = chunks[0].second.joinToString(" ")
+        assertEquals("chunk #0 must cut cleanly at the clause, got: $first", "When the floodwaters rise,", first)
+        assertFalse("chunk #0 must not slice mid-phrase at 'horn on'", first.contains("horn"))
+        assertTrue("chunk #1 must be <= 15 words, got ${chunks[1].second.size}", chunks[1].second.size <= 15)
+        // Exact reconstruction: contiguous offsets, zero dropped/duplicated words.
+        var off = 0
+        for ((start, cw) in chunks) {
+            assertEquals("offset drift at $start", off, start)
+            assertEquals(words.subList(start, start + cw.size), cw)
+            off += cw.size
+        }
+        assertEquals(words, chunks.flatMap { it.second })
+        assertEquals(words.size, off)
+    }
+
+    @Test
+    fun `multi-sentence paragraph ramps smoothly and prefers clause boundaries`() {
+        val sentences = (1..6).map { "alpha bravo charlie delta echo foxtrot golf hotel india julia kilo mike$it." }
+        val para = (sentences + listOf(
+            "one, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve, thirteen, fourteen, fifteen, sixteen",
+        )).joinToString(" ")
+        val words = para.split(" ")
+        val chunks = splitReaderSentenceChunks(words, fastFirstChunk = true)
+        assertTrue("expected several chunks, got ${chunks.size}", chunks.size >= 3)
+        assertTrue("chunk #0 must respect the 16-word hard max, got ${chunks[0].second.size}", chunks[0].second.size <= 16)
+        assertTrue("chunk #1 must never jump to 28 words (<= 15), got ${chunks[1].second.size}", chunks[1].second.size <= 15)
+        assertTrue("chunk #2 must stay <= 21 words, got ${chunks[2].second.size}", chunks[2].second.size <= 21)
+        for (ci in 3 until chunks.size) {
+            assertTrue("steady-state chunk #$ci must stay <= 28, got ${chunks[ci].second.size}", chunks[ci].second.size <= 28)
+        }
+        var off = 0
+        for ((start, cw) in chunks) {
+            assertEquals("offset drift", off, start)
+            off += cw.size
+        }
+        assertEquals(words, chunks.flatMap { it.second })
+        // Boundary preference: every non-final chunk cut lands on a sentence end or clause
+        // punctuation, never a bare mid-phrase word.
+        for (ci in 0 until chunks.lastIndex) {
+            val last = chunks[ci].second.last()
+            assertTrue("chunk #$ci must end on a sentence/clause boundary, got: $last",
+                endsAtSentenceBoundary(last) || isClauseEnd(last))
+        }
+    }
 }
