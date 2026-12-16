@@ -2854,7 +2854,8 @@ internal fun splitReaderSentenceChunks(words: List<String>, fastFirstChunk: Bool
     val out = ArrayList<Pair<Int, List<String>>>()
     var start = 0
     var lastClauseEnd = -1
-    for (i in words.indices) {
+    var i = 0
+    while (i < words.size) {
         val len = i - start + 1
         val idx = out.size
         val (minSent, softMax, hardMax) = when {
@@ -2876,6 +2877,9 @@ internal fun splitReaderSentenceChunks(words: List<String>, fastFirstChunk: Bool
             out += start to words.subList(start, cutAt + 1)
             start = cutAt + 1
             lastClauseEnd = -1
+            i = start
+        } else {
+            i++
         }
     }
     return out

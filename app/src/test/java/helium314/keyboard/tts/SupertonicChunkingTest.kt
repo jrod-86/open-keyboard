@@ -183,4 +183,17 @@ class SupertonicChunkingTest {
                 endsAtSentenceBoundary(last) || isClauseEnd(last))
         }
     }
+
+    @Test
+    fun `backtracking at exact hardMax on final word never drops tail words`() {
+        // Exactly 16 words (= chunk #0 hardMax) with a comma at word 4 and no later punctuation.
+        val words = "When the floodwaters rise, Manu ties his vessel to a horn on the giant fish head".split(" ")
+        assertEquals(16, words.size)
+        val chunks = splitReaderSentenceChunks(words, fastFirstChunk = true)
+        assertEquals(2, chunks.size)
+        assertEquals("When the floodwaters rise,", chunks[0].second.joinToString(" "))
+        assertEquals(words, chunks.flatMap { it.second })
+        assertEquals(0, chunks[0].first)
+        assertEquals(4, chunks[1].first)
+    }
 }
