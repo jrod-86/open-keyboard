@@ -66,7 +66,9 @@ fun BackupRestorePreference(setting: Setting) {
     var askBackupPassword by rememberSaveable { mutableStateOf(false) }
     var lockedRestore by rememberSaveable { mutableStateOf<String?>(null) }
     val restoreLauncher = restoreLauncher(onLocked = { lockedRestore = it.toString() }) { error = it }
+    val progressState by BackupProgressTracker.state
     Column {
+        if (progressState.active) BackupProgressDialog(progressState)
         Preference(name = setting.title, onClick = { showDialog = true })
         WeeklyBackupPreference()
     }
@@ -137,14 +139,18 @@ internal fun runBackupToUri(
         mainHandler.post { Toast.makeText(ctx, "Backup already in progress", Toast.LENGTH_SHORT).show() }
         return
     }
+    BackupProgressTracker.start(BackupProgressMode.BACKUP, BackupProgressPhase.PREPARING)
     mainHandler.post { Toast.makeText(ctx, "Saving backup…", Toast.LENGTH_SHORT).show() }
     ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
         try {
             val target = if (password != null) plainFile.outputStream() else ctx.contentResolver.openOutputStream(uri)
             target?.use { os ->
-                writeBackupZip(ctx, os)
+                writeBackupZip(ctx, os) { done, total, bytes ->
+                    BackupProgressTracker.update(BackupProgressPhase.PACKING, done, total, bytes)
+                }
             }
             if (password != null) {
+                BackupProgressTracker.update(BackupProgressPhase.ENCRYPTING, force = true)
                 ctx.contentResolver.openOutputStream(uri)?.use { BackupCrypto.encrypt(plainFile, it, password) }
             }
             mainHandler.post { Toast.makeText(ctx, "Backup saved", Toast.LENGTH_LONG).show() }
@@ -152,6 +158,7 @@ internal fun runBackupToUri(
             mainHandler.post { onError("b" + t.message) }
             Log.w("AdvancedScreen", "error during backup", t)
         } finally {
+            BackupProgressTracker.finish()
             plainFile.delete()
             password?.fill(' ')
             backupOrRestoreInFlight.set(false)
@@ -174,9 +181,15 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
             mainHandler.post { Toast.makeText(ctx, "Backup or restore already in progress", Toast.LENGTH_SHORT).show() }
             return
         }
+        BackupProgressTracker.start(
+            BackupProgressMode.RESTORE,
+            if (password != null) BackupProgressPhase.DECRYPTING else BackupProgressPhase.PREPARING
+        )
         mainHandler.post { Toast.makeText(ctx, "Restoring backup…", Toast.LENGTH_SHORT).show() }
         ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
             val restoredDb = ctx.getDatabasePath(Database.NAME + "_restored")
+            var filesRestored = 0
+            var bytesRestored = 0L
             val oldPrefs = ctx.prefs().all.toMap()
             val oldProtectedPrefs = ctx.protectedPrefs().all.toMap()
             val filesDir = ctx.filesDir!!
@@ -188,13 +201,17 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
             try {
                 var anyMatch = false
                 val plainFile = File(ctx.cacheDir, "restore-plain.tmp")
-                if (password != null) BackupCrypto.decrypt({ ctx.contentResolver.openInputStream(uri)!! }, plainFile, password)
+                if (password != null) {
+                    BackupProgressTracker.update(BackupProgressPhase.DECRYPTING, force = true)
+                    BackupCrypto.decrypt({ ctx.contentResolver.openInputStream(uri)!! }, plainFile, password)
+                }
                 (if (password != null) plainFile.inputStream() else ctx.contentResolver.openInputStream(uri))?.use { inputStream ->
                     ZipInputStream(inputStream).use { zip ->
                         var entry: ZipEntry? = zip.nextEntry
                         var remainingTotal = MAX_TOTAL_BYTES
                         LayoutUtilsCustom.onLayoutFileChanged()
                         Settings.getInstance().stopListener()
+                        BackupProgressTracker.update(BackupProgressPhase.RESTORING, filesDone = 0, bytesDone = 0L, force = true)
                         while (entry != null) {
                             if (entry.name.startsWith("unprotected${File.separator}")) {
                                 val adjustedName = entry.name.substringAfter("unprotected${File.separator}")
@@ -203,23 +220,35 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                                     val copied = restoreEntryToDir(zip, deviceProtectedFilesDir, adjustedName, minOf(remainingTotal, MAX_ENTRY_BYTES))
                                     if (copied < 0)
                                         Log.w("AdvancedScreen", "skipping unsafe backup entry $adjustedName")
-                                    else
+                                    else {
                                         remainingTotal -= copied
+                                        filesRestored++
+                                        bytesRestored += copied
+                                        BackupProgressTracker.update(BackupProgressPhase.RESTORING, filesDone = filesRestored, bytesDone = bytesRestored)
+                                    }
                                 }
                                 anyMatch = true
                             } else if (backupFilePatterns.any { entry.name.matches(it) }) {
                                 val copied = restoreEntryToDir(zip, filesDir, entry.name, minOf(remainingTotal, MAX_ENTRY_BYTES))
                                 if (copied < 0)
                                     Log.w("AdvancedScreen", "skipping unsafe backup entry ${entry.name}")
-                                else
+                                else {
                                     remainingTotal -= copied
+                                    filesRestored++
+                                    bytesRestored += copied
+                                    BackupProgressTracker.update(BackupProgressPhase.RESTORING, filesDone = filesRestored, bytesDone = bytesRestored)
+                                }
                                 anyMatch = true
                             } else if (entry.name == Database.NAME) {
                                 anyMatch = true
                                 restoredDb.parentFile?.let { if (!it.exists() && !it.mkdirs()) throw IOException("could not create parent folder") }
-                                restoredDb.outputStream().use { out ->
-                                    remainingTotal -= copyStreamCapped(zip, out, minOf(remainingTotal, MAX_ENTRY_BYTES))
+                                val dbCopied = restoredDb.outputStream().use { out ->
+                                    copyStreamCapped(zip, out, minOf(remainingTotal, MAX_ENTRY_BYTES))
                                 }
+                                remainingTotal -= dbCopied
+                                filesRestored++
+                                bytesRestored += dbCopied
+                                BackupProgressTracker.update(BackupProgressPhase.RESTORING, filesDone = filesRestored, bytesDone = bytesRestored)
                             } else if (entry.name == PREFS_FILE_NAME) {
                                 val bytes = readBytesCapped(zip, minOf(remainingTotal, MAX_PREFS_BYTES))
                                 remainingTotal -= bytes.size
@@ -254,6 +283,7 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                 if (!anyMatch)
                     throw Exception("nothing to restore in the given file")
 
+                BackupProgressTracker.update(BackupProgressPhase.FINALIZING, filesDone = filesRestored, bytesDone = bytesRestored, force = true)
                 Database.copyFromDb(restoredDb, ctx)
                 // Open Keyboard (R9-1): move back ALL non-backup app data (books/, tts/, music/, chat/, plugin-store.json, ...) instead of only the voice models.
                 preserveNonBackupFiles(filesDir2, filesDir)
@@ -279,6 +309,7 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                 mainHandler.post { onError("r" + t.message) }
                 Log.w("AdvancedScreen", "error during restore", t)
             } finally {
+                BackupProgressTracker.finish()
                 password?.fill(' ')
                 backupOrRestoreInFlight.set(false)
             }
@@ -549,7 +580,7 @@ private fun preserveNonBackupChildren(oldRoot: File, dir: File, newRoot: File) {
 }
 
 /** Open Keyboard: the backup zip itself, used by the Backup button and the weekly automatic backup. */
-internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream) {
+internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream, onProgress: ((filesDone: Int, filesTotal: Int, bytesDone: Long) -> Unit)? = null) {
     // zip all files matching the backup patterns
     val filesDir = ctx.filesDir ?: return
     val filesPath = filesDir.path + File.separator
@@ -564,6 +595,11 @@ internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream) {
         val protectedFilesPath = protectedFilesDir.path + File.separator
         protectedFilesDir.walk().filter { it.isFile && backupFilePatterns.any { p -> it.path.replace(protectedFilesPath, "").matches(p) } }.toList()
     }
+    // Open Keyboard (R9-2): live progress for the backup dialog; report per-file counts.
+    val totalFiles = files.size + protectedFiles.size
+    onProgress?.invoke(0, totalFiles, 0L)
+    var filesDone = 0
+    var bytesDone = 0L
     // write files to zip
     val zipStream = ZipOutputStream(os)
     files.forEach {
@@ -572,6 +608,9 @@ internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream) {
         fileStream.copyTo(zipStream, 1024)
         fileStream.close()
         zipStream.closeEntry()
+        filesDone++
+        bytesDone += it.length()
+        onProgress?.invoke(filesDone, totalFiles, bytesDone)
     }
     protectedFiles.forEach {
         val fileStream = FileInputStream(it).buffered()
@@ -579,6 +618,9 @@ internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream) {
         fileStream.copyTo(zipStream, 1024)
         fileStream.close()
         zipStream.closeEntry()
+        filesDone++
+        bytesDone += it.length()
+        onProgress?.invoke(filesDone, totalFiles, bytesDone)
     }
     val dbFile = ctx.getDatabasePath(Database.NAME)
     if (dbFile.exists()) {

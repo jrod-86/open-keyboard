@@ -13,6 +13,11 @@ import helium314.keyboard.settings.preferences.MAX_TOTAL_BYTES
 import helium314.keyboard.settings.preferences.doRestore
 import helium314.keyboard.settings.preferences.preserveNonBackupFiles
 import helium314.keyboard.settings.preferences.writeBackupZip
+import helium314.keyboard.settings.preferences.BackupProgressMode
+import helium314.keyboard.settings.preferences.BackupProgressPhase
+import helium314.keyboard.settings.preferences.BackupProgressState
+import helium314.keyboard.settings.preferences.BackupProgressTracker
+import helium314.keyboard.settings.preferences.formatBackupProgressStatus
 import helium314.keyboard.latin.R
 import android.widget.Toast
 import org.robolectric.shadows.ShadowToast
@@ -49,6 +54,8 @@ class BackupRestoreHardeningTest {
     @Before
     fun setUp() {
         backupOrRestoreInFlight.set(false)
+        BackupProgressTracker.finish()
+        BackupProgressTracker.onStateChangedForTests = null
         // dedicated single-thread executor so the "background" work is deterministic and
         // does not interfere with the shared KEYBOARD executor used by other tests
         testExecutor = Executors.newSingleThreadScheduledExecutor()
@@ -58,6 +65,8 @@ class BackupRestoreHardeningTest {
     @After
     fun tearDown() {
         backupOrRestoreInFlight.set(false)
+        BackupProgressTracker.finish()
+        BackupProgressTracker.onStateChangedForTests = null
         ExecutorUtils.setExecutorServiceForTests(null)
         testExecutor?.shutdownNow()
         testExecutor = null
@@ -289,6 +298,87 @@ class BackupRestoreHardeningTest {
         assertFalse(File(newDir, "clipboard/c1.txt").exists(), "backup-managed clipboard file must not be moved")
         assertFalse(File(newDir, "sticker-packs/p1/a.webp").exists(), "backup-managed sticker pack must not be moved")
     }
+    // ---- R9-2 pins: live backup/restore progress dialog --------------------------------
+
+    @Test
+    fun r92BackupProgressTransitionsStartUpdateAndFinish() {
+        val filesDir = ctx.filesDir
+        val seedFile = File(filesDir, "blacklists" + File.separator + "p.txt")
+        seedFile.parentFile?.mkdirs()
+        seedFile.writeText("r92-progress")
+        val recorded = mutableListOf<BackupProgressState>()
+        BackupProgressTracker.onStateChangedForTests = { recorded.add(it) }
+        val target = File(ctx.cacheDir, "r92-backup.zip")
+        val plainFile = File(ctx.cacheDir, "r92-plain.tmp")
+        val errors = mutableListOf<String>()
+        runBackupToUri(ctx, Uri.fromFile(target), null, plainFile, { errors.add(it) })
+        pumpUntil(20_000) { errors.isNotEmpty() || !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(errors.isEmpty(), "backup must succeed, got: $errors")
+        assertTrue(recorded.any { it.active && it.mode == BackupProgressMode.BACKUP }, "an active BACKUP state must be published")
+        assertTrue(recorded.any { it.active && it.phase == BackupProgressPhase.PACKING }, "a PACKING state must be published")
+        assertFalse(BackupProgressTracker.current.active, "tracker must be inactive after the run")
+    }
+
+    @Test
+    fun r92RestoreProgressTransitionsStartUpdateAndFinish() {
+        val filesDir = ctx.filesDir
+        val seedFile = File(filesDir, "blacklists" + File.separator + "r.txt")
+        seedFile.parentFile?.mkdirs()
+        seedFile.writeText("r92-restore")
+        val zipFile = File(ctx.cacheDir, "r92-restore.zip")
+        zipFile.outputStream().use { writeBackupZip(ctx, it) }
+        val recorded = mutableListOf<BackupProgressState>()
+        BackupProgressTracker.onStateChangedForTests = { recorded.add(it) }
+        val errors = mutableListOf<String>()
+        doRestore(ctx, Uri.fromFile(zipFile), null, { errors.add(it) })
+        pumpUntil(20_000) { errors.isNotEmpty() || !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(errors.isEmpty(), "restore must succeed, got: $errors")
+        assertTrue(recorded.any { it.active && it.mode == BackupProgressMode.RESTORE }, "an active RESTORE state must be published")
+        assertTrue(recorded.any { it.active && it.phase == BackupProgressPhase.RESTORING }, "a RESTORING state must be published")
+        assertFalse(BackupProgressTracker.current.active, "tracker must be inactive after the run")
+    }
+
+    @Test
+    fun r92ProgressResetsToInactiveOnBackupAndRestoreErrors() {
+        val errors = mutableListOf<String>()
+        val bogusUri = Uri.fromFile(File(ctx.cacheDir, "r92-no-such-dir" + File.separator + "backup.zip"))
+        runBackupToUri(ctx, bogusUri, null, File(ctx.cacheDir, "r92-plain.tmp"), { errors.add(it) })
+        pumpUntil(10_000) { errors.isNotEmpty() && !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, errors.size, "exactly one backup error expected, got: $errors")
+        assertTrue(errors[0].startsWith("b"), "backup errors use the 'b' prefix, got: ${errors[0]}")
+        assertFalse(BackupProgressTracker.current.active, "tracker must be inactive after a failed backup")
+
+        val corrupt = File(ctx.cacheDir, "r92-corrupt.zip")
+        corrupt.writeText("not a valid zip")
+        val restoreErrors = mutableListOf<String>()
+        doRestore(ctx, Uri.fromFile(corrupt), null, { restoreErrors.add(it) })
+        pumpUntil(10_000) { restoreErrors.isNotEmpty() && !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, restoreErrors.size, "exactly one restore error expected, got: $restoreErrors")
+        assertTrue(restoreErrors[0].startsWith("r"), "restore errors use the 'r' prefix, got: ${restoreErrors[0]}")
+        assertFalse(BackupProgressTracker.current.active, "tracker must be inactive after a failed restore")
+
+        assertEquals(
+            "Packing files: 1 / 2 (2 KB)",
+            formatBackupProgressStatus(BackupProgressState(active = true, mode = BackupProgressMode.BACKUP, phase = BackupProgressPhase.PACKING, filesDone = 1, filesTotal = 2, bytesDone = 2048))
+        )
+        assertEquals(
+            "Encrypting backup\u2026",
+            formatBackupProgressStatus(BackupProgressState(active = true, mode = BackupProgressMode.BACKUP, phase = BackupProgressPhase.ENCRYPTING))
+        )
+        assertEquals(
+            "Decrypting backup\u2026",
+            formatBackupProgressStatus(BackupProgressState(active = true, mode = BackupProgressMode.RESTORE, phase = BackupProgressPhase.DECRYPTING))
+        )
+        assertEquals(
+            "Restoring files: 3 files (1 MB)",
+            formatBackupProgressStatus(BackupProgressState(active = true, mode = BackupProgressMode.RESTORE, phase = BackupProgressPhase.RESTORING, filesDone = 3, filesTotal = 0, bytesDone = 1024 * 1024))
+        )
+    }
+
     // ---- helpers -------------------------------------------------------------------
 
     /** Idle the Robolectric main looper repeatedly until [condition] holds or [timeoutMs] passes. */
