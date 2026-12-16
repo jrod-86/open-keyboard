@@ -525,9 +525,11 @@ private fun preserveNonBackupChildren(oldRoot: File, dir: File, newRoot: File) {
             }
             if (!target.exists() && !hasBackupFilesInside) {
                 // Fast path: move the whole directory (O(1) rename within the same volume).
+                target.parentFile?.mkdirs()
                 if (!child.renameTo(target)) {
-                    child.copyTo(target, overwrite = false)
-                    child.deleteRecursively()
+                    if (child.copyRecursively(target, overwrite = false)) {
+                        child.deleteRecursively()
+                    }
                 }
             } else {
                 preserveNonBackupChildren(oldRoot, child, newRoot)
