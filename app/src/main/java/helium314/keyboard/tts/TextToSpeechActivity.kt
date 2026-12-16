@@ -56,7 +56,6 @@ class TextToSpeechActivity : Activity(), Themed {
     companion object {
         const val EXTRA_TEXT = "text"
         private const val TAG = "TextToSpeech"
-        private val SPEEDS = listOf(0.8f to "🐢 Slower", 1.0f to "Normal", 1.25f to "🐇 Faster")
         const val KOKORO = "kokoro"
         const val SUPERTONIC = "supertonic"
         val SUPPORTED_ENGINES = listOf(KOKORO, SUPERTONIC)
@@ -77,10 +76,8 @@ class TextToSpeechActivity : Activity(), Themed {
     private lateinit var actions: LinearLayout
     private lateinit var downloadCard: LinearLayout
     private lateinit var downloadButton: Button
-    private val voiceCards = mutableMapOf<String, LinearLayout>()
-    private val speedButtons = mutableListOf<TextView>()
+    private lateinit var voiceSummary: LinearLayout
     private val engineButtons = mutableListOf<TextView>()
-    private lateinit var voicesBox: LinearLayout
     private lateinit var downloadText: TextView
     private lateinit var credit: TextView
     private var engine = KOKORO
@@ -161,30 +158,24 @@ class TextToSpeechActivity : Activity(), Themed {
         }
         root.addView(engSeg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // the voices: women on top, men below
+        // the voices: a summary card opens the 2-column voice picker sheet
         root.addView(label("VOICE"))
-        voicesBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(voicesBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        buildVoices()
+        voiceSummary = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad)
+            background = UiKit.card(this@TextToSpeechActivity, 16f)
+            setOnClickListener { pickVoice() }
+        }
+        root.addView(voiceSummary, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(TextView(this).apply {
             text = "Tap a voice to hear it."; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); alpha = 0.6f
         })
 
-        // speed
+        // speed - Open Read style slider: 50%..200% in 5% steps
         root.addView(label("SPEED"))
-        val seg = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
-            background = UiKit.card(this@TextToSpeechActivity, 20f)
-        }
-        for ((s, name) in SPEEDS) {
-            val b = TextView(this).apply {
-                text = name; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setPadding(0, dp(9f), 0, dp(9f))
-                setOnClickListener { speed = s; prefs.edit().putFloat("speed", s).apply(); refresh() }
-            }
-            speedButtons.add(b)
-            seg.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        root.addView(seg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(VoicePickerDialog.buildSpeedSliderView(this, speed) { s ->
+            speed = VoicePickerDialog.clampSpeed(s)
+            prefs.edit().putFloat("speed", speed).apply()
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // one-time download, shown until the voices are on the phone
         downloadCard = LinearLayout(this).apply {
@@ -258,28 +249,31 @@ class TextToSpeechActivity : Activity(), Themed {
         voice = voicesOf(e).firstOrNull { it.id == prefs.getString("voice_$e", null) } ?: voicesOf(e)[0]
         lastAudio = null; status.text = ""
         if (e != SUPERTONIC) SupertonicTts.release() // frees Supertonic memory when switching away
-        buildVoices(); refresh(); warm()
+        refresh(); warm()
     }
 
-    /** Voice cards, three to a row: men first, then women; each section sorted highest-rated first. */
-    private fun buildVoices() {
-        voicesBox.removeAllViews(); voiceCards.clear()
-        val all = voicesOf(engine)
-        fun rows(cards: List<View>) = cards.chunked(3).forEach { rowCards ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for (i in 0 until 3) {
-                val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { if (i > 0) marginStart = dp(8f) }
-                row.addView(rowCards.getOrNull(i) ?: View(this), lp)
-            }
-            voicesBox.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8f) })
+    /** Selected-voice summary card; tapping it opens the 2-column voice picker sheet. */
+    private fun buildVoiceSummary() {
+        voiceSummary.removeAllViews()
+        voiceSummary.addView(TextView(this).apply {
+            text = "${voice.name}  ${voice.badge}"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f); typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(textColor)
+        })
+        voiceSummary.addView(TextView(this).apply {
+            text = if (engine == SUPERTONIC) "Supertonic 3 studio voice" else "Kokoro voice"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); alpha = 0.7f; setTextColor(textColor)
+        })
+    }
+
+    private fun pickVoice() {
+        VoicePickerDialog.show(this, "Choose a voice", voice.id) { v ->
+            if (v.engine != engine && !busy) { stopPlayback(); if (v.engine != SUPERTONIC) SupertonicTts.release() }
+            engine = v.engine; voice = v
+            prefs.edit().putString("engine", v.engine).putString("voice_${v.engine}", v.id).apply()
+            refresh(); warm()
+            if (installed(v.engine)) preview(v) else startDownload()
         }
-        fun section(title: String, voices: List<TtsVoice>) {
-            if (voices.isEmpty()) return
-            voicesBox.addView(label(title))
-            rows(VoiceCatalog.sortByGrade(voices) { it.kokoro?.grade ?: it.supertonic?.grade ?: "" }.map { voiceCard(it) })
-        }
-        section("MALES", all.filter { !it.female })
-        section("FEMALES", all.filter { it.female })
     }
 
     private fun label(t: String) = TextView(this).apply {
@@ -287,27 +281,6 @@ class TextToSpeechActivity : Activity(), Themed {
         letterSpacing = 0.08f; setPadding(dp(4f), dp(18f), 0, dp(8f))
     }
 
-    private fun voiceCard(v: TtsVoice) = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-        setPadding(dp(6f), dp(10f), dp(6f), dp(10f))
-        addView(TextView(context).apply {
-            text = (if (v.female) "👩 " else "👨 ") + v.badge
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f); gravity = Gravity.CENTER
-        })
-        addView(TextView(context).apply {
-            text = v.name; setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f); typeface = android.graphics.Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER; tag = "name"
-        })
-        addView(TextView(context).apply {
-            text = v.about; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f); gravity = Gravity.CENTER; alpha = 0.8f; tag = "about"
-        })
-        contentDescription = "${v.name}, ${if (v.female) "female" else "male"} voice. ${v.about}"
-        setOnClickListener {
-            voice = v; prefs.edit().putString("voice_${v.engine}", v.id).apply(); refresh()
-            preview(v)
-        }
-        voiceCards[v.id] = this
-    }
 
     private fun refresh() {
         val installed = installed()
@@ -320,12 +293,7 @@ class TextToSpeechActivity : Activity(), Themed {
             SUPERTONIC -> "Voices: Supertonic 3 by Supertone (MIT), 44.1 kHz studio audio run on your phone by sherpa-onnx."
             else -> "Voices: Kokoro-82M by hexgrad (Apache 2.0), run on your phone by sherpa-onnx."
         }
-        for ((id, card) in voiceCards) {
-            val on = id == voice.id
-            card.background = if (on) UiKit.shine(this, 16f) else UiKit.card(this, 16f)
-            for (i in 0 until card.childCount) (card.getChildAt(i) as? TextView)?.setTextColor(if (on) Color.WHITE else textColor)
-        }
-        SPEEDS.forEachIndexed { i, (s, _) -> UiKit.setChosen(speedButtons[i], s == speed, textColor) }
+        buildVoiceSummary()
         downloadCard.visibility = if (installed) View.GONE else View.VISIBLE
         speak.visibility = if (installed) View.VISIBLE else View.GONE
         speak.text = if (busy) "⏹ Stop" else "🔊 Speak"
@@ -467,12 +435,13 @@ class TextToSpeechActivity : Activity(), Themed {
         }
         previews[v.id]?.let { playSamples(it, rate); return }
         status.text = "Getting ${v.name} ready…"
+        val s = speed
         thread(name = "tts-preview") {
             runCatching {
                 val hello = "Hi, I'm ${v.name}. I can read your messages out loud."
                 val a = when (v.engine) {
-                    SUPERTONIC -> SupertonicTts.generate(this, v.supertonic!!, hello, speed = 1.0f, maxThreads = 4)
-                    else -> KokoroTts.cleanAudio(KokoroTts.engine(this, v.kokoro!!).generate(hello, v.kokoro.sid, 1.0f).samples, KokoroTts.RATE)
+                    SUPERTONIC -> SupertonicTts.generate(this, v.supertonic!!, hello, speed = s, maxThreads = 4)
+                    else -> KokoroTts.cleanAudio(KokoroTts.engine(this, v.kokoro!!).generate(hello, v.kokoro.sid, s).samples, KokoroTts.RATE)
                 }
                 previews[v.id] = a
                 runOnUiThread { if (voice.id == v.id && !busy) { status.text = ""; playSamples(a, rate) } }
