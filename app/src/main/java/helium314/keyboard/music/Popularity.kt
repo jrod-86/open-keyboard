@@ -127,11 +127,15 @@ object Popularity {
         // R11-2: sub-batches - one batched ListenBrainz call and one save per sub-batch, not per song
         for (batch in todo.chunked(SUB_BATCH_SIZE)) {
             // phase 1: MusicBrainz recording ids (paced by SongFixer's mutex), collect what resolves
+            // R11-polish: tick progress 1-by-1 so the UI counter moves smoothly every ~1s instead of jumping by 10
             val mbResolved = ArrayList<Triple<Song, String, List<String>>>(batch.size)
+            var ticked = done
             for (s in batch) {
                 val ids = fetchRecordingIds(s) ?: continue // MusicBrainz didn't answer: leave it for next time
                 reached = true
                 mbResolved.add(Triple(s, key(s), ids))
+                ticked++
+                progress(ticked, total, results.toMap())
             }
             // phase 2: ONE ListenBrainz call for every id in the sub-batch
             val allIds = mbResolved.flatMap { it.third }.distinct()

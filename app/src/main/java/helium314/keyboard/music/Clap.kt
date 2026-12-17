@@ -203,11 +203,11 @@ object Clap {
         }
     }
 
-    /** Listens to the song (three 10 s parts) and keeps its scores. False if the file couldn't be read. */
+    /** Listens to the song (two 10 s parts at 35% and 70%) and keeps its scores. False if the file couldn't be read. */
     suspend fun listen(ctx: Context, song: Song): Boolean = withContext(Dispatchers.Default) {
         val t = text(ctx)
         val dur = song.durationMs
-        val starts = if (dur <= 14_000) listOf(0L) else listOf(0.3, 0.55, 0.8).map { ((dur - 10_000) * it).toLong() }
+        val starts = if (dur <= 14_000) listOf(0L) else listOf(0.35, 0.70).map { ((dur - 10_000) * it).toLong() }
         try { synchronized(sessionLock) { openLocked(ctx) } } catch (e: Exception) {
             // the model couldn't start on this phone: say so once, and carry on without it
             error.value = "The AI listener couldn't start: ${e.message?.take(120)}"
