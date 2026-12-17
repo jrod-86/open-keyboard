@@ -197,7 +197,7 @@ object TorrentSearchEngine {
         sortResults(deduped, sort)
     }
 
-    private fun sortResults(
+    internal fun sortResults(
         list: List<TorrentSearchResult>,
         sort: SearchSort,
         query: String = "",
@@ -828,7 +828,7 @@ object TorrentSearchEngine {
         } else parsed
     }
 
-    private fun parseRssOrTorznab(
+    internal fun parseRssOrTorznab(
         xml: String,
         sourceName: String,
         fallbackCategory: SearchCategory,

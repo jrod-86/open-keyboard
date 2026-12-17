@@ -463,7 +463,7 @@ object TorrentEngine {
         )
     }
 
-    private fun refreshSnapshot() {
+    internal fun refreshSnapshot() {
         val sm = session
         val list = ArrayList<TorrentItem>(trackedHashes.size + directItems.size)
         var totalDl = 0L
@@ -546,7 +546,7 @@ object TorrentEngine {
     private fun directHistoryFile(ctx: Context) = File(ctx.filesDir, "open_torrent_direct_history.json")
     private fun dismissedFilesFile(ctx: Context) = File(ctx.filesDir, "open_torrent_dismissed.json")
 
-    private fun loadDismissedFiles(ctx: Context): MutableSet<String> {
+    internal fun loadDismissedFiles(ctx: Context): MutableSet<String> {
         val out = HashSet<String>()
         runCatching {
             val f = dismissedFilesFile(ctx)
@@ -560,7 +560,7 @@ object TorrentEngine {
         return out
     }
 
-    private fun markDismissedFile(ctx: Context, name: String) {
+    internal fun markDismissedFile(ctx: Context, name: String) {
         if (name.isBlank()) return
         runCatching {
             val set = loadDismissedFiles(ctx)
@@ -571,7 +571,7 @@ object TorrentEngine {
         }
     }
 
-    private fun unmarkDismissedFile(ctx: Context, name: String) {
+    internal fun unmarkDismissedFile(ctx: Context, name: String) {
         if (name.isBlank()) return
         runCatching {
             val set = loadDismissedFiles(ctx)
@@ -584,7 +584,7 @@ object TorrentEngine {
     }
 
     @Synchronized
-    private fun persistDirectHistory(ctx: Context) {
+    internal fun persistDirectHistory(ctx: Context) {
         runCatching {
             val arr = JSONArray()
             for (item in directItems.values) {
@@ -600,7 +600,7 @@ object TorrentEngine {
         }
     }
 
-    private fun restoreDirectHistory(ctx: Context) {
+    internal fun restoreDirectHistory(ctx: Context) {
         val knownNames = HashSet<String>()
         // 1. Restore saved direct downloads whose files still exist on disk
         runCatching {
@@ -676,7 +676,7 @@ object TorrentEngine {
         }
     }
 
-    private fun persistEntry(ctx: Context, kind: String, value: String, title: String, hash: String = "") {
+    internal fun persistEntry(ctx: Context, kind: String, value: String, title: String, hash: String = "") {
         runCatching {
             val f = storeFile(ctx)
             val arr = if (f.exists()) JSONArray(f.readText()) else JSONArray()
@@ -697,7 +697,7 @@ object TorrentEngine {
         }
     }
 
-    private fun removePersistedEntry(ctx: Context, hash: String) {
+    internal fun removePersistedEntry(ctx: Context, hash: String) {
         runCatching {
             val f = storeFile(ctx)
             if (!f.exists()) return
@@ -747,12 +747,12 @@ object TorrentEngine {
         }
     }
 
-    private fun extractMagnetHash(uri: String): String? {
+    internal fun extractMagnetHash(uri: String): String? {
         val m = Regex("xt=urn:btih:([A-Fa-f0-9]{40})", RegexOption.IGNORE_CASE).find(uri)
         return m?.groupValues?.getOrNull(1)?.lowercase()
     }
 
-    private fun extractInternetArchiveId(url: String): String? {
+    internal fun extractInternetArchiveId(url: String): String? {
         val m = Regex("https?://archive\\.org/download/([^/]+)/[^/]+_archive\\.torrent", RegexOption.IGNORE_CASE).find(url)
         return m?.groupValues?.getOrNull(1)
     }
