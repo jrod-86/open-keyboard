@@ -15,8 +15,10 @@
 - ✅ **Voice Typing** kept with spoken punctuation (legacy Voice Commands removed).
 - ✅ Earlier S24-confirmed features (Tests 332–462): Open Waves playback/stems/Sing mode/DJ/Smart Playlists/EQ/Radio/Podcasts, Open Read (PDF/EPUB/Clean Up Book/Audiobooks), Open Torrent, Open Chat, Open Search, O-Board + Open Hub rebrand.
 
-## Outstanding / Optional Next Items
-- [ ] **Local `apk` catalog branch (`0c76d0c`):** 1 commit ahead of `origin/apk` (plugin SHA-256 fingerprints) — push when ready (`git push origin apk`).
-- [ ] **Local `stickers` branch (`1a29da8`):** Kept separate from app coding so it never collides with the Sticker Pack Pipeline chat (`100-pack-sticker`).
+## Outstanding / Next Round
+- [ ] **Round 12 (`KICKOFF-NEON-ROUND12.md` ready!):** Final 10/10 app coverage pass — audit, unit tests, and hardening for **Open Torrent** (`app/src/main/java/helium314/keyboard/torrent/`).
 - [ ] **S24 verification of Test 471:** Let Popular & Moods finish scanning with live ETAs, then run a Backup with **Open Waves** checked so rankings & mood scores are backed up permanently.
-- [ ] **Keyboard remaining optional items:** Khmer tile names (native-speaker check), full animated sticker packs (PC pipeline).
+- [ ] **Local `stickers` branch (`1a29da8`):** Kept separate from app coding so it never collides with the Sticker Pack Pipeline chat (`100-pack-sticker`).
+- [ ] **Optional future items:** Khmer tile names (native-speaker check), Lyrics editor / Year in music S24 check.
+
+*(Done in cleanup: `main` & `jrod-86/O-Board` synced & pushed, `apk` catalog branch `0c76d0c` pushed to `origin/apk`, 6 old pre-Round-6 local worktrees pruned, and old tracked `tasks/` scratch files removed from `main`.)*
