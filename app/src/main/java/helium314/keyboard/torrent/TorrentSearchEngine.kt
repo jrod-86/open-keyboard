@@ -52,6 +52,7 @@ data class TorrentSearchResult(
  */
 object TorrentSearchEngine {
     private const val TAG = "TorrentSearch"
+    private const val MAX_FEED_BYTES = 10L * 1024 * 1024
     private const val UA = "OpenTorrent/1.0 (Android; OpenKeyboard)"
 
     suspend fun search(
@@ -802,6 +803,7 @@ object TorrentSearchEngine {
     ): List<TorrentSearchResult> {
         val encQ = URLEncoder.encode(query, "UTF-8")
         val rawUrl = src.url.trim()
+        if (!TorrentPrefs.isAllowedCustomSourceUrl(rawUrl)) return emptyList()
         val reqUrl = when {
             "{query}" in rawUrl -> rawUrl.replace("{query}", encQ)
             "t=search" in rawUrl || "/api" in rawUrl || "torznab" in rawUrl.lowercase() -> {
@@ -898,9 +900,10 @@ object TorrentSearchEngine {
                 conn.disconnect()
                 return null
             }
-            conn.inputStream.bufferedReader().use { it.readText() }.also { conn.disconnect() }
+            String(conn.inputStream.use { TorrentEngine.readBoundedBytes(it, MAX_FEED_BYTES) }, Charsets.UTF_8)
+                .also { conn.disconnect() }
         } catch (t: Throwable) {
-            Log.w(TAG, "Search fetch failed ($urlStr): ${t.message}")
+            Log.w(TAG, "Search fetch failed (${TorrentEngine.sanitizeUrlForLog(urlStr)}): ${t.message}")
             null
         }
     }

@@ -36,9 +36,13 @@ import org.libtorrent4j.alerts.MetadataReceivedAlert
 import org.libtorrent4j.alerts.TorrentAlert
 import org.libtorrent4j.alerts.TorrentErrorAlert
 import org.libtorrent4j.alerts.TorrentFinishedAlert
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 data class TorrentItem(
@@ -87,6 +91,10 @@ object TorrentEngine {
     private const val TAG = "TorrentEngine"
     private const val UA = "OpenTorrent/1.0 (Android; OpenKeyboard)"
 
+    internal const val MAX_TORRENT_BYTES = 8L * 1024 * 1024
+    internal const val MAX_IA_METADATA_BYTES = 16L * 1024 * 1024
+    internal const val MAX_DIRECT_DOWNLOAD_BYTES = 4L * 1024 * 1024 * 1024
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var appCtx: Context? = null
     private var session: SessionManager? = null
@@ -96,7 +104,9 @@ object TorrentEngine {
     private val pendingSequential = ConcurrentHashMap.newKeySet<String>()
     private val titleHints = ConcurrentHashMap<String, String>()
     private val errorsByHash = ConcurrentHashMap<String, String>()
+    @Volatile
     private var started = false
+    @Volatile
     private var sessionPausedByGuard = false
     @Volatile var uiInForeground: Boolean = false
 
@@ -106,8 +116,20 @@ object TorrentEngine {
     private val _status = MutableStateFlow(EngineStatus())
     val status: StateFlow<EngineStatus> = _status.asStateFlow()
 
-    private fun sha1FromHex(hex: String): Sha1Hash {
+    /** Validate a 40-char hex SHA-1 info-hash string. Returns the trimmed lowercase hex, or null if malformed. */
+    internal fun parseValidSha1Hex(hex: String): String? {
         val clean = hex.trim()
+        if (clean.length != 40) return null
+        for (c in clean) {
+            if (c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F') continue
+            return null
+        }
+        return clean.lowercase()
+    }
+
+    /** Returns null (instead of throwing) when [hex] is not a valid 40-char hex SHA-1. */
+    internal fun sha1FromHex(hex: String): Sha1Hash? {
+        val clean = parseValidSha1Hex(hex) ?: return null
         val out = ByteArray(20)
         for (i in 0 until 20) {
             out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
@@ -141,7 +163,7 @@ object TorrentEngine {
                             val th = a.handle() ?: return
                             if (!th.isValid) return
                             val hash = th.infoHash().toHex().lowercase()
-                            trackedHashes[hash] = sha1FromHex(hash)
+                            sha1FromHex(hash)?.let { trackedHashes[hash] = it }
                             if (pendingSequential.remove(hash) || TorrentPrefs.load(app).sequentialDefault) {
                                 runCatching { th.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) }
                             }
@@ -156,7 +178,7 @@ object TorrentEngine {
                             val th = a.handle() ?: return
                             if (th.isValid) {
                                 val hash = th.infoHash().toHex().lowercase()
-                                trackedHashes[hash] = sha1FromHex(hash)
+                                sha1FromHex(hash)?.let { trackedHashes[hash] = it }
                             }
                         }
                         AlertType.TORRENT_FINISHED -> {
@@ -164,7 +186,7 @@ object TorrentEngine {
                             val th = a.handle()
                             if (th != null && th.isValid) {
                                 val hash = th.infoHash().toHex().lowercase()
-                                trackedHashes[hash] = sha1FromHex(hash)
+                                sha1FromHex(hash)?.let { trackedHashes[hash] = it }
                             }
                             scope.launch {
                                 refreshSnapshot()
@@ -238,13 +260,14 @@ object TorrentEngine {
         val app = ctx.applicationContext
         ensureStarted(app)
         TorrentService.start(app)
-        Log.w(TAG, "addLink: url=$link title=$titleHint")
+        Log.w(TAG, "addLink: url=${sanitizeUrlForLog(link)} title=$titleHint")
         scope.launch {
             val res = runCatching {
                 val trimmed = link.trim()
                 val saveDir = TorrentPrefs.downloadDir(app)
                 val sm = session ?: error("Torrent engine not ready")
                 val settings = TorrentPrefs.load(app)
+                val guardBlock = currentGuardBlockReason(app, settings)
 
                 if (trimmed.startsWith("magnet:", ignoreCase = true)) {
                     val flags = if (settings.sequentialDefault) {
@@ -260,21 +283,22 @@ object TorrentEngine {
                     persistEntry(app, kind = "magnet", value = trimmed, title = titleHint)
                     "Added magnet download"
                 } else if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                    guardBlock?.let { error(it) }
                     // For Internet Archive items, fetch metadata first and grab the clean direct EPUB/PDF/MP3/MP4
                     // (archive.org torrents often have 0 BT seeders + 50MB of extra XML/DjVu metadata).
                     val iaId = extractInternetArchiveId(trimmed)
                     if (iaId != null) {
-                        val directUrl = resolveInternetArchiveBestFile(iaId)
+                        val directUrl = resolveInternetArchiveBestFile(app, iaId)
                         if (directUrl != null) {
                             downloadDirectFile(app, directUrl, titleHint)
                         } else {
-                            val bytes = downloadBytes(trimmed) ?: error("Could not download .torrent file")
+                            val bytes = downloadBytes(app, trimmed) ?: error("Could not download .torrent file")
                             addTorrentBytesInternal(app, bytes, titleHint)
                         }
                     } else {
                         val isTorrentUrl = trimmed.substringBefore("?").endsWith(".torrent", ignoreCase = true)
                         if (isTorrentUrl) {
-                            val bytes = downloadBytes(trimmed) ?: error("Could not download .torrent file")
+                            val bytes = downloadBytes(app, trimmed) ?: error("Could not download .torrent file")
                             addTorrentBytesInternal(app, bytes, titleHint)
                         } else {
                             downloadDirectFile(app, trimmed, titleHint)
@@ -283,7 +307,7 @@ object TorrentEngine {
                 } else {
                     error("Unsupported link — paste a magnet: link or .torrent URL")
                 }
-            }.onFailure { Log.w(TAG, "addLink failed ($link): ${it.message}", it) }
+            }.onFailure { Log.w(TAG, "addLink failed (${sanitizeUrlForLog(link)}): ${it.message}", it) }
             refreshSnapshot()
             onResult(res)
         }
@@ -311,7 +335,7 @@ object TorrentEngine {
         val cacheDir = File(app.filesDir, "torrent_files").apply { mkdirs() }
         val cachedFile = File(cacheDir, "$hash.torrent")
         cachedFile.writeBytes(bytes)
-        trackedHashes[hash] = sha1FromHex(hash)
+        sha1FromHex(hash)?.let { trackedHashes[hash] = it }
         sm.download(ti, saveDir)
         persistEntry(app, kind = "file", value = cachedFile.absolutePath, title = ti.name().ifBlank { titleHint }, hash = hash)
         return "Added ${ti.name().ifBlank { titleHint.ifBlank { "torrent" } }}"
@@ -403,9 +427,20 @@ object TorrentEngine {
         val sm = session
         session = null
         started = false
+        sessionPausedByGuard = false
         trackedHashes.clear()
+        directItems.clear()
+        errorsByHash.clear()
+        titleHints.clear()
+        pendingSequential.clear()
         runCatching { sm?.stop() }
-        _status.value = _status.value.copy(running = false, totalDownloadBps = 0L, totalUploadBps = 0L, activeCount = 0)
+        _status.value = _status.value.copy(
+            running = false,
+            totalDownloadBps = 0L,
+            totalUploadBps = 0L,
+            activeCount = 0,
+            guardPauseReason = null,
+        )
     }
 
     private fun startTicker() {
@@ -422,6 +457,34 @@ object TorrentEngine {
         }
     }
 
+    internal fun computeGuardBlockReason(
+        settings: TorrentSettings,
+        hasVpn: Boolean,
+        hasWifi: Boolean,
+        batteryPct: Int,
+        isCharging: Boolean,
+    ): String? = when {
+        settings.vpnOnly && !hasVpn -> "Paused \u2014 VPN Only (connect VPN to resume)"
+        settings.wifiOnly && !hasWifi -> "Paused \u2014 Wi-Fi Only (connect Wi-Fi to resume)"
+        settings.powerSaver && batteryPct <= 15 && !isCharging -> "Paused \u2014 Power Saver ($batteryPct% battery)"
+        else -> null
+    }
+
+    internal fun currentGuardBlockReason(ctx: Context, settings: TorrentSettings = TorrentPrefs.load(ctx)): String? {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        val batIntent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, 100) ?: 100
+        val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.coerceAtLeast(1) ?: 100
+        val pct = (level * 100 / scale).coerceIn(0, 100)
+        val batStatus = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = batStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
+            batStatus == BatteryManager.BATTERY_STATUS_FULL
+        return computeGuardBlockReason(settings, hasVpn, hasWifi, pct, charging)
+    }
+
     private fun evaluateGuards(ctx: Context, settings: TorrentSettings) {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
@@ -435,12 +498,7 @@ object TorrentEngine {
         val batStatus = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
         val charging = batStatus == BatteryManager.BATTERY_STATUS_CHARGING || batStatus == BatteryManager.BATTERY_STATUS_FULL
 
-        val reason = when {
-            settings.vpnOnly && !hasVpn -> "Paused — VPN Only (connect VPN to resume)"
-            settings.wifiOnly && !hasWifi -> "Paused — Wi-Fi Only (connect Wi-Fi to resume)"
-            settings.powerSaver && pct <= 15 && !charging -> "Paused — Power Saver ($pct% battery)"
-            else -> null
-        }
+        val reason = computeGuardBlockReason(settings, hasVpn, hasWifi, pct, charging)
 
         val sm = session
         if (sm != null) {
@@ -567,7 +625,7 @@ object TorrentEngine {
             set.add(name.lowercase())
             val arr = JSONArray()
             set.forEach { arr.put(it) }
-            dismissedFilesFile(ctx).writeText(arr.toString())
+            atomicWriteText(dismissedFilesFile(ctx), arr.toString())
         }
     }
 
@@ -578,7 +636,7 @@ object TorrentEngine {
             if (set.remove(name.lowercase())) {
                 val arr = JSONArray()
                 set.forEach { arr.put(it) }
-                dismissedFilesFile(ctx).writeText(arr.toString())
+                atomicWriteText(dismissedFilesFile(ctx), arr.toString())
             }
         }
     }
@@ -596,7 +654,7 @@ object TorrentEngine {
                     put("size", item.totalDoneBytes)
                 })
             }
-            directHistoryFile(ctx).writeText(arr.toString())
+            atomicWriteText(directHistoryFile(ctx), arr.toString())
         }
     }
 
@@ -693,7 +751,7 @@ object TorrentEngine {
                 put("title", title)
                 put("hash", normHash)
             })
-            f.writeText(arr.toString())
+            atomicWriteText(f, arr.toString())
         }
     }
 
@@ -710,7 +768,7 @@ object TorrentEngine {
                 if (h == hash || (hash.isNotEmpty() && hash in v)) continue
                 out.put(o)
             }
-            f.writeText(out.toString())
+            atomicWriteText(f, out.toString())
             File(File(ctx.filesDir, "torrent_files"), "$hash.torrent").delete()
         }
     }
@@ -758,10 +816,72 @@ object TorrentEngine {
     }
 
     /**
+     * Writes [content] to [target] atomically: temp sibling file -> flush -> fsync -> rename,
+     * with a delete-and-rename fallback, so a crash mid-write can never leave half-written JSON.
+     */
+    internal fun atomicWriteText(target: File, content: String) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmp.renameTo(target)) {
+                if (target.exists()) target.delete()
+                check(tmp.renameTo(target)) { "Atomic rename failed for ${target.absolutePath}" }
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
+    }
+
+    /** Reads [inp] in bounded 8 KiB chunks and fails instead of buffering an unbounded stream. */
+    internal fun readBoundedBytes(inp: InputStream, maxBytes: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val n = inp.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) throw IllegalStateException("Stream exceeds limit of $maxBytes bytes")
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /** Drops query and fragment so API keys and tokens never reach logcat. */
+    internal fun sanitizeUrlForLog(url: String): String = url.substringBefore('?').substringBefore('#')
+
+    /** Strips path separators and unsafe characters from a download title so it cannot escape the save directory. */
+    internal fun sanitizeDownloadFileName(titleHint: String, ext: String): String {
+        val base = titleHint
+            .replace(Regex("[^A-Za-z0-9 ._-]"), "")
+            .replace("..", "")
+            .trim()
+            .trimStart('.')
+            .take(64)
+            .trim()
+            .ifBlank { "book" }
+        return if (base.endsWith(".$ext", true)) base else "$base.$ext"
+    }
+
+    /** Stable SHA-256-derived key for direct downloads; avoids 32-bit hashCode collisions. */
+    internal fun directItemHash(urlStr: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(urlStr.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return "direct_${hex.substring(0, 16)}"
+    }
+
+    /**
      * Queries archive.org/metadata/<id> to pick the cleanest direct file (EPUB -> PDF -> M4B -> MP3 -> MP4 -> TXT)
      * so books/audiobooks download in seconds over HTTPS instead of stalling on 0-seeder archive.org trackers.
      */
-    private fun resolveInternetArchiveBestFile(id: String): String? {
+    private fun resolveInternetArchiveBestFile(app: Context, id: String): String? {
+        currentGuardBlockReason(app)?.let { error(it) }
         return runCatching {
             val conn = (URL("https://archive.org/metadata/$id").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 9000
@@ -773,7 +893,7 @@ object TorrentEngine {
                 conn.disconnect()
                 return@runCatching null
             }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = String(conn.inputStream.use { readBoundedBytes(it, MAX_IA_METADATA_BYTES) }, Charsets.UTF_8)
             conn.disconnect()
             val files = JSONObject(body).optJSONArray("files") ?: return@runCatching null
             val candidates = ArrayList<Pair<String, Int>>()
@@ -803,8 +923,9 @@ object TorrentEngine {
     }
 
     private fun downloadDirectFile(app: Context, urlStr: String, titleHint: String): String {
+        currentGuardBlockReason(app)?.let { error(it) }
         val saveDir = TorrentPrefs.downloadDir(app)
-        val hash = "direct_${urlStr.hashCode().toUInt().toString(16)}"
+        val hash = directItemHash(urlStr)
         val urlPath = urlStr.substringBefore("?").lowercase()
         val ext = when {
             ".epub" in urlPath -> "epub"
@@ -815,13 +936,9 @@ object TorrentEngine {
             ".txt" in urlPath -> "txt"
             else -> "epub"
         }
-        val safeBase = (titleHint.ifBlank { "book" })
-            .replace(Regex("[^A-Za-z0-9 ._-]"), "")
-            .trim()
-            .take(64)
-            .ifBlank { "book" }
-        val fileName = if (safeBase.endsWith(".$ext", true)) safeBase else "$safeBase.$ext"
+        val fileName = sanitizeDownloadFileName(titleHint, ext)
         val outFile = File(saveDir, fileName)
+        if (outFile.canonicalFile.parentFile != saveDir.canonicalFile) error("Unsafe file path escaped save directory")
 
         directItems[hash] = TorrentItem(
             hash = hash,
@@ -865,6 +982,10 @@ object TorrentEngine {
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         done += n
+                        if (done > MAX_DIRECT_DOWNLOAD_BYTES) {
+                            outFile.delete()
+                            throw IllegalStateException("Download exceeds limit of $MAX_DIRECT_DOWNLOAD_BYTES bytes")
+                        }
                         val now = System.currentTimeMillis()
                         val dt = now - lastTick
                         if (dt >= 400L) {
@@ -900,7 +1021,8 @@ object TorrentEngine {
         }
     }
 
-    private fun downloadBytes(urlStr: String): ByteArray? {
+    private fun downloadBytes(app: Context, urlStr: String, maxBytes: Long = MAX_TORRENT_BYTES): ByteArray? {
+        currentGuardBlockReason(app)?.let { error(it) }
         return try {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 10000
@@ -912,9 +1034,9 @@ object TorrentEngine {
                 conn.disconnect()
                 return null
             }
-            conn.inputStream.use { it.readBytes() }.also { conn.disconnect() }
+            conn.inputStream.use { readBoundedBytes(it, maxBytes) }.also { conn.disconnect() }
         } catch (t: Throwable) {
-            Log.w(TAG, "Failed downloading .torrent ($urlStr): ${t.message}")
+            Log.w(TAG, "Failed downloading .torrent (${sanitizeUrlForLog(urlStr)}): ${t.message}")
             null
         }
     }
