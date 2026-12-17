@@ -15,3 +15,13 @@ tools/*.txt
 *.patch
 *.diff
 *.sh
+
+# Neon + local agents team
+tasks/queue/STOP
+tasks/queue/*/queue.log
+tasks/queue/eta-last.txt
+tasks/queue/neon-session.txt
+tasks/RUN-DONE
+tasks/WRAP-UP
+logs/
+.goose-root/
