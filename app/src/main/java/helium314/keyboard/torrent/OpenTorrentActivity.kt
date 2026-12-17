@@ -153,7 +153,9 @@ class OpenTorrentActivity : ComponentActivity() {
             "content", "file" -> {
                 initialTab = 1
                 runCatching {
-                    contentResolver.openInputStream(data)?.use { it.readBytes() }
+                    contentResolver.openInputStream(data)?.use {
+                        TorrentEngine.readBoundedBytes(it, TorrentEngine.MAX_TORRENT_BYTES)
+                    }
                 }.getOrNull()?.let { bytes ->
                     TorrentEngine.addTorrentBytes(this, bytes) { res ->
                         runOnUiThread {
@@ -244,7 +246,11 @@ private fun OpenTorrentApp(initialTab: Int, onTabChanged: (Int) -> Unit) {
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val bytes = withContext(Dispatchers.IO) {
-                runCatching { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+                runCatching {
+                    ctx.contentResolver.openInputStream(uri)?.use {
+                        TorrentEngine.readBoundedBytes(it, TorrentEngine.MAX_TORRENT_BYTES)
+                    }
+                }.getOrNull()
             }
             if (bytes != null) {
                 TorrentEngine.addTorrentBytes(ctx, bytes) { res ->

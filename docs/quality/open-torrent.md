@@ -1,6 +1,6 @@
 # Quality Report — App 10: Open Torrent (BitTorrent Search & Downloader)
 
-- **Status:** Audited (ready for R12-3 hardening)
+- **Status:** Hardened (R12-3 fixes applied on branch `fix/r12-3-open-torrent-hardening`; see "R12-3 Fix Status" below)
 - **Audit job:** R12-1, read-only on branch `chore/r12-1-open-torrent-audit` (worktree `O-Board-r12-1-open-torrent-audit`). No `.kt`/`.java`/`.xml`/`.gradle` edits, no Gradle runs, no commits of code on this branch.
 - **Companion map:** `docs/quality/open-torrent-map.md` (full file inventory, manifest table, process/thread model, data-flow, and the 12 findings with quoted proof).
 - **Unit tests added:** none (read-only audit). Gap: zero tests exist under `app/src/test/java/helium314/keyboard/torrent/` — R12-3 should create the first test package.
@@ -36,6 +36,25 @@
 | 10 | `downloadDir()` mkdirs result ignored | LOW | Check `mkdirs() || dir.exists()` and surface failure | `TorrentPrefs.kt:150` |
 | 11 | Unsynchronized `@Volatile` caches | LOW | Guard refreshes with a mutex or accept documented benign race | `TorrentSearchEngine.kt:665, 765` |
 | 12 | Hygiene nits | LOW/Info | Remove dead var; note DOAB http links; make `started` flags `@Volatile`; drop unused `WAKE_LOCK` | `TorrentSearchEngine.kt:781, 629`; `TorrentEngine.kt:99-100`; `AndroidManifest.xml:11` |
+
+## R12-3 Fix Status (applied on `fix/r12-3-open-torrent-hardening`)
+
+| # | Finding | Status | Fix applied |
+|---|---|---|---|
+| 1 | Guard gap on direct downloads | FIXED | `computeGuardBlockReason` / `currentGuardBlockReason` factored out of `evaluateGuards`; enforced in `addLink`, `downloadBytes`, `resolveInternetArchiveBestFile`, `downloadDirectFile` and every outbound fetch — fails cleanly with the paused reason |
+| 2 | `sha1FromHex` validation | FIXED | `parseValidSha1Hex` (trim, length 40, hex charset) returns null instead of throwing; `sha1FromHex` returns nullable; all 4 callers use `?.let` |
+| 3 | Atomic persistence | FIXED | `atomicWriteText` (sibling `.tmp` + flush + `fd.sync()` + rename with delete-rename fallback) replaces all 5 `writeText` sites |
+| 4 | Unbounded reads | FIXED | `readBoundedBytes` (8 KiB chunks) caps: `.torrent` 8 MiB, IA metadata 16 MiB, direct download 4 GiB (partial file deleted on overflow), RSS/Torznab feeds 10 MiB, both activity intent reads 8 MiB |
+| 5 | Log hygiene | FIXED | `sanitizeUrlForLog` strips `?query` and `#fragment` before logging URLs in engine and search |
+| 6 | Widget process | FIXED | `android:process=":torrent"` added to the `OpenTorrentIconWidget` receiver |
+| 7 | `shutdown()` state reset | FIXED | Clears `directItems`, `errorsByHash`, `titleHints`, `pendingSequential`; resets `started`/`sessionPausedByGuard`; nulls the session |
+| 8 | Direct-item key collision | FIXED | `directItemHash` uses SHA-256 (first 16 hex chars) instead of 32-bit `String.hashCode` |
+| 9 | Custom source URL validation | FIXED | `TorrentPrefs.isAllowedCustomSourceUrl` allow-lists `https://`, `http://127.0.0.1`, `http://localhost`; enforced in `decodeSources` and `searchCustomTorznabOrRss` |
+| 10 | `downloadDir()` mkdirs unchecked | DEFERRED | Out of scope for this round (LOW) |
+| 11 | Unsynchronized caches | DEFERRED | Benign double-fetch race accepted (LOW) |
+| 12 | Hygiene nits | PARTIAL | `started`/`sessionPausedByGuard` now `@Volatile`; dead `val url`, WAKE_LOCK permission and gradle licence comment left as-is |
+
+- **Tests added:** `OpenTorrentHardeningTest.kt` — 10 Robolectric regression tests pinning findings 1-9 plus the widget process attribute; XXE safety pinned through `TorrentSearchEngine.parseRssOrTorznab` (already `internal`). Torrent test suites now total 37 (27 in `OpenTorrentUnitTest` + 10 new).
 
 ## What Passed (no action needed)
 

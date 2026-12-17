@@ -150,6 +150,24 @@ object TorrentPrefs {
         return File(base, "OpenTorrent").apply { mkdirs() }
     }
 
+    /**
+     * Allow-list for custom Torznab/RSS source URLs (R12-3 hardening).
+     *
+     * Allowed: `https://...` (non-empty host), and cleartext loopback
+     * `http://127.0.0.1...` / `http://localhost...` for local Jackett/Prowlarr
+     * (matches `network_security_config.xml`). Rejected: `file://`, `javascript:`,
+     * `content://`, and remote cleartext `http://`.
+     */
+    internal fun isAllowedCustomSourceUrl(url: String): Boolean {
+        val u = url.trim().lowercase()
+        return when {
+            u.startsWith("https://") && u.removePrefix("https://").isNotEmpty() -> true
+            u.startsWith("http://127.0.0.1") -> true
+            u.startsWith("http://localhost") -> true
+            else -> false
+        }
+    }
+
     private fun encodeSources(list: List<CustomSearchSource>): String {
         val arr = JSONArray()
         for (src in list) {
@@ -173,6 +191,7 @@ object TorrentPrefs {
                 val name = o.optString("name").trim()
                 val url = o.optString("url").trim()
                 if (name.isEmpty() || url.isEmpty()) return@mapNotNull null
+                if (!isAllowedCustomSourceUrl(url)) return@mapNotNull null
                 CustomSearchSource(
                     id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
                     name = name,

@@ -510,7 +510,8 @@ SPDX-License-Identifier: Apache-2.0 AND GPL-3.0-only
         <!-- Open Torrent home screen icon (test 439): 1x1 Samsung squircle widget, zero shortcut badge; survives APK updates -->
         <receiver android:name="helium314.keyboard.torrent.OpenTorrentIconWidget"
             android:label="Open Torrent"
-            android:exported="true">
+            android:exported="true"
+            android:process=":torrent">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
