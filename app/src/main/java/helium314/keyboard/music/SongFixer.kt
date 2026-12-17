@@ -6,6 +6,8 @@ import android.graphics.BitmapFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -118,6 +120,9 @@ object SongFixer {
 
     // ---- online lookup ----
     private var lastCall = 0L
+    // R11-2: paces MusicBrainz requests across concurrent callers (Popularity + ArtistTags),
+    // so parallel lookups pipeline at ~1.05s instead of colliding into 503 backoffs.
+    private val mbRateLimit = Mutex()
 
     @Volatile var lastFailed = false
         private set
@@ -127,9 +132,13 @@ object SongFixer {
         // MusicBrainz often answers 503 "slow down" when asked again quickly, so wait and try again.
         lastFailed = false
         for (attempt in 0 until 4) {
-            val wait = (if (attempt == 0) 1100L else 1500L * attempt) - (System.currentTimeMillis() - lastCall)
-            if (wait > 0) delay(wait)
-            lastCall = System.currentTimeMillis()
+            // R11-2: only the wait + timestamp update is locked, never the HTTP call,
+            // so concurrent requests pipeline cleanly at 1.05s intervals.
+            mbRateLimit.withLock {
+                val wait = (if (attempt == 0) 1050L else 1500L * attempt) - (System.currentTimeMillis() - lastCall)
+                if (wait > 0) delay(wait)
+                lastCall = System.currentTimeMillis()
+            }
             val (code, text) = withContext(Dispatchers.IO) {
                 try {
                     val c = URL(url).openConnection() as HttpURLConnection
