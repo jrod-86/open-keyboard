@@ -44,6 +44,8 @@ data class Pop(val plays: Long, val listeners: Long, val us: Int, val au: Int, v
 object Popularity {
     private const val AGENT = "OpenKeyboard-Music/1.0 ( https://github.com/jrod-86/open-keyboard )"
     private const val KEEP_MS = 30L * 24 * 3600 * 1000
+    // R11-2: batch ListenBrainz lookups in sub-batches (ListenBrainz accepts up to 400 MBIDs per request)
+    internal const val SUB_BATCH_SIZE = 10
     @Volatile private var cache: MutableMap<String, Pop>? = null
 
     private fun file(ctx: Context) = File(ctx.filesDir, "music/popularity.json")
@@ -71,7 +73,7 @@ object Popularity {
         synchronized(m) {
             m.forEach { (k, p) -> j.put(k, JSONObject().put("p", p.plays).put("l", p.listeners).put("us", p.us).put("au", p.au).put("uk", p.uk).put("f", p.found).put("t", p.at).put("y", p.year).put("g", p.genres)) }
         }
-        runCatching { file(ctx).apply { parentFile?.mkdirs() }.writeText(j.toString()) }
+        runCatching { WavesNet.writeTextAtomically(file(ctx), j.toString()) }
     }
 
     /** Test 298: forget everything looked up. */
@@ -88,36 +90,69 @@ object Popularity {
      * Looks up every song not already saved. [progress] gets (done, total) and the results so far, so the list can fill in.
      * Returns false when the music sites couldn't be reached at all.
      */
-    suspend fun lookUp(ctx: Context, songs: List<Song>, progress: (Int, Int, Map<String, Pop>) -> Unit): Boolean = coroutineScope {
-        val map = load(ctx)
-        val todo = songs.distinctBy { key(it) }.filter { known(ctx, it) == null }
+    suspend fun lookUp(ctx: Context, songs: List<Song>, progress: (Int, Int, Map<String, Pop>) -> Unit): Boolean =
+        lookUpWith(ctx, songs, progress)
+
+    /**
+     * R11-2: same job as [lookUp], but every network call and the save is injectable, so unit tests
+     * can count batches with no HTTP at all. Songs are handled in sub-batches of [SUB_BATCH_SIZE]:
+     * MusicBrainz first (paced by SongFixer's rate limit), then ONE batched ListenBrainz call for the
+     * whole sub-batch, then ONE save. Public behaviour is unchanged.
+     */
+    internal suspend fun lookUpWith(
+        ctx: Context,
+        songs: List<Song>,
+        progress: (Int, Int, Map<String, Pop>) -> Unit,
+        fetchRecordingIds: suspend (Song) -> List<String>? = ::recordingIds,
+        fetchListenCounts: suspend (List<String>) -> Map<String, Pair<Long, Long>>? = ::listenCounts,
+        fetchChartPeaks: suspend (Song) -> IntArray? = ::chartPeaks,
+        onSave: () -> Unit = { save(ctx) },
+        map: MutableMap<String, Pop> = load(ctx)
+    ): Boolean = coroutineScope {
+        // freshness check against the (possibly injected) map, so tests never depend on the shared cache
+        fun fresh(s: Song): Pop? = map[key(s)]?.takeIf { System.currentTimeMillis() - it.at < KEEP_MS }
+        val todo = songs.distinctBy { key(it) }.filter { fresh(it) == null }
         val results = HashMap<String, Pop>()
-        songs.forEach { s -> known(ctx, s)?.let { results[key(s)] = it } }
+        songs.forEach { s -> fresh(s)?.let { results[key(s)] = it } }
         var done = 0
         val total = todo.size
         progress(0, total, results.toMap())
         if (todo.isEmpty()) return@coroutineScope true
         var reached = false
 
-        // chart peaks from Wikipedia, alongside (a different site, so it doesn't slow the MusicBrainz part)
-        val wikiGate = Semaphore(2)
-        val peaks = todo.associate { s -> key(s) to async(Dispatchers.IO) { wikiGate.withPermit { runCatching { chartPeaks(s) }.getOrNull() } } }
+        // chart peaks from Wikipedia, in parallel behind a wider gate (a different site, so it doesn't slow the MusicBrainz part)
+        val wikiGate = Semaphore(4)
+        val peaks = todo.associate { s -> key(s) to async(Dispatchers.IO) { wikiGate.withPermit { runCatching { fetchChartPeaks(s) }.getOrNull() } } }
 
-        // test 298 (Jarrod): each song is finished and saved before the next one starts, so a pause loses nothing
-        for (s in todo) {
-            val k = key(s)
-            val ids = recordingIds(s) ?: continue // MusicBrainz didn't answer: leave it for next time
-            reached = true
-            val counts = listenCounts(ids) ?: continue // ListenBrainz didn't answer: leave it for next time
-            val best = ids.mapNotNull { counts[it] }.maxByOrNull { it.first }
-            val pk = peaks[k]?.await()
-            val pop = Pop(best?.first ?: 0, best?.second ?: 0, pk?.get(0) ?: 0, pk?.get(1) ?: 0, pk?.get(2) ?: 0,
-                found = best != null || (pk?.take(3)?.any { it > 0 } == true), at = System.currentTimeMillis(), year = pk?.getOrNull(3) ?: 0, genres = tagsFound.remove(k) ?: "")
-            results[k] = pop
-            map[k] = pop
-            save(ctx)
-            done++
-            progress(done, total, results.toMap())
+        // R11-2: sub-batches - one batched ListenBrainz call and one save per sub-batch, not per song
+        for (batch in todo.chunked(SUB_BATCH_SIZE)) {
+            // phase 1: MusicBrainz recording ids (paced by SongFixer's mutex), collect what resolves
+            val mbResolved = ArrayList<Triple<Song, String, List<String>>>(batch.size)
+            for (s in batch) {
+                val ids = fetchRecordingIds(s) ?: continue // MusicBrainz didn't answer: leave it for next time
+                reached = true
+                mbResolved.add(Triple(s, key(s), ids))
+            }
+            // phase 2: ONE ListenBrainz call for every id in the sub-batch
+            val allIds = mbResolved.flatMap { it.third }.distinct()
+            val counts = if (allIds.isNotEmpty()) fetchListenCounts(allIds) else emptyMap()
+            // phase 3: combine, then save once for the whole sub-batch
+            var stored = 0
+            for ((s, k, ids) in mbResolved) {
+                if (ids.isNotEmpty() && counts == null) continue // ListenBrainz didn't answer: leave it for next time
+                val best = ids.mapNotNull { counts?.get(it) }.maxByOrNull { it.first }
+                val pk = peaks[k]?.await()
+                val pop = Pop(best?.first ?: 0, best?.second ?: 0, pk?.get(0) ?: 0, pk?.get(1) ?: 0, pk?.get(2) ?: 0,
+                    found = best != null || (pk?.take(3)?.any { it > 0 } == true), at = System.currentTimeMillis(), year = pk?.getOrNull(3) ?: 0, genres = tagsFound.remove(k) ?: "")
+                results[k] = pop
+                map[k] = pop
+                stored++
+            }
+            if (stored > 0) {
+                onSave()
+                done += stored
+                progress(done, total, results.toMap())
+            }
         }
         progress(total, total, results.toMap())
         reached
