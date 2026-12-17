@@ -9,6 +9,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -138,7 +139,11 @@ object Clap {
     private val sessionLock = Any()
     private var env: OrtEnvironment? = null
     private var session: OrtSession? = null
-    private var mel: ClapMel? = null
+    // R11-1: dedicated lock for the mel singleton, so melOf never stalls behind sess.run on sessionLock
+    private val melLock = Any()
+    @Volatile private var mel: ClapMel? = null
+    // R11-1: flipped to false the first time a build rejects batched inference, so the fallback costs one exception ever
+    @Volatile private var batchSupported = true
 
     fun close() = synchronized(sessionLock) { runCatching { session?.close() }; session = null }
 
@@ -151,12 +156,51 @@ object Clap {
         return e to s
     }
 
-    private fun melOf(ctx: Context): ClapMel = synchronized(sessionLock) {
-        mel ?: run {
-            val b = ctx.assets.open("music/clap_mel.bin").readBytes()
-            val fb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-            ClapMel(FloatArray(fb.remaining()).also { fb.get(it) })
-        }.also { mel = it }
+    // R11-1: lock-free fast path - warm calls return the volatile mel with zero locking;
+    // only a cold start takes melLock, and sessionLock is never touched here.
+    private fun melOf(ctx: Context): ClapMel {
+        mel?.let { return it }
+        return synchronized(melLock) {
+            mel ?: run {
+                val b = ctx.assets.open("music/clap_mel.bin").readBytes()
+                val fb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                ClapMel(FloatArray(fb.remaining()).also { fb.get(it) })
+            }.also { mel = it }
+        }
+    }
+
+    /** R11-1: L2-normalize each embedding, sum element-wise, then L2-normalize the sum (same math as the old inline loop). */
+    internal fun combineClipEmbeddings(embeddings: List<FloatArray>): FloatArray? {
+        if (embeddings.isEmpty()) return null
+        val sum = FloatArray(embeddings[0].size)
+        for (e in embeddings) {
+            val norm = sqrt(e.fold(0f) { a, v -> a + v * v }).coerceAtLeast(1e-6f)
+            for (i in sum.indices) sum[i] += e[i] / norm
+        }
+        val norm = sqrt(sum.fold(0f) { a, v -> a + v * v }).coerceAtLeast(1e-6f)
+        for (i in sum.indices) sum[i] /= norm
+        return sum
+    }
+
+    /**
+     * R11-1: run batched inference when supported, otherwise fall back to per-clip single runs.
+     * A CancellationException is always rethrown; any other exception disables batching and retries singly.
+     */
+    internal fun runWithBatchFallback(
+        feats: List<FloatArray>,
+        batchEnabled: Boolean,
+        onBatchUnsupported: () -> Unit,
+        runBatch: (List<FloatArray>) -> List<FloatArray>,
+        runSingle: (FloatArray) -> FloatArray,
+    ): List<FloatArray> {
+        if (feats.size <= 1 || !batchEnabled) return feats.map(runSingle)
+        return try {
+            runBatch(feats)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            onBatchUnsupported()
+            feats.map(runSingle)
+        }
     }
 
     /** Listens to the song (three 10 s parts) and keeps its scores. False if the file couldn't be read. */
@@ -170,97 +214,123 @@ object Clap {
             broken = true
             return@withContext false
         }
-        val sum = FloatArray(512)
-        var n = 0
-        for (s in starts) {
-            coroutineContext.ensureActive()
-            val wave = clip(ctx, song, s, 10_000) ?: continue
-            val f = melOf(ctx).features(wave)
-            val e = synchronized(sessionLock) {
-                val (ortEnv, sess) = openLocked(ctx)
-                OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(f), longArrayOf(1, 1, ClapMel.FRAMES.toLong(), ClapMel.MELS.toLong())).use { inp ->
-                    sess.run(mapOf(sess.inputNames.first() to inp)).use { out -> (out[0].value as Array<FloatArray>)[0] }
-                }
-            }
-            val norm = sqrt(e.fold(0f) { a, v -> a + v * v }).coerceAtLeast(1e-6f)
-            for (i in sum.indices) sum[i] += e[i] / norm
-            n++
-        }
+        // R11-1: decode all clips with ONE MediaExtractor + MediaCodec, then compute all mel features
+        // OUTSIDE sessionLock so decoding never waits behind ONNX inference.
+        val waves = extractClips(ctx, song, starts, 10_000)
+        val feats = waves.map { coroutineContext.ensureActive(); melOf(ctx).features(it) }
         val all = scores(ctx) as ConcurrentHashMap
-        if (n == 0) { all[song.id] = FloatArray(0); save(ctx); return@withContext false }
-        val norm = sqrt(sum.fold(0f) { a, v -> a + v * v }).coerceAtLeast(1e-6f)
-        for (i in sum.indices) sum[i] /= norm
+        if (feats.isEmpty()) { all[song.id] = FloatArray(0); save(ctx); return@withContext false }
+        // R11-1: one batched ONNX call when the build supports it, automatic per-clip fallback otherwise
+        val featSize = ClapMel.FRAMES * ClapMel.MELS
+        val embeddings = synchronized(sessionLock) {
+            val (ortEnv, sess) = openLocked(ctx)
+            runWithBatchFallback(
+                feats,
+                batchEnabled = batchSupported,
+                onBatchUnsupported = { batchSupported = false },
+                runBatch = { list ->
+                    val packed = FloatArray(list.size * featSize)
+                    list.forEachIndexed { i, f -> System.arraycopy(f, 0, packed, i * featSize, featSize) }
+                    OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(packed), longArrayOf(list.size.toLong(), 1, ClapMel.FRAMES.toLong(), ClapMel.MELS.toLong())).use { inp ->
+                        sess.run(mapOf(sess.inputNames.first() to inp)).use { out -> (out[0].value as Array<FloatArray>).toList() }
+                    }
+                },
+                runSingle = { f ->
+                    OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(f), longArrayOf(1, 1, ClapMel.FRAMES.toLong(), ClapMel.MELS.toLong())).use { inp ->
+                        sess.run(mapOf(sess.inputNames.first() to inp)).use { out -> (out[0].value as Array<FloatArray>)[0] }
+                    }
+                },
+            )
+        }
+        val sum = combineClipEmbeddings(embeddings)
+        if (sum == null) { all[song.id] = FloatArray(0); save(ctx); return@withContext false }
         fun cos(v: FloatArray) = v.indices.fold(0f) { a, i -> a + v[i] * sum[i] }
         all[song.id] = (t.moods.values.map(::cos) + t.genres.values.map(::cos)).toFloatArray()
         save(ctx)
         true
     }
 
-    /** [lenMs] of the song from [startMs], as mono 48 kHz. */
-    private fun clip(ctx: Context, song: Song, startMs: Long, lenMs: Long): FloatArray? {
+    /**
+     * R11-1: decode every requested clip from one song using a single MediaExtractor + MediaCodec
+     * (setup and teardown happen once per song, not once per clip). Each clip comes back as mono 48 kHz.
+     */
+    private fun extractClips(ctx: Context, song: Song, startsMs: List<Long>, lenMs: Long): List<FloatArray> {
+        if (startsMs.isEmpty()) return emptyList()
+        val out = mutableListOf<FloatArray>()
         val ex = MediaExtractor()
         var codec: MediaCodec? = null
         try {
             ex.setDataSource(ctx, song.uri, null)
-            val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true } ?: return null
+            val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true } ?: return emptyList()
             ex.selectTrack(track)
             val fmt = ex.getTrackFormat(track)
             var rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             val c = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!); codec = c
             c.configure(fmt, null, null, 0); c.start()
-            ex.seekTo(startMs * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-            val startUs = startMs * 1000; val endUs = (startMs + lenMs) * 1000
-            var buf = FloatArray((rate * lenMs / 1000).toInt() + 4096); var len = 0
             val info = MediaCodec.BufferInfo()
             var pcm = ShortArray(16384)
-            var inDone = false; var done = false; var spins = 0
-            while (!done && spins < 20000) {
-                spins++
-                if (!inDone) {
-                    val i = c.dequeueInputBuffer(10_000)
-                    if (i >= 0) {
-                        val n = ex.readSampleData(c.getInputBuffer(i)!!, 0)
-                        if (n < 0) { c.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
-                        else { c.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
-                    }
-                }
-                val o = c.dequeueOutputBuffer(info, 10_000)
-                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    rate = c.outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE); channels = c.outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                } else if (o >= 0) {
-                    if (info.size > 0 && info.presentationTimeUs + 200_000 >= startUs) {
-                        val sb = c.getOutputBuffer(o)!!.order(ByteOrder.nativeOrder()).asShortBuffer()
-                        sb.position(info.offset / 2); sb.limit((info.offset + info.size) / 2)
-                        val nShorts = sb.remaining()
-                        if (pcm.size < nShorts) pcm = ShortArray(nShorts)
-                        sb.get(pcm, 0, nShorts)
-                        var p = 0
-                        var t = info.presentationTimeUs
-                        val step = 1_000_000.0 / rate
-                        var k = 0
-                        while (p + channels <= nShorts) {
-                            var v = 0f
-                            for (ch in 0 until channels) v += pcm[p++] / 32768f
-                            val at = t + (k++ * step).toLong()
-                            if (at >= startUs && at < endUs) { if (len == buf.size) buf = buf.copyOf(len * 2); buf[len++] = v / channels }
+            for ((idx, startMs) in startsMs.withIndex()) {
+                // one bad clip must not sink the whole song: flush, seek, and decode each part independently
+                if (idx > 0) runCatching { c.flush() }
+                try {
+                    ex.seekTo(startMs * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    val startUs = startMs * 1000; val endUs = (startMs + lenMs) * 1000
+                    var buf = FloatArray((rate * lenMs / 1000).toInt() + 4096); var len = 0
+                    var inDone = false; var done = false; var spins = 0
+                    while (!done && spins < 20000) {
+                        spins++
+                        if (!inDone) {
+                            val i = c.dequeueInputBuffer(10_000)
+                            if (i >= 0) {
+                                val n = ex.readSampleData(c.getInputBuffer(i)!!, 0)
+                                if (n < 0) { c.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
+                                else { c.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
+                            }
+                        }
+                        val o = c.dequeueOutputBuffer(info, 10_000)
+                        if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            rate = c.outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE); channels = c.outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        } else if (o >= 0) {
+                            if (info.size > 0 && info.presentationTimeUs + 200_000 >= startUs) {
+                                val sb = c.getOutputBuffer(o)!!.order(ByteOrder.nativeOrder()).asShortBuffer()
+                                sb.position(info.offset / 2); sb.limit((info.offset + info.size) / 2)
+                                val nShorts = sb.remaining()
+                                if (pcm.size < nShorts) pcm = ShortArray(nShorts)
+                                sb.get(pcm, 0, nShorts)
+                                var p = 0
+                                var t = info.presentationTimeUs
+                                val step = 1_000_000.0 / rate
+                                var k = 0
+                                while (p + channels <= nShorts) {
+                                    var v = 0f
+                                    for (ch in 0 until channels) v += pcm[p++] / 32768f
+                                    val at = t + (k++ * step).toLong()
+                                    if (at >= startUs && at < endUs) { if (len == buf.size) buf = buf.copyOf(len * 2); buf[len++] = v / channels }
+                                }
+                            }
+                            c.releaseOutputBuffer(o, false)
+                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0 || info.presentationTimeUs >= endUs) done = true
                         }
                     }
-                    c.releaseOutputBuffer(o, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0 || info.presentationTimeUs >= endUs) done = true
+                    if (len < rate) continue
+                    // to 48 kHz (straight-line in between; fine for a 50 Hz to 14 kHz picture)
+                    val src = buf.copyOf(len)
+                    val resampled = if (rate == ClapMel.RATE) src else run {
+                        val ratio = rate.toDouble() / ClapMel.RATE
+                        val n = ((len - 1) / ratio).toInt()
+                        FloatArray(n) { i -> val p = i * ratio; val a = p.toInt(); val f = (p - a).toFloat(); val x0 = src[a]; val x1 = src[minOf(a + 1, len - 1)]; x0 + (x1 - x0) * f }
+                    }
+                    out.add(resampled)
+                } catch (e: Exception) {
+                    // carry on with the next part; whatever decoded so far is still useful
                 }
             }
-            if (len < rate) return null
-            val out = buf
-            // to 48 kHz (straight-line in between; fine for a 50 Hz to 14 kHz picture)
-            if (rate == ClapMel.RATE) return out.copyOf(len)
-            val ratio = rate.toDouble() / ClapMel.RATE
-            val n = ((len - 1) / ratio).toInt()
-            return FloatArray(n) { i -> val p = i * ratio; val a = p.toInt(); val f = (p - a).toFloat(); val x0 = out[a]; val x1 = out[minOf(a + 1, len - 1)]; x0 + (x1 - x0) * f }
         } catch (e: Exception) {
-            return null
+            // setup failed: return whatever clips were decoded (normally none)
         } finally {
             runCatching { codec?.stop() }; runCatching { codec?.release() }; ex.release()
         }
+        return out
     }
 }
