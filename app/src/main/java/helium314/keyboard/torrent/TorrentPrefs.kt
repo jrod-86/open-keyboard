@@ -159,11 +159,13 @@ object TorrentPrefs {
      * `content://`, and remote cleartext `http://`.
      */
     internal fun isAllowedCustomSourceUrl(url: String): Boolean {
-        val u = url.trim().lowercase()
-        return when {
-            u.startsWith("https://") && u.removePrefix("https://").isNotEmpty() -> true
-            u.startsWith("http://127.0.0.1") -> true
-            u.startsWith("http://localhost") -> true
+        val parsed = runCatching { java.net.URL(url.trim()) }.getOrNull() ?: return false
+        val scheme = parsed.protocol.lowercase()
+        val host = parsed.host.lowercase()
+        if (host.isBlank()) return false
+        return when (scheme) {
+            "https" -> true
+            "http" -> host == "127.0.0.1" || host == "localhost"
             else -> false
         }
     }
