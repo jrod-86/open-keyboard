@@ -65,7 +65,22 @@ fun BackupRestorePreference(setting: Setting) {
     val backupLauncher = backupLauncher { error = it }
     var askBackupPassword by rememberSaveable { mutableStateOf(false) }
     var lockedRestore by rememberSaveable { mutableStateOf<String?>(null) }
-    val restoreLauncher = restoreLauncher(onLocked = { lockedRestore = it.toString() }) { error = it }
+    // Open Keyboard (R10-2): picker state. Plain remember — Set/Map/File are not Bundleable.
+    var showBackupScopePicker by rememberSaveable { mutableStateOf(false) }
+    var backupScopeSizes by remember { mutableStateOf<Map<BackupScope, Long>?>(null) }
+    var restorePicker by remember { mutableStateOf<RestorePickerState?>(null) }
+    val restoreLauncher = restoreLauncher(
+        onLocked = { lockedRestore = it.toString() },
+        onUnlocked = { uri ->
+            // Open Keyboard (R10-2): inspect scopes off the main thread, then open the picker.
+            inspectRestoreScopes(ctx, uri, null, { error = it }) { presentScopes, preDecrypted ->
+                if (presentScopes.isEmpty()) {
+                    preDecrypted?.delete()
+                    error = "rnothing to restore in the given file"
+                } else restorePicker = RestorePickerState(uri.toString(), presentScopes.toSet(), preDecrypted)
+            }
+        },
+    ) { error = it }
     val progressState by BackupProgressTracker.state
     Column {
         if (progressState.active) BackupProgressDialog(progressState)
@@ -83,8 +98,39 @@ fun BackupRestorePreference(setting: Setting) {
         PasswordDialog(title = "Unlock backup", text = "This backup is locked. Enter the password you picked when you made it.", confirm = false,
             onSkip = null, onDismiss = { lockedRestore = null }) { pw ->
             lockedRestore = null
-            doRestore(ctx, android.net.Uri.parse(uriText), pw, { error = it })
+            // Open Keyboard (R10-2): decrypt ONCE into a cache temp file, inspect its scopes, then show the picker.
+            // doRestore reuses the pre-decrypted file, so the archive is never decrypted twice.
+            inspectRestoreScopes(ctx, android.net.Uri.parse(uriText), pw, { error = it }) { presentScopes, preDecrypted ->
+                if (presentScopes.isEmpty()) {
+                    preDecrypted?.delete()
+                    error = "rnothing to restore in the given file"
+                } else restorePicker = RestorePickerState(uriText, presentScopes.toSet(), preDecrypted)
+            }
         }
+    }
+    if (showBackupScopePicker) BackupScopePickerDialog(
+        mode = BackupProgressMode.BACKUP,
+        availableScopes = BackupScope.entries,
+        initialSelected = BackupScope.defaultBackupScopes(),
+        sizesByScope = backupScopeSizes,
+        onDismiss = { showBackupScopePicker = false },
+        onConfirm = { chosen ->
+            pendingBackupScopes = chosen
+            showBackupScopePicker = false
+            askBackupPassword = true
+        },
+    )
+    restorePicker?.let { state ->
+        BackupScopePickerDialog(
+            mode = BackupProgressMode.RESTORE,
+            availableScopes = BackupScope.entries.filter { it in state.presentScopes },
+            initialSelected = state.presentScopes,
+            onDismiss = { state.preDecrypted?.delete(); restorePicker = null },
+            onConfirm = { chosen ->
+                restorePicker = null
+                doRestore(ctx, android.net.Uri.parse(state.uriText), null, { error = it }, chosen, state.preDecrypted)
+            },
+        )
     }
     if (showDialog) {
         ConfirmationDialog(
@@ -101,7 +147,14 @@ fun BackupRestorePreference(setting: Setting) {
             },
             onConfirmed = {
                 showDialog = false
-                askBackupPassword = true
+                // Open Keyboard (R10-2): open the scope picker right away; sizes fill in asynchronously.
+                backupScopeSizes = null
+                showBackupScopePicker = true
+                ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
+                    val sizes = runCatching { estimateBackupScopeSizes(ctx) }
+                        .getOrDefault(BackupScope.entries.associateWith { 0L })
+                    Handler(Looper.getMainLooper()).post { backupScopeSizes = sizes }
+                }
             }
         )
     }
@@ -121,7 +174,10 @@ private fun backupLauncher(onError: (String) -> Unit): ManagedActivityResultLaun
         val password = pendingPassword
         pendingPassword = null
         val plainFile = File(ctx.cacheDir, "backup-plain.tmp")
-        runBackupToUri(ctx, uri, password, plainFile, onError)
+        // Open Keyboard (R10-2): use the scopes chosen in the picker dialog, then reset.
+        val scopes = pendingBackupScopes
+        pendingBackupScopes = BackupScope.defaultBackupScopes()
+        runBackupToUri(ctx, uri, password, plainFile, onError, scopes = scopes)
     }
 }
 
@@ -168,11 +224,45 @@ internal fun runBackupToUri(
 }
 
 @Composable
-private fun restoreLauncher(onLocked: (android.net.Uri) -> Unit, onError: (String) -> Unit): ManagedActivityResultLauncher<Intent, ActivityResult> {
+private fun restoreLauncher(
+    onLocked: (android.net.Uri) -> Unit, onUnlocked: (android.net.Uri) -> Unit, onError: (String) -> Unit,
+): ManagedActivityResultLauncher<Intent, ActivityResult> {
     val ctx = LocalContext.current
     return filePicker { uri ->
         val locked = runCatching { ctx.contentResolver.openInputStream(uri)!!.use { BackupCrypto.isLocked(it) } }.getOrDefault(false)
-        if (locked) onLocked(uri) else doRestore(ctx, uri, null, onError)
+        if (locked) onLocked(uri) else onUnlocked(uri)
+    }
+}
+
+/**
+ * Open Keyboard (R10-2): inspects the scopes present in the chosen backup file on the background
+ * executor (zero main-thread I/O). When [password] is given (locked backup), the archive is
+ * decrypted ONCE into cacheDir/restore-inspect.tmp, which is returned as [preDecrypted] so
+ * [doRestore] can reuse it and skip a second decrypt. The temp file is deleted on error; on
+ * cancel/dismiss the caller deletes it. [doRestore]'s finally block deletes it on completion.
+ */
+private fun inspectRestoreScopes(
+    ctx: android.content.Context, uri: android.net.Uri, password: CharArray?,
+    onError: (String) -> Unit, onResult: (Set<BackupScope>, File?) -> Unit,
+) {
+    val mainHandler = Handler(Looper.getMainLooper())
+    val tempFile = if (password != null) File(ctx.cacheDir, "restore-inspect.tmp") else null
+    BackupProgressTracker.start(
+        BackupProgressMode.RESTORE,
+        if (password != null) BackupProgressPhase.DECRYPTING else BackupProgressPhase.PREPARING,
+    )
+    ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
+        try {
+            val scopes = inspectBackupZipScopes({ ctx.contentResolver.openInputStream(uri)!! }, password, tempFile)
+            mainHandler.post { onResult(scopes, if (password != null) tempFile else null) }
+        } catch (t: Throwable) {
+            tempFile?.delete()
+            mainHandler.post { onError("r" + t.message) }
+            Log.w("AdvancedScreen", "error during backup inspection", t)
+        } finally {
+            BackupProgressTracker.finish()
+            password?.fill(' ')
+        }
     }
 }
 
@@ -504,6 +594,12 @@ internal val backupFilePatterns by lazy {
 // ---- Open Keyboard: password-locked backups ----
 
 private var pendingPassword: CharArray? = null
+
+// Open Keyboard (R10-2): scopes chosen in the backup scope picker, consumed and reset by backupLauncher.
+private var pendingBackupScopes: Set<BackupScope> = BackupScope.defaultBackupScopes()
+
+/** Open Keyboard (R10-2): data passed from the backup inspection result to the restore scope picker dialog. */
+private class RestorePickerState(val uriText: String, val presentScopes: Set<BackupScope>, val preDecrypted: File?)
 
 /** Open Keyboard (R7-1): guards against two backup/restore runs overlapping each other. */
 internal val backupOrRestoreInFlight = AtomicBoolean(false)

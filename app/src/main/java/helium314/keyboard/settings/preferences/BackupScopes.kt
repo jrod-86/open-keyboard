@@ -2,6 +2,29 @@
 package helium314.keyboard.settings.preferences
 
 import android.content.Context
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import helium314.keyboard.latin.database.Database
 import helium314.keyboard.latin.utils.DeviceProtectedUtils
 import helium314.keyboard.latin.utils.LayoutUtilsCustom
@@ -118,6 +141,74 @@ internal fun inspectBackupZipScopes(open: () -> InputStream, password: CharArray
         tempFile?.delete()
     }
     return scopes
+}
+
+/**
+ * Open Keyboard (R10-2): checkbox picker used by both the backup and restore flows to let the
+ * user choose which scopes to back up / restore. Sizes are shown when [sizesByScope] is given
+ * (backup estimate); restore shows no sizes. Confirm is disabled until at least one scope is
+ * checked. Plain remember — Set/Map/File are not Bundleable.
+ */
+@Composable
+internal fun BackupScopePickerDialog(
+    mode: BackupProgressMode,
+    availableScopes: List<BackupScope>,
+    initialSelected: Set<BackupScope>,
+    sizesByScope: Map<BackupScope, Long>? = null,
+    onDismiss: () -> Unit,
+    onConfirm: (Set<BackupScope>) -> Unit,
+) {
+    var selected by remember { mutableStateOf(initialSelected) }
+    fun toggle(scope: BackupScope) {
+        selected = if (scope in selected) selected - scope else selected + scope
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(if (mode == BackupProgressMode.BACKUP) "Choose what to back up" else "Choose what to restore")
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                availableScopes.forEach { scope ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { toggle(scope) },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = scope in selected, onCheckedChange = { toggle(scope) })
+                        Column(Modifier.weight(1f)) {
+                            val size = if (sizesByScope != null) sizesByScope[scope] ?: 0L else null
+                            val sizeNote = when {
+                                size == null -> ""
+                                size > 0L -> " (${formatBackupBytes(size)})"
+                                else -> " (empty)"
+                            }
+                            Text(scope.title + sizeNote)
+                            Text(scope.subtitle, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    if (mode == BackupProgressMode.BACKUP)
+                        "Downloaded voice, TTS, AI, stem & search models aren't included \u2014 they stay untouched on your phone and can be re-downloaded anytime."
+                    else
+                        "Anything left unchecked stays untouched on your phone. Downloaded voice, TTS, AI, stem & search models are never wiped.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = selected.isNotEmpty(), onClick = { onConfirm(selected) }) {
+                Text(if (mode == BackupProgressMode.BACKUP) "Continue" else "Restore")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(android.R.string.cancel)) }
+        },
+    )
 }
 
 private fun collectScopesFromZip(input: InputStream, scopes: MutableSet<BackupScope>) {

@@ -24,6 +24,7 @@ import org.robolectric.shadows.ShadowToast
 import helium314.keyboard.settings.preferences.runBackupToUri
 import helium314.keyboard.settings.preferences.BackupCrypto
 import helium314.keyboard.settings.preferences.BackupScope
+import helium314.keyboard.settings.preferences.estimateBackupScopeSizes
 import helium314.keyboard.settings.preferences.inspectBackupZipScopes
 import org.junit.After
 import org.junit.Before
@@ -472,6 +473,57 @@ class BackupRestoreHardeningTest {
         assertTrue(errors.isEmpty(), "restore must report zero errors, got: $errors")
         assertEquals("ONLY-BOOK", File(filesDir, "reader/only.epub").readText(), "OPEN_READ file must be restored")
         assertEquals("keep-me", ctx.prefs().getString("r101_pref", null), "KEYBOARD prefs must be untouched")
+    }
+
+    @Test
+    fun r102EstimateBackupScopeSizesCalculatesPerScopeBytesAndIgnoresModels() {
+        // Clean files dir so sizes are deterministic (Robolectric app data may contain other files).
+        val filesDir = ctx.filesDir!!
+        filesDir.deleteRecursively()
+        filesDir.mkdirs()
+        fun seedBytes(relative: String, size: Int) {
+            val f = File(filesDir, relative)
+            f.parentFile?.mkdirs()
+            f.writeBytes(ByteArray(size) { 'x'.code.toByte() })
+        }
+        seedBytes("reader/a.epub", 100)
+        seedBytes("chat/c.json", 200)
+        seedBytes("music/playlists.json", 300)
+        seedBytes("music/podcast_dl/big.mp3", 9999)
+        seedBytes("tts-models/kokoro-v1/m.onnx", 8888)
+        seedBytes("image_maker_gallery/g.png", 400)
+        val sizes = estimateBackupScopeSizes(ctx)
+        assertEquals(100L, sizes.getValue(BackupScope.OPEN_READ))
+        assertEquals(200L, sizes.getValue(BackupScope.OPEN_CHAT))
+        // strict equality proves the 9999-byte podcast_dl file is excluded from OPEN_WAVES
+        assertEquals(300L, sizes.getValue(BackupScope.OPEN_WAVES))
+        assertEquals(400L, sizes.getValue(BackupScope.IMAGE_MAKER))
+        // tts-models is not counted in any scope (no scope absorbed the 8888-byte model)
+        assertFalse(sizes.values.any { it >= 8888L })
+    }
+
+    @Test
+    fun r102PreDecryptedRestoreSkipsSecondDecryptAndDeletesTempFile() {
+        val filesDir = ctx.filesDir!!
+        filesDir.deleteRecursively()
+        filesDir.mkdirs()
+        // Seed the source file, then write a valid zip DIRECTLY to the inspect temp file.
+        val preEpub = File(filesDir, "reader/pre.epub")
+        preEpub.parentFile?.mkdirs()
+        preEpub.writeText("PRE-DEC")
+        val tempFile = File(ctx.cacheDir, "r102-inspect.tmp")
+        tempFile.outputStream().use { writeBackupZip(ctx, it, setOf(BackupScope.OPEN_READ)) }
+        val errors = mutableListOf<String>()
+        // Bogus uri: doRestore must never open it because the pre-decrypted file is reused.
+        doRestore(ctx, Uri.fromFile(File(ctx.cacheDir, "r102-no-such-dir/backup.zip")), null, { errors.add(it) },
+            setOf(BackupScope.OPEN_READ), tempFile)
+        pumpUntil(20_000) { errors.isNotEmpty() || !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(errors.isEmpty())
+        assertEquals("PRE-DEC", File(filesDir, "reader/pre.epub").readText())
+        // Temp file deleted in doRestore's finally block.
+        assertFalse(tempFile.exists())
+        assertFalse(backupOrRestoreInFlight.get())
     }
 
     // ---- helpers -------------------------------------------------------------------
