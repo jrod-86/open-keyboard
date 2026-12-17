@@ -14,6 +14,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -32,11 +33,46 @@ import kotlinx.coroutines.launch
  * Songs are done in chunks of 25 and (test 298) every song is saved as soon as it's done, so Pause (or losing internet, or the phone
  * stopping the app) never loses progress: the next start skips everything already looked up. Songs you play most go first.
  */
+/**
+ * Live ETA helper shared by Popularity and Moods scans: uses the real measured throughput once at
+ * least 5 songs have finished in the current session, falling back to [fallbackSecPerSong] before
+ * then, and formats >= 60 min cleanly as "1 h 25 min".
+ */
+internal object ScanEta {
+    fun estimateMinutes(
+        remaining: Int,
+        sessionDone: Int,
+        sessionStartMs: Long,
+        fallbackSecPerSong: Double,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
+        if (remaining <= 0) return 0
+        val elapsedSec = ((nowMs - sessionStartMs).coerceAtLeast(1_000L)) / 1000.0
+        val secPerSong = if (sessionDone >= 5 && sessionStartMs > 0L && elapsedSec >= 5.0) {
+            (elapsedSec / sessionDone).coerceIn(0.15, 30.0)
+        } else {
+            fallbackSecPerSong
+        }
+        return maxOf(1, kotlin.math.round(remaining * secPerSong / 60.0).toInt())
+    }
+
+    fun format(minutes: Int): String {
+        val m = maxOf(1, minutes)
+        return if (m < 60) "$m min" else {
+            val h = m / 60
+            val rem = m % 60
+            if (rem == 0) "$h h" else "$h h $rem min"
+        }
+    }
+}
+
 object PopScan {
     const val CHUNK = 25
     val running = mutableStateOf(false)
     val done = mutableIntStateOf(0)
     val total = mutableIntStateOf(0)
+    val sessionStartMs = mutableLongStateOf(0L)
+    val sessionDone = mutableIntStateOf(0)
     val status = mutableStateOf("")
     /** goes up after every saved chunk, so the Popular tab re-sorts */
     val version = mutableIntStateOf(0)
@@ -95,16 +131,33 @@ class PopScanService : Service() {
         val todo = all.filter { Popularity.known(ctx, it) == null }
         PopScan.total.intValue = all.size
         PopScan.done.intValue = all.size - todo.size
+        var sessionBase = PopScan.done.intValue
+        PopScan.sessionStartMs.longValue = System.currentTimeMillis()
+        PopScan.sessionDone.intValue = 0
         var failures = 0
         for (chunk in todo.chunked(PopScan.CHUNK)) {
+            var waited = false
             while (scope.isActive && !PopScan.netOk(ctx)) {
+                waited = true
                 PopScan.status.value = if (PopScan.wifiOnly(ctx)) "Waiting for Wi-Fi…" else "Waiting for internet…"
                 update()
                 delay(10_000)
             }
+            if (waited) {
+                sessionBase = PopScan.done.intValue
+                PopScan.sessionStartMs.longValue = System.currentTimeMillis()
+                PopScan.sessionDone.intValue = 0
+            }
             PopScan.status.value = ""
             val base = PopScan.done.intValue
-            val ok = runCatching { Popularity.lookUp(ctx, chunk) { d, _, _ -> PopScan.done.intValue = base + d; update() } }.getOrDefault(false)
+            val ok = runCatching {
+                Popularity.lookUp(ctx, chunk) { d, _, _ ->
+                    val cur = base + d
+                    PopScan.done.intValue = cur
+                    PopScan.sessionDone.intValue = maxOf(0, cur - sessionBase)
+                    update()
+                }
+            }.getOrDefault(false)
             if (!ok) {
                 // the sites didn't answer: wait a bit and go on; nothing is lost because this chunk wasn't saved
                 failures++

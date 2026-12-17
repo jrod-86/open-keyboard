@@ -151,12 +151,14 @@ internal fun MoodsTab(lib: Library, ui: PlayerUi, open: (Page) -> Unit) {
                     // the first listen is kept; with the AI listener each song gets a second, deeper listen
                     if (MoodScan.aiOn.value) Text("First listen done for ${MoodScan.measured.intValue} of $total (kept, not redone)", fontSize = 12.sp, color = dim)
                     LinearProgressIndicator(progress = { done.toFloat() / maxOf(total, 1) }, Modifier.fillMaxWidth().padding(vertical = 8.dp), color = Accent)
-                    Text(MoodScan.status.value.ifBlank { "About ${maxOf(1, (total - done) * 3 / 120)} min left. Moods work as soon as 20 songs are ready." }, fontSize = 12.sp, color = dim)
+                    val mins = ScanEta.estimateMinutes(total - done, MoodScan.sessionDone.intValue, MoodScan.sessionStartMs.longValue, fallbackSecPerSong = if (MoodScan.aiOn.value) 1.0 else 0.4)
+                    Text(MoodScan.status.value.ifBlank { "About ${ScanEta.format(mins)} left. Moods work as soon as 20 songs are ready." }, fontSize = 12.sp, color = dim)
                     OutlinedButton({ MoodScan.pause(ctx) }, Modifier.padding(top = 8.dp)) { Text("Pause", color = Accent) }
                 } else {
                     val started = placed.isNotEmpty()
+                    val mins = ScanEta.estimateMinutes(left, 0, 0L, fallbackSecPerSong = if (Clap.ready(ctx)) 1.0 else 0.4)
                     Text(if (started) "$left songs still to get ready" else "Get your music ready for Moods", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                    Text("Open Waves listens to each song once, on your phone (tempo, energy, how bright or mellow). About ${maxOf(1, left * 3 / 120)} min, " +
+                    Text("Open Waves listens to each song once, on your phone (tempo, energy, how bright or mellow). About ${ScanEta.format(mins)}, " +
                         "in the background. Pause any time, nothing is lost.", fontSize = 12.sp, color = dim, modifier = Modifier.padding(top = 4.dp))
                     MoodScan.status.value.takeIf { it.isNotBlank() }?.let { Text(it, fontSize = 12.sp, color = Accent) }
                     var charging by remember { mutableStateOf(MoodScan.chargingOnly(ctx)) }

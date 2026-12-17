@@ -126,4 +126,20 @@ class PopularityTest {
         assertTrue(s.contains("mbRateLimit = Mutex()"))
         assertTrue(s.contains("mbRateLimit.withLock"))
     }
+
+    @Test fun scanEtaUsesFallbackThenLiveMeasuredRate() {
+        // Before 5 songs finished: uses fallbackSecPerSong (1.6 s/song -> 2950 * 1.6 / 60 = 79 min)
+        assertEquals(79, ScanEta.estimateMinutes(2950, sessionDone = 2, sessionStartMs = 1_000L, fallbackSecPerSong = 1.6, nowMs = 5_000L))
+        // After 10 songs in 20 s (2.0 s/song): 2940 * 2.0 / 60 = 98 min
+        assertEquals(98, ScanEta.estimateMinutes(2940, sessionDone = 10, sessionStartMs = 1_000L, fallbackSecPerSong = 1.6, nowMs = 21_000L))
+        // Zero remaining returns 0
+        assertEquals(0, ScanEta.estimateMinutes(0, sessionDone = 10, sessionStartMs = 1_000L, fallbackSecPerSong = 1.6, nowMs = 21_000L))
+    }
+
+    @Test fun scanEtaFormatsMinutesAndHours() {
+        assertEquals("1 min", ScanEta.format(0))
+        assertEquals("45 min", ScanEta.format(45))
+        assertEquals("1 h", ScanEta.format(60))
+        assertEquals("1 h 25 min", ScanEta.format(85))
+    }
 }

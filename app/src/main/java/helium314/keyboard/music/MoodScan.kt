@@ -13,6 +13,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -34,6 +35,8 @@ object MoodScan {
     val running = mutableStateOf(false)
     val done = mutableIntStateOf(0)
     val total = mutableIntStateOf(0)
+    val sessionStartMs = mutableLongStateOf(0L)
+    val sessionDone = mutableIntStateOf(0)
     // test 307 (Jarrod: Resume looked like it started again): what's already kept, shown separately
     val measured = mutableIntStateOf(0)
     val heard = mutableIntStateOf(0)
@@ -123,6 +126,8 @@ class MoodScanService : Service() {
             if (todo.isEmpty()) break
             MoodScan.total.intValue = songs.size
             MoodScan.done.intValue = songs.size - todo.size
+            MoodScan.sessionStartMs.longValue = System.currentTimeMillis()
+            MoodScan.sessionDone.intValue = 0
             MoodScan.aiOn.value = ai
             MoodScan.measured.intValue = songs.count { it.id in feels }
             MoodScan.heard.intValue = songs.count { it.id in heard }
@@ -132,10 +137,18 @@ class MoodScanService : Service() {
                 scope.launch(Dispatchers.Default) {
                     while (isActive) {
                         val s = queue.poll() ?: break
+                        var waited = false
                         while (isActive && MoodScan.chargingOnly(ctx) && !MoodScan.charging(ctx)) {
+                            waited = true
                             MoodScan.status.value = "Waiting for the phone to charge…"
                             kotlinx.coroutines.withContext(Dispatchers.Main) { note(MoodScan.status.value, MoodScan.done.intValue, MoodScan.total.intValue, force = true) }
                             delay(15_000)
+                        }
+                        if (waited) {
+                            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                MoodScan.sessionStartMs.longValue = System.currentTimeMillis()
+                                MoodScan.sessionDone.intValue = 0
+                            }
                         }
                         MoodScan.status.value = ""
                         awake()
@@ -143,6 +156,7 @@ class MoodScanService : Service() {
                         if (ai && s.id !in Clap.scores(ctx)) { runCatching { Clap.listen(ctx, s) }; kotlinx.coroutines.withContext(Dispatchers.Main) { MoodScan.heard.intValue++ } }
                         kotlinx.coroutines.withContext(Dispatchers.Main) {
                             MoodScan.done.intValue++
+                            MoodScan.sessionDone.intValue++
                             if (MoodScan.done.intValue % 10 == 0) MoodScan.version.intValue++
                             note(if (ai) "Listening to your songs with the AI listener" else "Listening to your songs for Moods", MoodScan.done.intValue, MoodScan.total.intValue)
                         }

@@ -211,17 +211,17 @@ internal fun PopularTab(lib: Library, ui: PlayerUi, open: (Page) -> Unit) {
                 val total = PopScan.total.intValue.takeIf { it > 0 } ?: songs.size
                 if (running) {
                     val done = PopScan.done.intValue
-                    val mins = maxOf(1, (total - done) * 11 / 600)
+                    val mins = ScanEta.estimateMinutes(total - done, PopScan.sessionDone.intValue, PopScan.sessionStartMs.longValue, fallbackSecPerSong = 1.6)
                     Text("Looking up $done of $total songs", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                     LinearProgressIndicator(progress = { done.toFloat() / maxOf(total, 1) }, Modifier.fillMaxWidth().padding(vertical = 8.dp), color = Accent)
-                    Text(PopScan.status.value.ifBlank { "About $mins min left. Runs in the background, the list fills in as it goes." }, fontSize = 12.sp, color = dim)
+                    Text(PopScan.status.value.ifBlank { "About ${ScanEta.format(mins)} left. Runs in the background, the list fills in as it goes." }, fontSize = 12.sp, color = dim)
                     OutlinedButton({ PopScan.pause(ctx) }, Modifier.padding(top = 8.dp)) { Text("Pause", color = Accent) }
                 } else {
                     val started = list.isNotEmpty() || left < unique
-                    val mins = maxOf(1, left * 11 / 600)
+                    val mins = ScanEta.estimateMinutes(left, 0, 0L, fallbackSecPerSong = 1.6)
                     Text(if (started) "$left songs still to look up" else "Rank your whole library by popularity", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                     Text((if (started) "Carries on where it stopped. " else "Play counts from ListenBrainz and chart spots from Wikipedia. ") +
-                        "About $mins min, in the background. You can pause any time and nothing is lost.", fontSize = 12.sp, color = dim, modifier = Modifier.padding(top = 4.dp))
+                        "About ${ScanEta.format(mins)}, in the background. You can pause any time and nothing is lost.", fontSize = 12.sp, color = dim, modifier = Modifier.padding(top = 4.dp))
                     PopScan.status.value.takeIf { it.isNotBlank() }?.let { Text(it, fontSize = 12.sp, color = Accent, modifier = Modifier.padding(top = 4.dp)) }
                     Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Button({ PopScan.start(ctx) }, colors = ButtonDefaults.buttonColors(containerColor = Accent)) { Text(if (started) "Resume" else "Start") }
