@@ -22,6 +22,9 @@ import helium314.keyboard.latin.R
 import android.widget.Toast
 import org.robolectric.shadows.ShadowToast
 import helium314.keyboard.settings.preferences.runBackupToUri
+import helium314.keyboard.settings.preferences.BackupCrypto
+import helium314.keyboard.settings.preferences.BackupScope
+import helium314.keyboard.settings.preferences.inspectBackupZipScopes
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -29,9 +32,12 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -377,6 +383,95 @@ class BackupRestoreHardeningTest {
             "Restoring files: 3 files (1 MB)",
             formatBackupProgressStatus(BackupProgressState(active = true, mode = BackupProgressMode.RESTORE, phase = BackupProgressPhase.RESTORING, filesDone = 3, filesTotal = 0, bytesDone = 1024 * 1024))
         )
+    }
+
+    // ---- R10-1: selective backup & restore scopes ---------------------------------
+
+    @Test
+    fun r101SelectiveBackupIncludesOnlyCheckedScopesAndExcludesModels() {
+        val filesDir = ctx.filesDir
+        fun seed(relative: String, content: String) { val f = File(filesDir, relative); f.parentFile?.mkdirs(); f.writeText(content) }
+        seed("reader/book1.epub", "BOOK-1")
+        seed("chat/chats/1.json", "CHAT-1")
+        seed("music/playlists.json", "PLAYLIST-1")
+        seed("music/podcast_dl/ep1.mp3", "PODCAST-EP1")
+        seed("image_maker_gallery/pic.png", "PIC-1")
+        seed("tts-models/kokoro-v1/m.onnx", "MODEL-1")
+        seed("voice-models/n.bin", "VOICE-1")
+        seed("blacklists/b.txt", "BLACKLIST-1")
+        val zipFile = File(ctx.cacheDir, "r101-selective-backup.zip")
+        zipFile.outputStream().use { writeBackupZip(ctx, it, setOf(BackupScope.KEYBOARD, BackupScope.OPEN_READ)) }
+        val present = mutableSetOf<String>()
+        ZipInputStream(zipFile.inputStream()).use { zip -> var entry = zip.nextEntry; while (entry != null) { present.add(entry.name.replace('\\', '/')); entry = zip.nextEntry } }
+        assertTrue("blacklists/b.txt" in present, "KEYBOARD scope file must be present")
+        assertTrue("preferences.json" in present, "KEYBOARD prefs must be present")
+        assertTrue("reader/book1.epub" in present, "OPEN_READ scope file must be present")
+        assertFalse("chat/chats/1.json" in present, "OPEN_CHAT scope file must be excluded")
+        assertFalse("music/playlists.json" in present, "OPEN_WAVES scope file must be excluded")
+        assertFalse("music/podcast_dl/ep1.mp3" in present, "music/podcast_dl must be excluded")
+        assertFalse("image_maker_gallery/pic.png" in present, "IMAGE_MAKER scope file must be excluded")
+        assertFalse("tts-models/kokoro-v1/m.onnx" in present, "tts-models must be excluded")
+        assertFalse("voice-models/n.bin" in present, "voice-models must be excluded")
+    }
+
+    @Test
+    fun r101SelectiveRestoreReplacesCheckedScopesAndPreservesUncheckedScopes() {
+        val filesDir = ctx.filesDir
+        fun seed(relative: String, content: String) { val f = File(filesDir, relative); f.parentFile?.mkdirs(); f.writeText(content) }
+        seed("reader/book1.epub", "BOOK-V1")
+        seed("chat/chats/1.json", "CHAT-V1")
+        seed("tts-models/kokoro-v1/m.onnx", "MODEL")
+        ctx.prefs().edit().putBoolean("r101_k", true).commit()
+        val zipFile = File(ctx.cacheDir, "r101-selective-restore.zip")
+        zipFile.outputStream().use { writeBackupZip(ctx, it, setOf(BackupScope.KEYBOARD, BackupScope.OPEN_READ, BackupScope.OPEN_CHAT)) }
+        File(filesDir, "reader/book1.epub").delete()
+        File(filesDir, "chat/chats/1.json").writeText("CHAT-V2")
+        ctx.prefs().edit().putBoolean("r101_k", false).commit()
+        val errors = mutableListOf<String>()
+        doRestore(ctx, Uri.fromFile(zipFile), null, { errors.add(it) }, setOf(BackupScope.KEYBOARD, BackupScope.OPEN_READ))
+        pumpUntil(20_000) { errors.isNotEmpty() || !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(errors.isEmpty(), "restore must report zero errors, got: $errors")
+        assertEquals("BOOK-V1", File(filesDir, "reader/book1.epub").readText(), "OPEN_READ scope must be restored")
+        assertTrue(ctx.prefs().getBoolean("r101_k", false), "KEYBOARD prefs must be restored")
+        assertEquals("CHAT-V2", File(filesDir, "chat/chats/1.json").readText(), "OPEN_CHAT scope must be preserved")
+        assertEquals("MODEL", File(filesDir, "tts-models/kokoro-v1/m.onnx").readText(), "null-scope model must be preserved")
+    }
+
+    @Test
+    fun r101InspectBackupZipScopesDetectsPresentScopesUnlockedAndLocked() {
+        val filesDir = ctx.filesDir
+        fun seed(relative: String, content: String) { val f = File(filesDir, relative); f.parentFile?.mkdirs(); f.writeText(content) }
+        seed("reader/book1.epub", "BOOK-1")
+        seed("blacklists/b.txt", "BLACKLIST-1")
+        val zipFile = File(ctx.cacheDir, "r101-inspect.zip")
+        zipFile.outputStream().use { writeBackupZip(ctx, it, setOf(BackupScope.KEYBOARD, BackupScope.OPEN_READ)) }
+        val unlockedScopes = inspectBackupZipScopes({ zipFile.inputStream() }, null)
+        assertEquals(setOf(BackupScope.KEYBOARD, BackupScope.OPEN_READ), unlockedScopes, "unlocked inspection must detect the scoped files")
+        val lockedFile = File(ctx.cacheDir, "r101-inspect-locked.zip")
+        lockedFile.outputStream().use { out -> BackupCrypto.encrypt(zipFile, out, "secret123".toCharArray()) }
+        val decryptedOut = File(ctx.cacheDir, "r101-inspect-decrypted.zip")
+        val lockedScopes = inspectBackupZipScopes({ lockedFile.inputStream() }, "secret123".toCharArray(), decryptedOut)
+        assertEquals(setOf(BackupScope.KEYBOARD, BackupScope.OPEN_READ), lockedScopes, "locked inspection must detect the scoped files")
+        assertTrue(decryptedOut.isFile, "the decrypted output file must be written")
+    }
+
+    @Test
+    fun r101RestoreOnlyOpenReadSkipsMissingDbAndPreservesKeyboardPrefs() {
+        val filesDir = ctx.filesDir
+        fun seed(relative: String, content: String) { val f = File(filesDir, relative); f.parentFile?.mkdirs(); f.writeText(content) }
+        seed("reader/only.epub", "ONLY-BOOK")
+        val zipFile = File(ctx.cacheDir, "r101-openread-only.zip")
+        zipFile.outputStream().use { writeBackupZip(ctx, it, setOf(BackupScope.OPEN_READ)) }
+        ctx.prefs().edit().putString("r101_pref", "keep-me").commit()
+        File(filesDir, "reader/only.epub").delete()
+        val errors = mutableListOf<String>()
+        doRestore(ctx, Uri.fromFile(zipFile), null, { errors.add(it) }, setOf(BackupScope.OPEN_READ))
+        pumpUntil(20_000) { errors.isNotEmpty() || !backupOrRestoreInFlight.get() }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(errors.isEmpty(), "restore must report zero errors, got: $errors")
+        assertEquals("ONLY-BOOK", File(filesDir, "reader/only.epub").readText(), "OPEN_READ file must be restored")
+        assertEquals("keep-me", ctx.prefs().getString("r101_pref", null), "KEYBOARD prefs must be untouched")
     }
 
     // ---- helpers -------------------------------------------------------------------

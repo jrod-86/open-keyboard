@@ -83,7 +83,7 @@ fun BackupRestorePreference(setting: Setting) {
         PasswordDialog(title = "Unlock backup", text = "This backup is locked. Enter the password you picked when you made it.", confirm = false,
             onSkip = null, onDismiss = { lockedRestore = null }) { pw ->
             lockedRestore = null
-            doRestore(ctx, android.net.Uri.parse(uriText), pw) { error = it }
+            doRestore(ctx, android.net.Uri.parse(uriText), pw, { error = it })
         }
     }
     if (showDialog) {
@@ -133,6 +133,7 @@ private fun backupLauncher(onError: (String) -> Unit): ManagedActivityResultLaun
 internal fun runBackupToUri(
     ctx: android.content.Context, uri: android.net.Uri, password: CharArray?, plainFile: File,
     onError: (String) -> Unit,
+    scopes: Set<BackupScope> = BackupScope.defaultBackupScopes(),
 ) {
     val mainHandler = Handler(Looper.getMainLooper())
     if (!backupOrRestoreInFlight.compareAndSet(false, true)) {
@@ -145,7 +146,7 @@ internal fun runBackupToUri(
         try {
             val target = if (password != null) plainFile.outputStream() else ctx.contentResolver.openOutputStream(uri)
             target?.use { os ->
-                writeBackupZip(ctx, os) { done, total, bytes ->
+                writeBackupZip(ctx, os, scopes) { done, total, bytes ->
                     BackupProgressTracker.update(BackupProgressPhase.PACKING, done, total, bytes)
                 }
             }
@@ -175,7 +176,10 @@ private fun restoreLauncher(onLocked: (android.net.Uri) -> Unit, onError: (Strin
     }
 }
 
-internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, password: CharArray?, onError: (String) -> Unit) {
+internal fun doRestore(
+    ctx: android.content.Context, uri: android.net.Uri, password: CharArray?, onError: (String) -> Unit,
+    scopes: Set<BackupScope> = BackupScope.ALL, preDecryptedPlainFile: File? = null,
+) {
         val mainHandler = Handler(Looper.getMainLooper())
         if (!backupOrRestoreInFlight.compareAndSet(false, true)) {
             mainHandler.post { Toast.makeText(ctx, "Backup or restore already in progress", Toast.LENGTH_SHORT).show() }
@@ -200,12 +204,14 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
             deviceProtectedFilesDir.renameTo(deviceProtectedFilesDir2)
             try {
                 var anyMatch = false
-                val plainFile = File(ctx.cacheDir, "restore-plain.tmp")
-                if (password != null) {
+                // Open Keyboard (R10-1): a pre-decrypted file (from zip inspection) skips the second decrypt pass.
+                val usePreDecrypted = preDecryptedPlainFile != null && preDecryptedPlainFile.isFile
+                val plainFile = if (usePreDecrypted) preDecryptedPlainFile!! else File(ctx.cacheDir, "restore-plain.tmp")
+                if (password != null && !usePreDecrypted) {
                     BackupProgressTracker.update(BackupProgressPhase.DECRYPTING, force = true)
                     BackupCrypto.decrypt({ ctx.contentResolver.openInputStream(uri)!! }, plainFile, password)
                 }
-                (if (password != null) plainFile.inputStream() else ctx.contentResolver.openInputStream(uri))?.use { inputStream ->
+                (if (password != null || usePreDecrypted) plainFile.inputStream() else ctx.contentResolver.openInputStream(uri))?.use { inputStream ->
                     ZipInputStream(inputStream).use { zip ->
                         var entry: ZipEntry? = zip.nextEntry
                         var remainingTotal = MAX_TOTAL_BYTES
@@ -215,7 +221,8 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                         while (entry != null) {
                             if (entry.name.startsWith("unprotected${File.separator}")) {
                                 val adjustedName = entry.name.substringAfter("unprotected${File.separator}")
-                                if (backupFilePatterns.any { adjustedName.matches(it) }) {
+                                val scope = scopeForRelativePath(adjustedName)
+                                if (scope != null && scope in scopes) {
                                     // Open Keyboard (Job 2c): per-entry cap against the remaining total budget
                                     val copied = restoreEntryToDir(zip, deviceProtectedFilesDir, adjustedName, minOf(remainingTotal, MAX_ENTRY_BYTES))
                                     if (copied < 0)
@@ -225,54 +232,66 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                                         filesRestored++
                                         bytesRestored += copied
                                         BackupProgressTracker.update(BackupProgressPhase.RESTORING, filesDone = filesRestored, bytesDone = bytesRestored)
+                                        anyMatch = true
                                     }
                                 }
-                                anyMatch = true
-                            } else if (backupFilePatterns.any { entry.name.matches(it) }) {
-                                val copied = restoreEntryToDir(zip, filesDir, entry.name, minOf(remainingTotal, MAX_ENTRY_BYTES))
-                                if (copied < 0)
-                                    Log.w("AdvancedScreen", "skipping unsafe backup entry ${entry.name}")
-                                else {
-                                    remainingTotal -= copied
+                            } else if (entry.name == Database.NAME) {
+                                if (BackupScope.KEYBOARD in scopes) {
+                                    anyMatch = true
+                                    restoredDb.parentFile?.let { if (!it.exists() && !it.mkdirs()) throw IOException("could not create parent folder") }
+                                    val dbCopied = restoredDb.outputStream().use { out ->
+                                        copyStreamCapped(zip, out, minOf(remainingTotal, MAX_ENTRY_BYTES))
+                                    }
+                                    remainingTotal -= dbCopied
                                     filesRestored++
-                                    bytesRestored += copied
+                                    bytesRestored += dbCopied
                                     BackupProgressTracker.update(BackupProgressPhase.RESTORING, filesDone = filesRestored, bytesDone = bytesRestored)
                                 }
-                                anyMatch = true
-                            } else if (entry.name == Database.NAME) {
-                                anyMatch = true
-                                restoredDb.parentFile?.let { if (!it.exists() && !it.mkdirs()) throw IOException("could not create parent folder") }
-                                val dbCopied = restoredDb.outputStream().use { out ->
-                                    copyStreamCapped(zip, out, minOf(remainingTotal, MAX_ENTRY_BYTES))
-                                }
-                                remainingTotal -= dbCopied
-                                filesRestored++
-                                bytesRestored += dbCopied
-                                BackupProgressTracker.update(BackupProgressPhase.RESTORING, filesDone = filesRestored, bytesDone = bytesRestored)
                             } else if (entry.name == PREFS_FILE_NAME) {
-                                val bytes = readBytesCapped(zip, minOf(remainingTotal, MAX_PREFS_BYTES))
-                                remainingTotal -= bytes.size
-                                val prefLines = String(bytes).split("\n")
-                                val prefs = ctx.prefs()
-                                prefs.edit(commit = true) { clear() }
-                                anyMatch = true
-                                readJsonLinesToSettings(prefLines, prefs)
-                            } else if (entry.name.startsWith("extra_prefs")) {
-                                BackupCrypto.prefsForEntry(ctx, entry.name)?.let { sp ->
+                                if (BackupScope.KEYBOARD in scopes) {
                                     val bytes = readBytesCapped(zip, minOf(remainingTotal, MAX_PREFS_BYTES))
                                     remainingTotal -= bytes.size
-                                    val lines = String(bytes).split("\n")
-                                    sp.edit().clear().commit()
-                                    readJsonLinesToSettings(lines, sp)
+                                    val prefLines = String(bytes).split("\n")
+                                    val prefs = ctx.prefs()
+                                    prefs.edit(commit = true) { clear() }
+                                    anyMatch = true
+                                    readJsonLinesToSettings(prefLines, prefs)
+                                }
+                            } else if (entry.name.startsWith("extra_prefs")) {
+                                if (BackupScope.KEYBOARD in scopes) {
+                                    BackupCrypto.prefsForEntry(ctx, entry.name)?.let { sp ->
+                                        val bytes = readBytesCapped(zip, minOf(remainingTotal, MAX_PREFS_BYTES))
+                                        remainingTotal -= bytes.size
+                                        val lines = String(bytes).split("\n")
+                                        sp.edit().clear().commit()
+                                        readJsonLinesToSettings(lines, sp)
+                                    }
                                 }
                             } else if (entry.name == PROTECTED_PREFS_FILE_NAME) {
-                                val bytes = readBytesCapped(zip, minOf(remainingTotal, MAX_PREFS_BYTES))
-                                remainingTotal -= bytes.size
-                                val prefLines = String(bytes).split("\n")
-                                val protectedPrefs = ctx.protectedPrefs()
-                                protectedPrefs.edit(commit = true) { clear() }
-                                readJsonLinesToSettings(prefLines, protectedPrefs)
-                                anyMatch = true
+                                if (BackupScope.KEYBOARD in scopes) {
+                                    val bytes = readBytesCapped(zip, minOf(remainingTotal, MAX_PREFS_BYTES))
+                                    remainingTotal -= bytes.size
+                                    val prefLines = String(bytes).split("\n")
+                                    val protectedPrefs = ctx.protectedPrefs()
+                                    protectedPrefs.edit(commit = true) { clear() }
+                                    readJsonLinesToSettings(prefLines, protectedPrefs)
+                                    anyMatch = true
+                                }
+                            } else {
+                                // Open Keyboard (R10-1): restore remaining files only when their scope was selected.
+                                val scope = scopeForRelativePath(entry.name)
+                                if (scope != null && scope in scopes) {
+                                    val copied = restoreEntryToDir(zip, filesDir, entry.name, minOf(remainingTotal, MAX_ENTRY_BYTES))
+                                    if (copied < 0)
+                                        Log.w("AdvancedScreen", "skipping unsafe backup entry ${entry.name}")
+                                    else {
+                                        remainingTotal -= copied
+                                        filesRestored++
+                                        bytesRestored += copied
+                                        BackupProgressTracker.update(BackupProgressPhase.RESTORING, filesDone = filesRestored, bytesDone = bytesRestored)
+                                        anyMatch = true
+                                    }
+                                }
                             }
                             zip.closeEntry()
                             entry = zip.nextEntry
@@ -284,10 +303,13 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                     throw Exception("nothing to restore in the given file")
 
                 BackupProgressTracker.update(BackupProgressPhase.FINALIZING, filesDone = filesRestored, bytesDone = bytesRestored, force = true)
-                Database.copyFromDb(restoredDb, ctx)
-                // Open Keyboard (R9-1): move back ALL non-backup app data (books/, tts/, music/, chat/, plugin-store.json, ...) instead of only the voice models.
-                preserveNonBackupFiles(filesDir2, filesDir)
-                preserveNonBackupFiles(deviceProtectedFilesDir2, deviceProtectedFilesDir)
+                // Open Keyboard (R10-1): only swap in the restored database when KEYBOARD was part of the restore.
+                if (BackupScope.KEYBOARD in scopes && restoredDb.exists())
+                    Database.copyFromDb(restoredDb, ctx)
+                // Open Keyboard (R10-1): move back files NOT managed by the restored scopes (e.g. books/, tts/,
+                // plugin-store.json, unchecked-scope dirs) from the old dir into the restored dir.
+                preserveNonBackupFiles(filesDir2, filesDir, scopes)
+                preserveNonBackupFiles(deviceProtectedFilesDir2, deviceProtectedFilesDir, scopes)
                 filesDir2.deleteRecursively()
                 deviceProtectedFilesDir2.deleteRecursively()
                 mainHandler.post {
@@ -298,19 +320,23 @@ internal fun doRestore(ctx: android.content.Context, uri: android.net.Uri, passw
                 filesDir2.renameTo(filesDir)
                 deviceProtectedFilesDir.deleteRecursively()
                 deviceProtectedFilesDir2.renameTo(deviceProtectedFilesDir)
-                ctx.prefs().edit(commit = true) {
-                    clear()
-                    putAllFromMap(this, oldPrefs)
-                }
-                ctx.protectedPrefs().edit(commit = true) {
-                    clear()
-                    putAllFromMap(this, oldProtectedPrefs)
+                // Open Keyboard (R10-1): only roll back settings when the KEYBOARD scope was being restored.
+                if (BackupScope.KEYBOARD in scopes) {
+                    ctx.prefs().edit(commit = true) {
+                        clear()
+                        putAllFromMap(this, oldPrefs)
+                    }
+                    ctx.protectedPrefs().edit(commit = true) {
+                        clear()
+                        putAllFromMap(this, oldProtectedPrefs)
+                    }
                 }
                 mainHandler.post { onError("r" + t.message) }
                 Log.w("AdvancedScreen", "error during restore", t)
             } finally {
                 BackupProgressTracker.finish()
                 password?.fill(' ')
+                preDecryptedPlainFile?.delete()
                 backupOrRestoreInFlight.set(false)
             }
             // Post-restore reload: always run it (as before), but on the main thread.
@@ -532,29 +558,29 @@ internal fun deviceProtectedWalkIsDuplicate(filesDir: File, protectedFilesDir: F
     runCatching { filesDir.canonicalFile == protectedFilesDir.canonicalFile }.getOrDefault(false)
 
 /**
- * Open Keyboard (R9-1): after a backup restore, move every file the backup did NOT manage
- * (e.g. books/, tts/, music/, chat/, plugin-store.json) from the old files dir ([oldDir]) back
- * into the restored dir ([newDir]), so restoring a keyboard backup no longer deletes the rest
- * of the app's data. Backup-managed files (matching [backupFilePatterns]) stay behind in
- * [oldDir] and are deleted by the caller's deleteRecursively().
+ * Open Keyboard (R10-1): after a backup restore, move every file that was NOT part of the restored
+ * scopes back from the old files dir ([oldDir]) into the restored dir ([newDir]), so restoring a
+ * keyboard backup no longer deletes the rest of the app's data. Files whose scope was replaced
+ * (scope is non-null and included in [replacedScopes]) stay behind in [oldDir] and are deleted by
+ * the caller's deleteRecursively().
  */
-internal fun preserveNonBackupFiles(oldDir: File, newDir: File) {
+internal fun preserveNonBackupFiles(oldDir: File, newDir: File, replacedScopes: Set<BackupScope> = BackupScope.ALL) {
     if (!oldDir.exists() || !oldDir.isDirectory) return
     if (deviceProtectedWalkIsDuplicate(oldDir, newDir)) return
     newDir.mkdirs()
-    preserveNonBackupChildren(oldDir, oldDir, newDir)
+    preserveNonBackupChildren(oldDir, oldDir, newDir, replacedScopes)
 }
 
-private fun preserveNonBackupChildren(oldRoot: File, dir: File, newRoot: File) {
+private fun preserveNonBackupChildren(oldRoot: File, dir: File, newRoot: File, replacedScopes: Set<BackupScope>) {
     val children = dir.listFiles() ?: return
     for (child in children) {
         val rel = child.relativeTo(oldRoot).path
         if (child.isDirectory) {
             val target = File(newRoot, rel)
-            val hasBackupFilesInside = child.walkTopDown().any {
-                f -> f.isFile && backupFilePatterns.any { f.relativeTo(oldRoot).path.matches(it) }
+            val hasReplacedFilesInside = child.walkTopDown().any {
+                f -> f.isFile && scopeForRelativePath(f.relativeTo(oldRoot).path)?.let { it in replacedScopes } == true
             }
-            if (!target.exists() && !hasBackupFilesInside) {
+            if (!target.exists() && !hasReplacedFilesInside) {
                 // Fast path: move the whole directory (O(1) rename within the same volume).
                 target.parentFile?.mkdirs()
                 if (!child.renameTo(target)) {
@@ -563,10 +589,10 @@ private fun preserveNonBackupChildren(oldRoot: File, dir: File, newRoot: File) {
                     }
                 }
             } else {
-                preserveNonBackupChildren(oldRoot, child, newRoot)
+                preserveNonBackupChildren(oldRoot, child, newRoot, replacedScopes)
             }
         } else {
-            if (backupFilePatterns.any { rel.matches(it) }) continue // backup-managed, left for deleteRecursively
+            if (scopeForRelativePath(rel)?.let { it in replacedScopes } == true) continue // scope replaced by the restore, left for deleteRecursively
             val target = File(newRoot, rel)
             if (!target.exists()) {
                 target.parentFile?.mkdirs()
@@ -580,11 +606,15 @@ private fun preserveNonBackupChildren(oldRoot: File, dir: File, newRoot: File) {
 }
 
 /** Open Keyboard: the backup zip itself, used by the Backup button and the weekly automatic backup. */
-internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream, onProgress: ((filesDone: Int, filesTotal: Int, bytesDone: Long) -> Unit)? = null) {
+internal fun writeBackupZip(
+    ctx: android.content.Context, os: OutputStream,
+    scopes: Set<BackupScope> = BackupScope.defaultBackupScopes(),
+    onProgress: ((filesDone: Int, filesTotal: Int, bytesDone: Long) -> Unit)? = null,
+) {
     // zip all files matching the backup patterns
     val filesDir = ctx.filesDir ?: return
     val filesPath = filesDir.path + File.separator
-    val files = filesDir.walk().filter { it.isFile && backupFilePatterns.any { p -> it.path.replace(filesPath, "").matches(p) } }.toList()
+    val files = filesDir.walk().filter { it.isFile && scopeForRelativePath(it.path.replace(filesPath, ""))?.let { scope -> scope in scopes } == true }.toList()
     val protectedFilesDir = DeviceProtectedUtils.getFilesDir(ctx)
     // Open Keyboard (Job 2c): when the two files dirs are the same directory (no separate
     // device-protected storage), walking it twice would add every entry twice under two names.
@@ -593,7 +623,7 @@ internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream, onPr
     val protectedFiles = if (deviceProtectedWalkIsDuplicate(filesDir, protectedFilesDir)) emptyList()
     else {
         val protectedFilesPath = protectedFilesDir.path + File.separator
-        protectedFilesDir.walk().filter { it.isFile && backupFilePatterns.any { p -> it.path.replace(protectedFilesPath, "").matches(p) } }.toList()
+        protectedFilesDir.walk().filter { it.isFile && scopeForRelativePath(it.path.replace(protectedFilesPath, ""))?.let { scope -> scope in scopes } == true }.toList()
     }
     // Open Keyboard (R9-2): live progress for the backup dialog; report per-file counts.
     val totalFiles = files.size + protectedFiles.size
@@ -623,24 +653,27 @@ internal fun writeBackupZip(ctx: android.content.Context, os: OutputStream, onPr
         onProgress?.invoke(filesDone, totalFiles, bytesDone)
     }
     val dbFile = ctx.getDatabasePath(Database.NAME)
-    if (dbFile.exists()) {
+    if (BackupScope.KEYBOARD in scopes && dbFile.exists()) {
         val fileStream = FileInputStream(dbFile).buffered()
         zipStream.putNextEntry(ZipEntry(Database.NAME))
         fileStream.copyTo(zipStream, 1024)
         fileStream.close()
         zipStream.closeEntry()
     }
-    zipStream.putNextEntry(ZipEntry(PREFS_FILE_NAME))
-    settingsToJsonStream(ctx.prefs().all, zipStream)
-    zipStream.closeEntry()
-    zipStream.putNextEntry(ZipEntry(PROTECTED_PREFS_FILE_NAME))
-    settingsToJsonStream(ctx.protectedPrefs().all, zipStream)
-    zipStream.closeEntry()
+    // Open Keyboard (R10-1): prefs + extra settings files only when KEYBOARD is backed up.
+    if (BackupScope.KEYBOARD in scopes) {
+        zipStream.putNextEntry(ZipEntry(PREFS_FILE_NAME))
+        settingsToJsonStream(ctx.prefs().all, zipStream)
+        zipStream.closeEntry()
+        zipStream.putNextEntry(ZipEntry(PROTECTED_PREFS_FILE_NAME))
+        settingsToJsonStream(ctx.protectedPrefs().all, zipStream)
+        zipStream.closeEntry()
     // Open Keyboard: our other settings files (per-app settings, stickers, translate, voice…)
     BackupCrypto.extraPrefs(ctx).forEach { (name, sp) ->
         zipStream.putNextEntry(ZipEntry(name))
         settingsToJsonStream(sp.all, zipStream)
         zipStream.closeEntry()
+    }
     }
     zipStream.close()
 }
