@@ -476,4 +476,36 @@ class OpenSearchQualityTest {
             readers.forEach { it.close() }
         }
     }
+
+    @Test
+    fun parseTopicsFiltersCjkDriftAndColonFragmentsButPreservesNonLatinQueries() {
+        val cleaned = OpenSearchAi.parseTopics(
+            "Anaphylaxis, 急救, Emergency fund size: $1, Epinephrine",
+            queryIsLatin = true,
+        )
+        assertEquals(listOf("Anaphylaxis", "Epinephrine"), cleaned)
+
+        val khmer = OpenSearchAi.parseTopics("សុខភាព, វេជ្ជសាស្ត្រ", queryIsLatin = false)
+        assertEquals(listOf("សុខភាព", "វេជ្ជសាស្ត្រ"), khmer)
+    }
+
+    @Test
+    fun stripMarkdownForSpeechRemovesAsterisksHeadingsAndNormalizesBullets() {
+        val raw = "### Steps\r\n1. **Materials Needed:**\r\n- Coarse gravel\r\n\r\n\r\n\r\n- Fine sand"
+        val clean = OpenSearchAi.stripMarkdownForSpeech(raw)
+        assertFalse("Must strip ### headings: $clean", clean.contains("###"))
+        assertFalse("Must strip ** asterisks: $clean", clean.contains("**"))
+        assertTrue("Must normalize bullets to •: $clean", clean.contains("• Coarse gravel"))
+        assertFalse("Must collapse 3+ newlines: $clean", clean.contains("\n\n\n"))
+    }
+
+    @Test
+    fun quick15bBudgetAndLiveEventHonestyGuardrail() {
+        assertTrue("Quick 1.5B Stage 4 budget must be >= 500", OpenSearchAi.stage4MaxTokens(OpenSearchAi.AiMode.QUICK) >= 500)
+        val noExcerpts = OpenSearchAi.buildAnswerSystemPrompt(hasExcerpts = false)
+        assertTrue("No-excerpts prompt must mention live/future offline honesty: $noExcerpts", noExcerpts.contains("live", ignoreCase = true) && noExcerpts.contains("future", ignoreCase = true))
+        assertTrue("No-excerpts prompt must forbid invented [1] citations: $noExcerpts", noExcerpts.contains("Do not invent [1]", ignoreCase = true))
+        val withExcerpts = OpenSearchAi.buildAnswerSystemPrompt(hasExcerpts = true)
+        assertTrue("With-excerpts prompt must include species/topic mismatch guard: $withExcerpts", withExcerpts.contains("species", ignoreCase = true))
+    }
 }
