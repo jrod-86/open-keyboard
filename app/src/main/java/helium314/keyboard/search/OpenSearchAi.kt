@@ -92,13 +92,13 @@ object OpenSearchAi {
             // Stage 1: Ask Qwen to translate the natural question into up to 8 crisp lookup topics
             onStage("Understanding your question…")
             val planSystem = "You are an offline encyclopedia search planner. Output ONLY up to 8 short Wikipedia, medical, or survival handbook article titles (1 to 3 words each), separated by commas. No numbering, no bullets, no explanations. Example: Wilderness survival, Water purification, Solar still, Rainwater harvesting, Dew, Drinking water"
-            val planPrompt = "Question: $cleanQ\nTopics:"
+            val planPrompt = buildPlanPrompt(cleanQ, mode)
             val rawTopics = try {
                 WriterClient.ask(
                     ctx = ctx,
                     system = planSystem,
                     prompt = planPrompt,
-                    maxTokens = 84,
+                    maxTokens = stage1MaxTokens(mode),
                     modelId = modelId,
                 ).orEmpty()
             } catch (ce: CancellationException) {
@@ -135,8 +135,8 @@ object OpenSearchAi {
 
             currentCoroutineContext().ensureActive()
 
-            // Stage 3: Read high-signal excerpts from the top 4 distinct offline articles
-            val topSources = expandedHits.take(4)
+            // Stage 3: Read high-signal excerpts from the top 4 diverse offline articles (R13-1: dedup titles + cap per pack)
+            val topSources = selectDiverseTopSources(expandedHits, maxSources = 4, maxPerModule = 2)
             onStage(
                 if (topSources.isNotEmpty()) "Reading ${topSources.size} offline article${if (topSources.size == 1) "" else "s"}…"
                 else "Thinking offline…",
@@ -173,7 +173,7 @@ object OpenSearchAi {
                 ctx = ctx,
                 system = answerSystem,
                 prompt = answerPrompt,
-                maxTokens = 440,
+                maxTokens = stage4MaxTokens(mode),
                 modelId = modelId,
                 onPiece = { sofar ->
                     val cleaned = stripThinking(sofar)
@@ -195,7 +195,7 @@ object OpenSearchAi {
                     mode = mode,
                     topics = combinedTopics.take(6),
                     answerText = finalClean,
-                    sources = citedSources.ifEmpty { expandedHits.take(4) },
+                    sources = citedSources.ifEmpty { topSources },
                     expandedHits = expandedHits,
                 ),
             )
@@ -247,7 +247,7 @@ object OpenSearchAi {
                 "Use short bullet points or clear steps when helpful. " +
                 "Do not invent fake statistics or citations. Keep the answer concise, accurate, and easy to listen to."
         } else {
-            "You are Open Search, a helpful offline knowledge assistant. No directly matching article was found in the user's downloaded packs, so give a concise, practical general-knowledge answer and note briefly that it wasn't found in the downloaded offline packs."
+            "You are Open Search, a helpful offline knowledge assistant. No directly matching article was found in the user's downloaded packs, so give a concise, practical general-knowledge answer and note briefly that it wasn't found in the downloaded offline packs. Do not invent [1] or other bracketed citations."
         }
     }
 
@@ -262,6 +262,54 @@ object OpenSearchAi {
             .filter { it.length in 2..42 && !it.startsWith("topic", ignoreCase = true) }
             .distinctBy { it.lowercase() }
             .take(8)
+    }
+
+    /** R13-1: Stage 1 topic-planner token budget (gives Qwen3 4B enough headroom). */
+    internal fun stage1MaxTokens(mode: AiMode): Int = if (mode == AiMode.BETTER) 160 else 100
+
+    /** R13-1: Stage 4 answer token budget (prevents Qwen3 4B mid-sentence truncation). */
+    internal fun stage4MaxTokens(mode: AiMode): Int = if (mode == AiMode.BETTER) 640 else 440
+
+    /** R13-1: Appends /no_think for Qwen3 4B in Stage 1 so <think> blocks never eat the topic budget. */
+    internal fun buildPlanPrompt(question: String, mode: AiMode): String =
+        if (mode == AiMode.BETTER) "Question: $question /no_think\nTopics:"
+        else "Question: $question\nTopics:"
+
+    /**
+     * R13-1: Picks up to [maxSources] diverse top articles without letting one large pack (e.g. Wikipedia)
+     * crowd out specialist packs (Military Medicine, Cooking Q&A, Appropedia, WikiVet).
+     * Pass 1 deduplicates normalized titles and caps each module to [maxPerModule]; Pass 2 fills any
+     * remaining slots (e.g. when the user filtered to a single pack).
+     */
+    internal fun selectDiverseTopSources(
+        hits: List<ZimReader.SearchHit>,
+        maxSources: Int = 4,
+        maxPerModule: Int = 2,
+    ): List<ZimReader.SearchHit> {
+        if (hits.isEmpty() || maxSources <= 0) return emptyList()
+        val chosen = ArrayList<ZimReader.SearchHit>(maxSources)
+        val seenTitles = HashSet<String>()
+        val countByModule = HashMap<File, Int>()
+        for (hit in hits) {
+            if (chosen.size >= maxSources) break
+            val normTitle = hit.title.trim().lowercase()
+            if (normTitle in seenTitles) continue
+            val modCount = countByModule[hit.moduleFile] ?: 0
+            if (modCount >= maxPerModule) continue
+            chosen += hit
+            seenTitles += normTitle
+            countByModule[hit.moduleFile] = modCount + 1
+        }
+        if (chosen.size < maxSources) {
+            for (hit in hits) {
+                if (chosen.size >= maxSources) break
+                val normTitle = hit.title.trim().lowercase()
+                if (normTitle in seenTitles) continue
+                chosen += hit
+                seenTitles += normTitle
+            }
+        }
+        return chosen
     }
 
     /** Strips Qwen3 `<think>...</think>` reasoning blocks cleanly (including mid-stream incomplete tags). */
