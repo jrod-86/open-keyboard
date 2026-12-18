@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.search
 
+import androidx.compose.ui.graphics.Color
 import com.sun.net.httpserver.HttpServer
+import helium314.keyboard.media.ImageThemes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -9,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -693,5 +696,59 @@ class OpenSearchHardeningTest {
         assertEquals("Water Solar still", sanitizeReaderFileName("  Water / Solar: still?  "))
         val longTitle = "A".repeat(120)
         assertEquals(72, sanitizeReaderFileName(longTitle).length)
+    }
+
+    // ---------------------------------------------------------------------------
+    // R13-2: featured packs (15, ordered most-popular-first) and theme palette mapping
+    // ---------------------------------------------------------------------------
+
+    @Test
+    fun featuredPacksHasAllFifteenOrderedWithUniqueIdsAndHttpsUrls() {
+        val packs = OpenSearchCatalog.featuredPacks
+        assertEquals(15, packs.size)
+        val ids = packs.map { it.id }
+        val localFileNames = packs.map { it.localFileName }
+        assertEquals(15, ids.distinct().size)
+        assertEquals(15, localFileNames.distinct().size)
+        assertTrue(packs.all { it.fallbackUrl.startsWith("https://") })
+        val originalIds = setOf(
+            "wikipedia_top_mini", "wikimed_mini", "cooking_qa",
+            "military_medicine", "appropedia", "wikivet",
+        )
+        assertTrue(ids.containsAll(originalIds))
+        assertEquals("wikipedia_top_mini", packs[0].id)
+        assertEquals("wikimed_mini", packs[1].id)
+        assertEquals("wikivet", packs[13].id)
+        assertEquals("chemistry_mini", packs[14].id)
+    }
+
+    @Test
+    fun openSearchPaletteMapsDarkAndLightImageThemesCleanly() {
+        val midnight = ImageThemes.ALL.first { it.name == "Midnight" }
+        val daylight = ImageThemes.ALL.first { it.name == "Daylight" }
+        assertTrue("Midnight must resolve as a dark theme", midnight.dark)
+        assertFalse("Daylight must resolve as a light theme", daylight.dark)
+
+        val darkPalette = openSearchPaletteFrom(midnight, false)
+        assertEquals(Color(midnight.bg), darkPalette.bg)
+        assertEquals(Color(midnight.card), darkPalette.card)
+        assertEquals(Color(midnight.a1), darkPalette.accent)
+        assertEquals(Color(midnight.a2), darkPalette.accentSoft)
+        assertEquals(Color(midnight.line), darkPalette.border)
+        assertEquals(Color(midnight.text), darkPalette.inkPrimary)
+
+        val lightPalette = openSearchPaletteFrom(daylight, false)
+        assertEquals(Color(daylight.bg), lightPalette.bg)
+        assertEquals(Color(daylight.card), lightPalette.card)
+        assertEquals(Color(daylight.a1), lightPalette.accent)
+        assertEquals(Color(daylight.a2), lightPalette.accentSoft)
+        assertEquals(Color(daylight.line), lightPalette.border)
+        assertEquals(Color(daylight.text), lightPalette.inkPrimary)
+
+        // The two themes must stay visually distinct and readable.
+        assertNotEquals(darkPalette.bg, lightPalette.bg)
+        assertNotEquals(darkPalette.inkPrimary, lightPalette.inkPrimary)
+        assertTrue(darkPalette.inkPrimary != darkPalette.bg)
+        assertTrue(lightPalette.inkPrimary != lightPalette.bg)
     }
 }

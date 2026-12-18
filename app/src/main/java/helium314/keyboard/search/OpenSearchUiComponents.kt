@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.search
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,26 +18,98 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import helium314.keyboard.media.ImageTheme
+import helium314.keyboard.media.ImageThemes
 
-// Shared dark palette for all Open Search screens (extracted verbatim from OpenSearchActivity.kt — Slice 3 pure split).
-internal val BgDark = Color(0xFF12161F)
-internal val CardDark = Color(0xFF1A202E)
-internal val CardElevated = Color(0xFF21293B)
-internal val BorderSubtle = Color(0xFF2C364C)
-internal val CrimsonAccent = Color(0xFFD62839)
-internal val CrimsonSoft = Color(0xFFEF4758)
-internal val InkPrimary = Color(0xFFF1F4F9)
-internal val InkSecondary = Color(0xFF9AA5B8)
-internal val InkDim = Color(0xFF6B778D)
-internal val GreenReady = Color(0xFF34D399)
+// Theme-backed palette for all Open Search screens (R13-2). The static names (BgDark, CardDark, ...)
+// are now getters over a mutableStateOf palette so every existing screen compiles unchanged AND
+// recomposes live when OpenSearchActivity.applyOpenSearchTheme() swaps in the selected ImageTheme.
+internal data class OpenSearchPalette(
+    val bg: Color,
+    val card: Color,
+    val cardElevated: Color,
+    val border: Color,
+    val accent: Color,
+    val accentSoft: Color,
+    val inkPrimary: Color,
+    val inkSecondary: Color,
+    val inkDim: Color,
+    val greenReady: Color,
+)
+
+internal val openSearchPaletteState = mutableStateOf(defaultOpenSearchPalette())
+
+internal val BgDark: Color get() = openSearchPaletteState.value.bg
+internal val CardDark: Color get() = openSearchPaletteState.value.card
+internal val CardElevated: Color get() = openSearchPaletteState.value.cardElevated
+internal val BorderSubtle: Color get() = openSearchPaletteState.value.border
+internal val CrimsonAccent: Color get() = openSearchPaletteState.value.accent
+internal val CrimsonSoft: Color get() = openSearchPaletteState.value.accentSoft
+internal val InkPrimary: Color get() = openSearchPaletteState.value.inkPrimary
+internal val InkSecondary: Color get() = openSearchPaletteState.value.inkSecondary
+internal val InkDim: Color get() = openSearchPaletteState.value.inkDim
+internal val GreenReady: Color get() = openSearchPaletteState.value.greenReady
+
+/** Original Open Search dark crimson palette — the default before any theme is applied. */
+internal fun defaultOpenSearchPalette(): OpenSearchPalette = OpenSearchPalette(
+    bg = Color(0xFF12161F),
+    card = Color(0xFF1A202E),
+    cardElevated = Color(0xFF21293B),
+    border = Color(0xFF2C364C),
+    accent = Color(0xFFD62839),
+    accentSoft = Color(0xFFEF4758),
+    inkPrimary = Color(0xFFF1F4F9),
+    inkSecondary = Color(0xFF9AA5B8),
+    inkDim = Color(0xFF6B778D),
+    greenReady = Color(0xFF34D399),
+)
+
+/**
+ * Map an ImageTheme (Open Chat's shared theme system) onto the Open Search palette.
+ * [isDefaultCrimson] keeps Open Search's signature crimson accent only if a resolved theme
+ * somehow carries no accent colors; ImageThemes.current() already resolves "Phone default"
+ * through phoneDefault(night), so Open Search matches Open Chat in light AND dark mode.
+ */
+internal fun openSearchPaletteFrom(theme: ImageTheme, isDefaultCrimson: Boolean): OpenSearchPalette {
+    val bg = Color(theme.bg)
+    val card = Color(theme.card)
+    val cardElevated = if (theme.dark) lerp(card, Color.White, 0.06f) else lerp(card, Color.Black, 0.04f)
+    val accent = if (isDefaultCrimson) Color(0xFFD62839) else Color(theme.a1)
+    val accentSoft = if (isDefaultCrimson) Color(0xFFEF4758) else Color(theme.a2)
+    val inkPrimary = Color(theme.text)
+    val inkSecondary = Color(theme.text).copy(alpha = if (theme.dark) 0.72f else 0.70f)
+    val inkDim = Color(theme.text).copy(alpha = if (theme.dark) 0.48f else 0.50f)
+    val greenReady = if (theme.dark) Color(0xFF34D399) else Color(0xFF059669)
+    return OpenSearchPalette(
+        bg = bg,
+        card = card,
+        cardElevated = cardElevated,
+        border = Color(theme.line),
+        accent = accent,
+        accentSoft = accentSoft,
+        inkPrimary = inkPrimary,
+        inkSecondary = inkSecondary,
+        inkDim = inkDim,
+        greenReady = greenReady,
+    )
+}
+
+/** Apply the user's Open Search theme (Open Chat's picker) and return it for status/nav bar tinting. */
+internal fun applyOpenSearchTheme(ctx: Context): ImageTheme {
+    val theme = ImageThemes.current(ctx, ImageThemes.night(ctx), ImageThemes.KEY_SEARCH)
+    openSearchPaletteState.value = openSearchPaletteFrom(theme, theme.a1 == 0)
+    return theme
+}
 
 @Composable
 internal fun TabPill(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {

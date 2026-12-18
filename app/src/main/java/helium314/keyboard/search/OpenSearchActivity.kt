@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.search
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -42,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +54,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -63,11 +66,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import helium314.keyboard.latin.R
 import helium314.keyboard.latin.WritingTools
+import helium314.keyboard.media.ImageThemes
 import helium314.keyboard.tts.BookReaderActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -86,18 +92,39 @@ class OpenSearchActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         OpenSearchIconWidget.refreshAll(this)
+        // R13-2: Open Search follows Open Chat's theme picker (ImageThemes.KEY_SEARCH) live.
+        val pageTheme = applyOpenSearchTheme(this)
+        window.statusBarColor = pageTheme.bg
+        window.navigationBarColor = pageTheme.bg
+        val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+        insetsController.isAppearanceLightStatusBars = !pageTheme.dark
+        insetsController.isAppearanceLightNavigationBars = !pageTheme.dark
         setContent {
-            val scheme = darkColorScheme(
-                primary = CrimsonAccent,
-                secondary = CrimsonSoft,
-                background = BgDark,
-                surface = CardDark,
-                surfaceVariant = CardElevated,
-                onPrimary = Color.White,
-                onBackground = InkPrimary,
-                onSurface = InkPrimary,
-                onSurfaceVariant = InkSecondary,
-            )
+            val scheme = if (pageTheme.dark) {
+                darkColorScheme(
+                    primary = CrimsonAccent,
+                    secondary = CrimsonSoft,
+                    background = BgDark,
+                    surface = CardDark,
+                    surfaceVariant = CardElevated,
+                    onPrimary = Color.White,
+                    onBackground = InkPrimary,
+                    onSurface = InkPrimary,
+                    onSurfaceVariant = InkSecondary,
+                )
+            } else {
+                lightColorScheme(
+                    primary = CrimsonAccent,
+                    secondary = CrimsonSoft,
+                    background = BgDark,
+                    surface = CardDark,
+                    surfaceVariant = CardElevated,
+                    onPrimary = Color.White,
+                    onBackground = InkPrimary,
+                    onSurface = InkPrimary,
+                    onSurfaceVariant = InkSecondary,
+                )
+            }
             MaterialTheme(colorScheme = scheme) {
                 Surface(Modifier.fillMaxSize(), color = BgDark) {
                     OpenSearchScreen()
@@ -567,30 +594,43 @@ private fun OpenSearchScreen() {
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.height(30.dp),
             )
-            // Compact offline status badge
-            val badgeText = when {
-                installedModules.isNotEmpty() -> "${installedModules.size} offline"
-                brightKbServerUrl.isNotBlank() -> "BrightKB LAN"
-                else -> "Offline ready"
-            }
-            val badgeColor = if (installedModules.isNotEmpty()) GreenReady else InkSecondary
             Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(CardDark)
-                    .border(1.dp, BorderSubtle, RoundedCornerShape(50))
-                    .clickable { tab = 1 }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(badgeColor),
+                // Compact offline status badge
+                val badgeText = when {
+                    installedModules.isNotEmpty() -> "${installedModules.size} offline"
+                    brightKbServerUrl.isNotBlank() -> "BrightKB LAN"
+                    else -> "Offline ready"
+                }
+                val badgeColor = if (installedModules.isNotEmpty()) GreenReady else InkSecondary
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(CardDark)
+                        .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                        .clickable { tab = 1 }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(badgeColor),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(badgeText, color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+                Spacer(Modifier.width(10.dp))
+                // 🎨 theme picker — Open Chat's shared theme system (R13-2)
+                Text(
+                    text = "🎨",
+                    fontSize = 20.sp,
+                    modifier = Modifier
+                        .semantics { contentDescription = "Themes" }
+                        .clickable { (ctx as? Activity)?.let { ImageThemes.pick(it, ImageThemes.KEY_SEARCH) } },
                 )
-                Spacer(Modifier.width(6.dp))
-                Text(badgeText, color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             }
         }
 
