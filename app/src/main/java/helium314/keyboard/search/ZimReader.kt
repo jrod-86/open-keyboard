@@ -174,10 +174,10 @@ class ZimReader private constructor(
                 if (candidateIndices.size >= maxResults * 10) break
             }
 
-            // 4. For compact-to-medium archives (<= 35k titles: Appropedia, Military Medicine, Cooking, WikiVet),
+            // 4. For compact-to-medium archives (<= SUBSTRING_SCAN_MAX_TITLES: Appropedia, Military Medicine, Cooking Q&A ~59k, WikiVet),
             //    also run a fast time-capped substring scan using meaningful keywords!
-            if (candidateIndices.size < maxResults * 2 && titleTableCount <= 35_000 && keywords.isNotEmpty()) {
-                val deadline = System.currentTimeMillis() + 140L
+            if (candidateIndices.size < maxResults * 2 && titleTableCount <= SUBSTRING_SCAN_MAX_TITLES && keywords.isNotEmpty()) {
+                val deadline = System.currentTimeMillis() + SUBSTRING_SCAN_BUDGET_MS
                 val minMatch = if (keywords.size >= 3) 2 else 1
                 for (pos in 0 until titleTableCount) {
                     if ((pos and 255) == 0 && System.currentTimeMillis() > deadline) break
@@ -290,22 +290,34 @@ class ZimReader private constructor(
             Triple(idx, hits * 3 + bonus, p)
         }
 
-        val pickedIndices = scored
+        val ranked = scored
             .sortedWith(compareByDescending<Triple<Int, Int, String>> { it.second }.thenBy { it.first })
             .take(5)
-            .map { it.first }
-            .sorted()
+
+        // R13-1: Pack highest-scoring keyword paragraphs first so a long intro paragraph never
+        // starves deep keyword hits, then re-sort the chosen slices back into document order.
+        val chosen = ArrayList<Pair<Int, String>>(ranked.size)
+        var used = 0
+        for ((idx, _, p) in ranked) {
+            val sep = if (chosen.isNotEmpty()) 1 else 0
+            if (used + sep + p.length <= maxChars) {
+                chosen += idx to p
+                used += sep + p.length
+            } else {
+                val rem = maxChars - used - sep
+                if (rem > 80) {
+                    chosen += idx to (p.take(rem - 1) + '…')
+                    used = maxChars
+                }
+                if (used >= maxChars - 80) break
+            }
+        }
+        chosen.sortBy { it.first }
 
         val sb = StringBuilder(maxChars + 64)
-        for (i in pickedIndices) {
-            val p = paragraphs[i]
-            if (sb.length + p.length + 2 > maxChars) {
-                val rem = maxChars - sb.length
-                if (rem > 80) sb.append(p.take(rem - 1)).append('…')
-                break
-            }
+        for ((_, text) in chosen) {
             if (sb.isNotEmpty()) sb.append("\n")
-            sb.append(p)
+            sb.append(text)
         }
         return sb.toString().trim()
     }
@@ -641,6 +653,9 @@ class ZimReader private constructor(
 
     companion object {
         private const val ZIM_MAGIC = 0x044D495A
+        /** R13-1: raised from 35,000 so question-titled packs like Cooking Q&A (~59k) get substring-scanned under a tight time cap. */
+        internal const val SUBSTRING_SCAN_MAX_TITLES = 120_000
+        internal const val SUBSTRING_SCAN_BUDGET_MS = 220L
 
         private val STOP_WORDS = setOf(
             "a", "an", "and", "are", "as", "at", "be", "best", "but", "by", "can", "could",
@@ -655,8 +670,8 @@ class ZimReader private constructor(
         private val POP_CULTURE_MARKERS = listOf(
             "(film)", "(song)", "(album)", "(band)", "(tv series)", "(video game)",
             "(novel)", "(comics)", "(magazine)", "(character)", "(disambiguation)",
-            "(surname)", "(given name)", "desert eagle",
-            "desert storm", "desert fox", "desert rose", "desert island",
+            "(surname)", "(given name)", "(mechanics)", "shock absorber",
+            "desert eagle", "desert storm", "desert fox", "desert rose", "desert island",
         )
 
         /** True for multi-word practical questions ("how ...", "what ...", 4+ words, trailing "?");
