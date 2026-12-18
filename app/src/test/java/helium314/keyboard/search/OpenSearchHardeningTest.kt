@@ -652,6 +652,35 @@ class OpenSearchHardeningTest {
         }
     }
 
+    @Test
+    fun brightKbParseLiveVersionsJsonSchema() {
+        val liveJson = """
+            {
+              "program": { "latest": "0.5.4", "released": "2026-11-27" },
+              "modules": [
+                {
+                  "slug": "alternative-medicine",
+                  "name": "Natural Medicine",
+                  "description": "Herbs and remedies.",
+                  "version": "1.4.0",
+                  "facts": 20775287,
+                  "size_bytes": 1282018587,
+                  "url": "https://brightkb.com/files/alternative-medicine-1.4.0.ikm"
+                }
+              ]
+            }
+        """.trimIndent()
+        val feed = BrightKbBridge.parseFeedJson(liveJson)
+        assertEquals("0.5.4", feed.engineVersion)
+        assertEquals(1, feed.modules.size)
+        val m = feed.modules[0]
+        assertEquals("alternative-medicine", m.id)
+        assertEquals("Natural Medicine", m.name)
+        assertEquals("1.4.0", m.version)
+        assertTrue("Expected GB size in '${m.sizeLabel}'", m.sizeLabel.contains("GB"))
+        assertTrue("Expected facts count in '${m.sizeLabel}'", m.sizeLabel.contains("facts"))
+    }
+
     // ---------------------------------------------------------------------------
     // OpenSearchActivity.sanitizeReaderFileName
     // ---------------------------------------------------------------------------

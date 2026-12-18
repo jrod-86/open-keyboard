@@ -3,9 +3,9 @@
 - **Last updated:** 2026-12-17 by Gemini 4 Neon (Antigravity)
 - **Brand suite:** **O-Board** (keyboard) + **Open Hub** (built-in mini app store / plugins) + **Open Waves** (music player) + **Open Read** (offline book reader) + **Open Torrent** (BitTorrent search & downloader) + **Open Chat** (offline local AI chat) + **Open Search** (offline knowledge search engine)
 - **Active branch:** `main` (fast-forwarded from `jrod-86/O-Board` — unified `claude/open-torrent` + Rounds 1–11 hardening & polish)
-- **Latest APK:** **test 472** (GitHub Pre-Release `test-472` → `OBoard-test472.apk`, signed with shared `app/debug.keystore`)
-- **Next build number:** **test 473**
-- **Unit test suite:** **63 classes, 836 total tests** (`827` passing, `0` failures, `9` pre-existing skipped; **18/18** chunks PASS — **10/10 apps** audited, hardened & tested!)
+- **Latest APK:** **test 473** (GitHub Pre-Release `test-473` → `OBoard-test473.apk`, signed with shared `app/debug.keystore`)
+- **Next build number:** **test 474**
+- **Unit test suite:** **63 classes, 837 total tests** (`828` passing, `0` failures, `9` pre-existing skipped; **18/18** chunks PASS — **10/10 apps** audited, hardened & tested!)
 
 ## Confirmed Working on S24 (through Test 471, 17 Dec 2026)
 - ✅ Full 9-app security & hardening pass (Rounds 1–5): cleartext HTTP off app-wide, Android cloud auto-backup off, `MusicService` caller check, `OpenWavesIconWidget` in `:music`, `AiWriterActivity` in `:chat` + live IC delivery + Undo, NVIDIA Nemotron licence notice & SHA-256 verification, zip-slip / streaming caps across all apps, incognito/password privacy guards.

@@ -103,9 +103,23 @@ object BrightKbBridge {
 
     internal fun parseFeedJson(body: String): BrightKbFeed {
         val root = JSONObject(body)
-        val engineVer = root.optJSONObject("engine")?.optString("version").orEmpty()
+        val engineVer = root.optJSONObject("program")?.optString("latest").orEmpty()
+            .ifBlank { root.optJSONObject("engine")?.optString("version").orEmpty() }
             .ifBlank { root.optString("version", "") }
         val modulesOut = ArrayList<BrightKbModuleInfo>()
+
+        fun formatModuleMeta(m: JSONObject): String {
+            val sizeBytes = m.optLong("size_bytes", 0L).takeIf { it > 0L } ?: m.optLong("size", 0L)
+            val sizeMb = m.optDouble("size_mb", 0.0)
+            val sizeStr = when {
+                sizeBytes > 0L -> OpenSearchCatalog.formatSize(sizeBytes)
+                sizeMb > 0.0 -> String.format(Locale.US, "%.0f MB", sizeMb)
+                else -> m.optString("size_label", "")
+            }
+            val facts = m.optLong("facts", 0L)
+            val factsStr = if (facts > 0L) "${OpenSearchCatalog.formatCount(facts.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())} facts" else ""
+            return listOf(sizeStr, factsStr).filter { it.isNotBlank() }.joinToString(" · ")
+        }
 
         val modsObj = root.optJSONObject("modules")
         if (modsObj != null) {
@@ -113,18 +127,11 @@ object BrightKbBridge {
             while (keys.hasNext()) {
                 val key = keys.next()
                 val m = modsObj.optJSONObject(key) ?: continue
-                val sizeBytes = m.optLong("size", 0L)
-                val sizeMb = m.optDouble("size_mb", 0.0)
-                val sizeStr = when {
-                    sizeBytes > 0L -> OpenSearchCatalog.formatSize(sizeBytes)
-                    sizeMb > 0.0 -> String.format(Locale.US, "%.0f MB", sizeMb)
-                    else -> m.optString("size_label", "")
-                }
                 modulesOut += BrightKbModuleInfo(
                     id = key,
                     name = m.optString("name", key.replace('-', ' ').replaceFirstChar { it.uppercaseChar() }),
                     version = m.optString("version", ""),
-                    sizeLabel = sizeStr,
+                    sizeLabel = formatModuleMeta(m),
                     description = m.optString("description", ""),
                     fileUrl = m.optString("url", m.optString("file", "")),
                 )
@@ -134,15 +141,14 @@ object BrightKbBridge {
             if (modsArr != null) {
                 for (i in 0 until modsArr.length()) {
                     val m = modsArr.optJSONObject(i) ?: continue
-                    val key = m.optString("id", m.optString("name", "mod_$i"))
-                    val sizeBytes = m.optLong("size", 0L)
+                    val key = m.optString("slug", "").ifBlank { m.optString("id", m.optString("name", "mod_$i")) }
                     modulesOut += BrightKbModuleInfo(
                         id = key,
                         name = m.optString("name", key),
                         version = m.optString("version", ""),
-                        sizeLabel = if (sizeBytes > 0L) OpenSearchCatalog.formatSize(sizeBytes) else "",
+                        sizeLabel = formatModuleMeta(m),
                         description = m.optString("description", ""),
-                        fileUrl = m.optString("url", ""),
+                        fileUrl = m.optString("url", m.optString("file", "")),
                     )
                 }
             }
