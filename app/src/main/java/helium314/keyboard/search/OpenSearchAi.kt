@@ -91,7 +91,7 @@ object OpenSearchAi {
         return try {
             // Stage 1: Ask Qwen to translate the natural question into up to 8 crisp lookup topics
             onStage("Understanding your question…")
-            val planSystem = "You are an offline encyclopedia search planner. Output ONLY up to 8 short Wikipedia, medical, or survival handbook article titles (1 to 3 words each), separated by commas. No numbering, no bullets, no explanations. Example: Wilderness survival, Water purification, Solar still, Rainwater harvesting, Dew, Drinking water"
+            val planSystem = "You are an offline encyclopedia search planner. Output ONLY up to 8 short English Wikipedia, medical, or survival handbook article titles (1 to 3 words each), separated by commas. No numbering, no bullets, no colons, no prices, no explanations, and never answer the question. Example: Wilderness survival, Water purification, Solar still, Rainwater harvesting, Dew, Drinking water"
             val planPrompt = buildPlanPrompt(cleanQ, mode)
             val rawTopics = try {
                 WriterClient.ask(
@@ -107,7 +107,8 @@ object OpenSearchAi {
                 ""
             }
 
-            val aiTopics = parseTopics(stripThinking(rawTopics))
+            val queryIsLatin = cleanQ.none { it.code > 0x024F }
+            val aiTopics = parseTopics(stripThinking(rawTopics), queryIsLatin)
             val fallbackTopics = ZimReader.extractSmartTopics(cleanQ)
             val combinedTopics = LinkedHashSet<String>().apply {
                 addAll(aiTopics)
@@ -240,18 +241,23 @@ object OpenSearchAi {
     internal fun buildAnswerSystemPrompt(hasExcerpts: Boolean): String {
         return if (hasExcerpts) {
             "You are Open Search, a helpful offline knowledge assistant. Answer the user's question clearly and practically using the offline library excerpts provided below. " +
-                "Use the most relevant excerpts and cite them with source numbers like [1] or [2]. " +
+                "Put the source number like [1] or [2] right after facts from the excerpts (example: 'Tighten until bleeding stops [1].'). " +
+                "Ignore any excerpt that is clearly about a different topic or species (for example, do not use a pet article for a human medical question). " +
                 "If the excerpts are only partially relevant, or don't directly answer the question, STILL give a clear, practical answer from your general offline knowledge, " +
                 "briefly noting which parts came from general knowledge and which came from the downloaded packs. " +
                 "Never refuse just because the excerpts don't contain the answer. " +
-                "Use short bullet points or clear steps when helpful. " +
+                "Write in clean, short paragraphs or simple numbered steps. " +
                 "Do not invent fake statistics or citations. Keep the answer concise, accurate, and easy to listen to."
         } else {
-            "You are Open Search, a helpful offline knowledge assistant. No directly matching article was found in the user's downloaded packs, so give a concise, practical general-knowledge answer and note briefly that it wasn't found in the downloaded offline packs. Do not invent [1] or other bracketed citations."
+            "You are Open Search, a helpful offline knowledge assistant. No directly matching article was found in the user's downloaded packs. " +
+                "Note briefly that it wasn't found in the downloaded offline packs. " +
+                "If the question asks about live, current, local-store, or future events (prices, weather, store hours, sports, or awards), " +
+                "say clearly that you are offline and cannot check live or future information—do not guess winners, dates, or hours. " +
+                "Otherwise give a concise, practical general-knowledge answer. Do not invent [1] or other bracketed citations."
         }
     }
 
-    internal fun parseTopics(raw: String): List<String> {
+    internal fun parseTopics(raw: String, queryIsLatin: Boolean = true): List<String> {
         if (raw.isBlank()) return emptyList()
         return raw.replace('\n', ',')
             .split(',', ';', '|')
@@ -259,16 +265,42 @@ object OpenSearchAi {
                 s.replace(Regex("^\\s*[\\d•\\-*]+\\.?\\s*"), "")
                     .trim(' ', '"', '\'', '.', ':', '-', '(', ')')
             }
-            .filter { it.length in 2..42 && !it.startsWith("topic", ignoreCase = true) }
+            .filter {
+                it.length in 2..42 &&
+                    !it.startsWith("topic", ignoreCase = true) &&
+                    ':' !in it &&
+                    '$' !in it &&
+                    (!queryIsLatin || it.none { ch -> ch.code > 0x024F })
+            }
             .distinctBy { it.lowercase() }
             .take(8)
+    }
+
+    /** R14-1: Cleans markdown bold/headings/bullets so copied or Open Read TTS text is neat & natural. */
+    internal fun stripMarkdownForSpeech(raw: String): String {
+        if (raw.isBlank()) return ""
+        val cleanedLines = raw.replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .lines()
+            .map { line ->
+                var s = line.replace(Regex("^\\s*#{1,6}\\s+"), "")
+                s = s.replace(Regex("^(\\s*)[-*]\\s+"), "$1• ")
+                s = s.replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+                s = s.replace(Regex("__(.+?)__"), "$1")
+                s = s.replace(Regex("`([^`]+)`"), "$1")
+                s = s.replace("**", "")
+                s.trimEnd()
+            }
+        return cleanedLines.joinToString("\n")
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
     }
 
     /** R13-1: Stage 1 topic-planner token budget (gives Qwen3 4B enough headroom). */
     internal fun stage1MaxTokens(mode: AiMode): Int = if (mode == AiMode.BETTER) 160 else 100
 
-    /** R13-1: Stage 4 answer token budget (prevents Qwen3 4B mid-sentence truncation). */
-    internal fun stage4MaxTokens(mode: AiMode): Int = if (mode == AiMode.BETTER) 640 else 440
+    /** R13-1 / R14-1: Stage 4 answer token budget (prevents Qwen3 4B & Quick 1.5B mid-sentence truncation). */
+    internal fun stage4MaxTokens(mode: AiMode): Int = if (mode == AiMode.BETTER) 640 else 520
 
     /** R13-1: Appends /no_think for Qwen3 4B in Stage 1 so <think> blocks never eat the topic budget. */
     internal fun buildPlanPrompt(question: String, mode: AiMode): String =

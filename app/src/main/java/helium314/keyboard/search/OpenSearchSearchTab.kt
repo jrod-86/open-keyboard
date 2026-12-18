@@ -36,13 +36,18 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -571,8 +576,12 @@ private fun AiOfflineAnswerCard(
 
         if (activeBody.isNotBlank()) {
             Spacer(Modifier.height(10.dp))
+            val accentColor = CrimsonSoft
+            val formattedAnswer = remember(activeBody, accentColor) {
+                formatAiAnswerAnnotatedString(activeBody, accentColor)
+            }
             Text(
-                text = activeBody,
+                text = formattedAnswer,
                 color = InkPrimary,
                 fontSize = 14.5.sp,
                 lineHeight = 22.sp,
@@ -610,8 +619,9 @@ private fun AiOfflineAnswerCard(
             if (!running) {
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val cleanSpeechBody = remember(activeBody) { OpenSearchAi.stripMarkdownForSpeech(activeBody) }
                     Button(
-                        onClick = { onSendToOpenRead(result?.query ?: query, activeBody) },
+                        onClick = { onSendToOpenRead(result?.query ?: query, cleanSpeechBody) },
                         colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
@@ -619,7 +629,7 @@ private fun AiOfflineAnswerCard(
                         Text("📖 Send to Open Read", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(
-                        onClick = { onCopy(result?.query ?: query, activeBody) },
+                        onClick = { onCopy(result?.query ?: query, cleanSpeechBody) },
                         border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle),
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -695,6 +705,67 @@ private fun BrightKbQueryCard(
                 ) {
                     Text("Copy", color = InkPrimary, fontSize = 13.sp)
                 }
+            }
+        }
+    }
+}
+
+private val HEADING_REGEX = Regex("^\\s*#{1,6}\\s+(.*)$")
+private val BULLET_REGEX = Regex("^(\\s*)[-*]\\s+(.*)$")
+private val INLINE_TOKEN_REGEX = Regex("\\*\\*(.+?)\\*\\*|\\[(\\d{1,2})\\]|`([^`]+)`")
+
+/**
+ * R14-1: Renders AI answers cleanly on screen without raw markdown clutter:
+ * - `### Heading` -> bold heading text
+ * - `- item` / `* item` -> tidy `• item` bullets
+ * - `**bold**` -> real Bold span (handles partial unclosed `**` while streaming)
+ * - `[1]`..`[9]` -> accent-highlighted citation markers matching the source chips below
+ */
+internal fun formatAiAnswerAnnotatedString(raw: String, accentColor: Color): AnnotatedString {
+    val normalized = raw.replace("\r\n", "\n")
+        .replace('\r', '\n')
+        .replace(Regex("\n{3,}"), "\n\n")
+        .trim()
+    val lines = normalized.lines()
+    return buildAnnotatedString {
+        lines.forEachIndexed { idx, rawLine ->
+            if (idx > 0) append('\n')
+            val headingMatch = HEADING_REGEX.matchEntire(rawLine)
+            if (headingMatch != null) {
+                val headingText = headingMatch.groupValues[1].replace("**", "").trim()
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(headingText)
+                }
+                return@forEachIndexed
+            }
+            val bulletMatch = BULLET_REGEX.matchEntire(rawLine)
+            val lineText = if (bulletMatch != null) {
+                val indent = if (bulletMatch.groupValues[1].length >= 2) "  " else ""
+                append("$indent• ")
+                bulletMatch.groupValues[2]
+            } else {
+                rawLine
+            }
+            var cursor = 0
+            for (m in INLINE_TOKEN_REGEX.findAll(lineText)) {
+                if (m.range.first > cursor) {
+                    append(lineText.substring(cursor, m.range.first).replace("**", ""))
+                }
+                when {
+                    m.groups[1] != null -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                        append(m.groupValues[1])
+                    }
+                    m.groups[2] != null -> withStyle(SpanStyle(color = accentColor, fontWeight = FontWeight.SemiBold)) {
+                        append("[${m.groupValues[2]}]")
+                    }
+                    m.groups[3] != null -> withStyle(SpanStyle(fontWeight = FontWeight.Medium)) {
+                        append(m.groupValues[3])
+                    }
+                }
+                cursor = m.range.last + 1
+            }
+            if (cursor < lineText.length) {
+                append(lineText.substring(cursor).replace("**", ""))
             }
         }
     }
