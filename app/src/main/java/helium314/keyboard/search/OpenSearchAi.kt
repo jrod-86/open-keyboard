@@ -107,7 +107,7 @@ object OpenSearchAi {
                 ""
             }
 
-            val queryIsLatin = cleanQ.none { it.code > 0x024F }
+            val queryIsLatin = cleanQ.none { it.isLetter() && it.code > 0x024F }
             val aiTopics = parseTopics(stripThinking(rawTopics), queryIsLatin)
             val fallbackTopics = ZimReader.extractSmartTopics(cleanQ)
             val combinedTopics = LinkedHashSet<String>().apply {
@@ -270,7 +270,7 @@ object OpenSearchAi {
                     !it.startsWith("topic", ignoreCase = true) &&
                     ':' !in it &&
                     '$' !in it &&
-                    (!queryIsLatin || it.none { ch -> ch.code > 0x024F })
+                    (!queryIsLatin || it.none { ch -> ch.isLetter() && ch.code > 0x024F })
             }
             .distinctBy { it.lowercase() }
             .take(8)
