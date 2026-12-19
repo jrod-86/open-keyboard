@@ -32,6 +32,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -192,6 +194,10 @@ private fun OpenSearchScreen() {
 
     // 0 = Search, 1 = Modules
     var tab by remember { mutableIntStateOf(0) }
+
+    // Horizontal pager keeps swipe navigation in sync with the tab pills (two-way).
+    val pagerState = rememberPagerState(pageCount = { 2 })
+    LaunchedEffect(pagerState.currentPage) { tab = pagerState.currentPage }
 
     // Installed offline .zim modules
     var installedModules by remember { mutableStateOf<List<OpenSearchCatalog.InstalledModule>>(emptyList()) }
@@ -609,7 +615,7 @@ private fun OpenSearchScreen() {
                         .clip(RoundedCornerShape(50))
                         .background(CardDark)
                         .border(1.dp, BorderSubtle, RoundedCornerShape(50))
-                        .clickable { tab = 1 }
+                        .clickable { scope.launch { pagerState.animateScrollToPage(1) } }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -648,13 +654,13 @@ private fun OpenSearchScreen() {
                 label = "Search",
                 selected = tab == 0,
                 modifier = Modifier.weight(1f),
-                onClick = { tab = 0 },
+                onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
             )
             TabPill(
                 label = if (installedModules.isEmpty()) "Modules (Get Packs)" else "Modules (${installedModules.size})",
                 selected = tab == 1,
                 modifier = Modifier.weight(1f),
-                onClick = { tab = 1 },
+                onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
             )
         }
 
@@ -685,186 +691,197 @@ private fun OpenSearchScreen() {
 
         Spacer(Modifier.height(10.dp))
 
-        if (tab == 0) {
-            SearchTabContent(
-                query = query,
-                onQueryChange = {
-                    query = it
-                    if (it.isBlank()) {
-                        stopLocalAiSearch()
-                        aiResult = null
-                        aiStreamText = ""
-                        aiTopics = emptyList()
-                        aiError = null
-                        brightKbAnswer = null
-                        brightKbAskError = null
-                        // Also cancel any in-flight BrightKB request so a late answer
-                        // cannot land after the query was cleared.
-                        brightKbToken++
-                        brightKbJob?.cancel()
-                        brightKbJob = null
-                        brightKbAsking = false
-                    }
-                },
-                onSubmitSearch = {
-                    keyboard?.hide()
-                    if (query.trim().length >= 2) {
-                        BrightKbBridge.addRecentQuery(ctx, query.trim())
-                        recentQueries = BrightKbBridge.getRecentQueries(ctx)
-                        if (aiMode != OpenSearchAi.AiMode.INSTANT) {
-                            runLocalAiSearch(aiMode, query)
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) { page ->
+            if (page == 0) {
+                SearchTabContent(
+                    query = query,
+                    onQueryChange = {
+                        query = it
+                        if (it.isBlank()) {
+                            stopLocalAiSearch()
+                            aiResult = null
+                            aiStreamText = ""
+                            aiTopics = emptyList()
+                            aiError = null
+                            brightKbAnswer = null
+                            brightKbAskError = null
+                            // Also cancel any in-flight BrightKB request so a late answer
+                            // cannot land after the query was cleared.
+                            brightKbToken++
+                            brightKbJob?.cancel()
+                            brightKbJob = null
+                            brightKbAsking = false
                         }
-                        if (brightKbServerUrl.isNotBlank()) {
-                            askBrightKb(query)
-                        }
-                    }
-                },
-                aiMode = aiMode,
-                quickReady = quickReady,
-                betterReady = betterReady,
-                onSelectAiMode = { mode ->
-                    aiMode = mode
-                    OpenSearchAi.setMode(ctx, mode)
-                    quickReady = OpenSearchAi.isModelReady(ctx, OpenSearchAi.AiMode.QUICK)
-                    betterReady = OpenSearchAi.isModelReady(ctx, OpenSearchAi.AiMode.BETTER)
-                    if (mode == OpenSearchAi.AiMode.INSTANT) {
-                        stopLocalAiSearch()
-                        aiResult = null
-                        aiStreamText = ""
-                        aiError = null
-                    } else if (query.trim().length >= 2 && OpenSearchAi.isModelReady(ctx, mode)) {
-                        runLocalAiSearch(mode, query)
-                    }
-                },
-                aiRunning = aiRunning,
-                aiStage = aiStage,
-                aiStreamText = aiStreamText,
-                aiTopics = aiTopics,
-                aiResult = aiResult,
-                aiError = aiError,
-                onAskLocalAi = { runLocalAiSearch(aiMode, query) },
-                onStopLocalAi = { stopLocalAiSearch() },
-                onDownloadAiModel = { mode ->
-                    OpenSearchAi.modelFor(mode)?.let { m ->
-                        WritingTools.startDownload(ctx, m)
-                    }
-                },
-                onSendAiToOpenRead = { qTitle, answerBody ->
-                    scope.launch { sendToOpenRead(ctx, qTitle, "$qTitle\n\n$answerBody") }
-                },
-                onCopyAiAnswer = { qTitle, answerBody -> copyToClipboard(ctx, qTitle, answerBody) },
-                installedModules = installedModules,
-                loadingModules = loadingModules,
-                selectedModulePath = selectedModulePath,
-                onSelectModule = { selectedModulePath = it },
-                searching = searching,
-                loadingArticle = loadingArticle,
-                searchHits = searchHits,
-                sampleHits = sampleHits,
-                recentQueries = recentQueries,
-                brightKbServerUrl = brightKbServerUrl,
-                brightKbAsking = brightKbAsking,
-                brightKbAnswer = brightKbAnswer,
-                brightKbAskError = brightKbAskError,
-                onAskBrightKb = { askBrightKb(query) },
-                onSendBrightKbToOpenRead = { ans ->
-                    scope.launch { sendToOpenRead(ctx, ans.query, "${ans.query}\n\n${ans.answerText}") }
-                },
-                onCopyBrightKb = { ans -> copyToClipboard(ctx, ans.query, ans.answerText) },
-                onOpenHit = { openArticleFromHit(it) },
-                onGoToModules = { tab = 1 },
-                onQuickDownloadFeatured = { pack ->
-                    startDownload(
-                        packId = pack.id,
-                        title = pack.title,
-                        urlResolver = { OpenSearchCatalog.resolveFeaturedDownloadUrl(pack) },
-                        localFileName = pack.localFileName,
-                    )
-                },
-            )
-        } else {
-            ModulesTabContent(
-                installedModules = installedModules,
-                activeDownload = activeDownload,
-                queuedPackIds = downloadQueue.map { it.packId },
-                onCancelActiveDownload = { cancelActiveDownload() },
-                onRemoveQueued = { removeQueuedDownload(it) },
-                onDeleteModule = { pendingDelete = it },
-                onImportLocalZim = { importLauncher.launch(arrayOf("*/*")) },
-                onDownloadFeatured = { pack ->
-                    startDownload(
-                        packId = pack.id,
-                        title = pack.title,
-                        urlResolver = { OpenSearchCatalog.resolveFeaturedDownloadUrl(pack) },
-                        localFileName = pack.localFileName,
-                    )
-                },
-                catalogQuery = catalogQuery,
-                onCatalogQueryChange = { catalogQuery = it },
-                catalogSearching = catalogSearching,
-                catalogResults = catalogResults,
-                catalogError = catalogError,
-                onSearchCatalog = {
-                    val q = catalogQuery.trim()
-                    if (q.isNotBlank()) {
+                    },
+                    onSubmitSearch = {
                         keyboard?.hide()
-                        scope.launch {
-                            catalogSearching = true
-                            catalogError = null
-                            try {
-                                OpenSearchCatalog.searchKiwixCatalog(q)
-                                    .onSuccess { catalogResults = it }
-                                    .onFailure { catalogError = it.message ?: "Couldn't reach Kiwix library" }
-                            } finally {
-                                // Cancellation-safe: a cancelled search must never freeze the spinner.
-                                catalogSearching = false
+                        if (query.trim().length >= 2) {
+                            BrightKbBridge.addRecentQuery(ctx, query.trim())
+                            recentQueries = BrightKbBridge.getRecentQueries(ctx)
+                            if (aiMode != OpenSearchAi.AiMode.INSTANT) {
+                                runLocalAiSearch(aiMode, query)
+                            }
+                            if (brightKbServerUrl.isNotBlank()) {
+                                askBrightKb(query)
                             }
                         }
-                    }
-                },
-                onDownloadCatalogPack = { pack ->
-                    startDownload(
-                        packId = pack.id,
-                        title = pack.title,
-                        urlResolver = { pack.downloadUrl },
-                        localFileName = pack.fileName,
-                    )
-                },
-                brightKbFeed = brightKbFeed,
-                brightKbLoadingFeed = brightKbLoadingFeed,
-                brightKbFeedError = brightKbFeedError,
-                onRefreshBrightKbFeed = {
-                    scope.launch {
-                        brightKbLoadingFeed = true
-                        brightKbFeedError = null
-                        try {
-                            BrightKbBridge.fetchLiveCatalog()
-                                .onSuccess { brightKbFeed = it }
-                                .onFailure { brightKbFeedError = it.message ?: "Offline" }
-                        } finally {
-                            // Cancellation-safe: a cancelled refresh must never freeze the flag true.
-                            brightKbLoadingFeed = false
+                    },
+                    aiMode = aiMode,
+                    quickReady = quickReady,
+                    betterReady = betterReady,
+                    onSelectAiMode = { mode ->
+                        aiMode = mode
+                        OpenSearchAi.setMode(ctx, mode)
+                        quickReady = OpenSearchAi.isModelReady(ctx, OpenSearchAi.AiMode.QUICK)
+                        betterReady = OpenSearchAi.isModelReady(ctx, OpenSearchAi.AiMode.BETTER)
+                        if (mode == OpenSearchAi.AiMode.INSTANT) {
+                            stopLocalAiSearch()
+                            aiResult = null
+                            aiStreamText = ""
+                            aiError = null
+                        } else if (query.trim().length >= 2 && OpenSearchAi.isModelReady(ctx, mode)) {
+                            runLocalAiSearch(mode, query)
                         }
-                    }
-                },
-                brightKbServerUrl = brightKbServerUrl,
-                onBrightKbServerUrlChange = { brightKbServerUrl = it },
-                brightKbStatus = brightKbStatus,
-                onSaveAndTestBrightKb = {
-                    val clean = brightKbServerUrl.trim()
-                    BrightKbBridge.setServerUrl(ctx, clean)
-                    if (clean.isBlank()) {
-                        brightKbStatus = "BrightKB LAN bridge cleared"
-                    } else {
+                    },
+                    aiRunning = aiRunning,
+                    aiStage = aiStage,
+                    aiStreamText = aiStreamText,
+                    aiTopics = aiTopics,
+                    aiResult = aiResult,
+                    aiError = aiError,
+                    onAskLocalAi = { runLocalAiSearch(aiMode, query) },
+                    onStopLocalAi = { stopLocalAiSearch() },
+                    onDownloadAiModel = { mode ->
+                        OpenSearchAi.modelFor(mode)?.let { m ->
+                            WritingTools.startDownload(ctx, m)
+                        }
+                    },
+                    onSendAiToOpenRead = { qTitle, answerBody ->
+                        scope.launch { sendToOpenRead(ctx, qTitle, "$qTitle\n\n$answerBody") }
+                    },
+                    onCopyAiAnswer = { qTitle, answerBody -> copyToClipboard(ctx, qTitle, answerBody) },
+                    installedModules = installedModules,
+                    loadingModules = loadingModules,
+                    selectedModulePath = selectedModulePath,
+                    onSelectModule = { selectedModulePath = it },
+                    searching = searching,
+                    loadingArticle = loadingArticle,
+                    searchHits = searchHits,
+                    sampleHits = sampleHits,
+                    recentQueries = recentQueries,
+                    brightKbServerUrl = brightKbServerUrl,
+                    brightKbAsking = brightKbAsking,
+                    brightKbAnswer = brightKbAnswer,
+                    brightKbAskError = brightKbAskError,
+                    onAskBrightKb = { askBrightKb(query) },
+                    onSendBrightKbToOpenRead = { ans ->
+                        scope.launch { sendToOpenRead(ctx, ans.query, "${ans.query}\n\n${ans.answerText}") }
+                    },
+                    onCopyBrightKb = { ans -> copyToClipboard(ctx, ans.query, ans.answerText) },
+                    onOpenHit = { openArticleFromHit(it) },
+                    onGoToModules = { scope.launch { pagerState.animateScrollToPage(1) } },
+                    onRemoveRecentQueries = { toRemove ->
+                        BrightKbBridge.removeRecentQueries(ctx, toRemove)
+                        recentQueries = BrightKbBridge.getRecentQueries(ctx)
+                    },
+                    onQuickDownloadFeatured = { pack ->
+                        startDownload(
+                            packId = pack.id,
+                            title = pack.title,
+                            urlResolver = { OpenSearchCatalog.resolveFeaturedDownloadUrl(pack) },
+                            localFileName = pack.localFileName,
+                        )
+                    },
+                )
+            } else {
+                ModulesTabContent(
+                    installedModules = installedModules,
+                    activeDownload = activeDownload,
+                    queuedPackIds = downloadQueue.map { it.packId },
+                    onCancelActiveDownload = { cancelActiveDownload() },
+                    onRemoveQueued = { removeQueuedDownload(it) },
+                    onDeleteModule = { pendingDelete = it },
+                    onImportLocalZim = { importLauncher.launch(arrayOf("*/*")) },
+                    onDownloadFeatured = { pack ->
+                        startDownload(
+                            packId = pack.id,
+                            title = pack.title,
+                            urlResolver = { OpenSearchCatalog.resolveFeaturedDownloadUrl(pack) },
+                            localFileName = pack.localFileName,
+                        )
+                    },
+                    catalogQuery = catalogQuery,
+                    onCatalogQueryChange = { catalogQuery = it },
+                    catalogSearching = catalogSearching,
+                    catalogResults = catalogResults,
+                    catalogError = catalogError,
+                    onSearchCatalog = {
+                        val q = catalogQuery.trim()
+                        if (q.isNotBlank()) {
+                            keyboard?.hide()
+                            scope.launch {
+                                catalogSearching = true
+                                catalogError = null
+                                try {
+                                    OpenSearchCatalog.searchKiwixCatalog(q)
+                                        .onSuccess { catalogResults = it }
+                                        .onFailure { catalogError = it.message ?: "Couldn't reach Kiwix library" }
+                                } finally {
+                                    // Cancellation-safe: a cancelled search must never freeze the spinner.
+                                    catalogSearching = false
+                                }
+                            }
+                        }
+                    },
+                    onDownloadCatalogPack = { pack ->
+                        startDownload(
+                            packId = pack.id,
+                            title = pack.title,
+                            urlResolver = { pack.downloadUrl },
+                            localFileName = pack.fileName,
+                        )
+                    },
+                    brightKbFeed = brightKbFeed,
+                    brightKbLoadingFeed = brightKbLoadingFeed,
+                    brightKbFeedError = brightKbFeedError,
+                    onRefreshBrightKbFeed = {
                         scope.launch {
-                            brightKbStatus = "Testing connection…"
-                            BrightKbBridge.testConnection(clean)
-                                .onSuccess { brightKbStatus = it }
-                                .onFailure { brightKbStatus = "Couldn't connect: ${it.message}" }
+                            brightKbLoadingFeed = true
+                            brightKbFeedError = null
+                            try {
+                                BrightKbBridge.fetchLiveCatalog()
+                                    .onSuccess { brightKbFeed = it }
+                                    .onFailure { brightKbFeedError = it.message ?: "Offline" }
+                            } finally {
+                                // Cancellation-safe: a cancelled refresh must never freeze the flag true.
+                                brightKbLoadingFeed = false
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                    brightKbServerUrl = brightKbServerUrl,
+                    onBrightKbServerUrlChange = { brightKbServerUrl = it },
+                    brightKbStatus = brightKbStatus,
+                    onSaveAndTestBrightKb = {
+                        val clean = brightKbServerUrl.trim()
+                        BrightKbBridge.setServerUrl(ctx, clean)
+                        if (clean.isBlank()) {
+                            brightKbStatus = "BrightKB LAN bridge cleared"
+                        } else {
+                            scope.launch {
+                                brightKbStatus = "Testing connection…"
+                                BrightKbBridge.testConnection(clean)
+                                    .onSuccess { brightKbStatus = it }
+                                    .onFailure { brightKbStatus = "Couldn't connect: ${it.message}" }
+                            }
+                        }
+                    },
+                )
+            }
         }
     }
 
