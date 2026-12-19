@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.search
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -10,6 +12,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -542,5 +545,99 @@ class OpenSearchQualityTest {
             assertFalse("SDG page must be filtered: $titles", titles.contains("Sustainable Development Goal 3"))
             assertFalse("Foreign subpage must be filtered: $titles", titles.contains("Guide/es"))
         }
+    }
+
+    @Test
+    fun openSearchSpeakerPrefsPersistVoiceSpeedHighlightAndKeepCentered() {
+        val ctx = RuntimeEnvironment.getApplication()
+        assertEquals("Default reading speed must be 1.0", 1.0f, OpenSearchSpeaker.getSpeed(ctx), 0.0001f)
+        assertEquals("Default highlight mode must be Para + Words", HighlightMode.PARA_AND_WORDS, OpenSearchSpeaker.getHighlightMode(ctx))
+        assertTrue("Keep centered must default to on", OpenSearchSpeaker.isKeepCentered(ctx))
+        OpenSearchSpeaker.setSpeed(ctx, 0.1f)
+        assertEquals("Speed below minimum must clamp to 0.5", 0.5f, OpenSearchSpeaker.getSpeed(ctx), 0.0001f)
+        OpenSearchSpeaker.setSpeed(ctx, 5.0f)
+        assertEquals("Speed above maximum must clamp to 2.0", 2.0f, OpenSearchSpeaker.getSpeed(ctx), 0.0001f)
+        OpenSearchSpeaker.setSpeed(ctx, 1.3f)
+        assertEquals("In-range speed must persist unchanged", 1.3f, OpenSearchSpeaker.getSpeed(ctx), 0.0001f)
+        OpenSearchSpeaker.setHighlightMode(ctx, HighlightMode.SENTENCE)
+        assertEquals("Sentence highlight mode must persist", HighlightMode.SENTENCE, OpenSearchSpeaker.getHighlightMode(ctx))
+        OpenSearchSpeaker.setHighlightMode(ctx, HighlightMode.NONE)
+        assertEquals("None highlight mode must persist", HighlightMode.NONE, OpenSearchSpeaker.getHighlightMode(ctx))
+        OpenSearchSpeaker.setKeepCentered(ctx, false)
+        assertFalse("Keep centered off must persist", OpenSearchSpeaker.isKeepCentered(ctx))
+        OpenSearchSpeaker.setKeepCentered(ctx, true)
+        assertTrue("Keep centered back on must persist", OpenSearchSpeaker.isKeepCentered(ctx))
+        OpenSearchSpeaker.setVoiceId(ctx, "st_test_voice")
+        assertEquals("Voice id must persist", "st_test_voice", OpenSearchSpeaker.getVoiceId(ctx))
+    }
+
+    @Test
+    fun buildHighlightedParagraphHighlightsActiveWordAndRespectsNoneMode() {
+        val text = "The quick brown fox jumps over the lazy dog."
+        val highlightBg = Color(0x40FF0000)
+        val wordBg = Color(0x800000FF)
+        val paraAndWords = buildHighlightedParagraph(
+            text = text,
+            isActiveParagraph = true,
+            activeWordIndex = 2,
+            mode = HighlightMode.PARA_AND_WORDS,
+            highlightBg = highlightBg,
+            wordBg = wordBg,
+        )
+        assertTrue(
+            "Active word must get the stronger word highlight with SemiBold",
+            paraAndWords.spanStyles.any { it.item.background == wordBg && it.item.fontWeight == FontWeight.SemiBold },
+        )
+        assertTrue(
+            "Paragraph background must be applied under the active word",
+            paraAndWords.spanStyles.any { it.item.background == highlightBg },
+        )
+        val paragraph = buildHighlightedParagraph(
+            text = text,
+            isActiveParagraph = true,
+            activeWordIndex = 0,
+            mode = HighlightMode.PARAGRAPH,
+            highlightBg = highlightBg,
+            wordBg = wordBg,
+        )
+        assertEquals("Paragraph mode must apply exactly one span", 1, paragraph.spanStyles.size)
+        assertEquals("Paragraph mode must highlight the full paragraph", 0 until text.length, paragraph.spanStyles[0].start until paragraph.spanStyles[0].end)
+        assertEquals("Paragraph mode must use the highlight background", highlightBg, paragraph.spanStyles[0].item.background)
+        val none = buildHighlightedParagraph(
+            text = text,
+            isActiveParagraph = true,
+            activeWordIndex = 1,
+            mode = HighlightMode.NONE,
+            highlightBg = highlightBg,
+            wordBg = wordBg,
+        )
+        assertEquals("None mode must add zero spans", 0, none.spanStyles.size)
+        assertEquals("None mode must preserve the plain text", text, none.text)
+        val inactive = buildHighlightedParagraph(
+            text = text,
+            isActiveParagraph = false,
+            activeWordIndex = 1,
+            mode = HighlightMode.PARA_AND_WORDS,
+            highlightBg = highlightBg,
+            wordBg = wordBg,
+        )
+        assertEquals("Inactive paragraph must add zero spans", 0, inactive.spanStyles.size)
+        assertEquals("Inactive paragraph must preserve the plain text", text, inactive.text)
+    }
+
+    @Test
+    fun articleTranslatePromptIncludesNoThinkOnlyForBetter4B() {
+        val text = "x".repeat(5000)
+        val better = buildTranslatePrompt(text, true)
+        assertEquals(
+            "Better 4B prompt must cap input at 3600 chars and append /no_think",
+            3600 + " /no_think".length,
+            better.length,
+        )
+        assertTrue("Better 4B prompt must end with /no_think", better.endsWith(" /no_think"))
+        assertTrue("Better 4B prompt must cap input cleanly at 3600 chars", better.startsWith("x".repeat(3600)))
+        val quick = buildTranslatePrompt(text, false)
+        assertEquals("Non-Better prompts must cap input at 3600 chars", 3600, quick.length)
+        assertFalse("Non-Better prompts must not include /no_think", quick.contains("/no_think"))
     }
 }
