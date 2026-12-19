@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -49,6 +50,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -179,13 +181,6 @@ private fun copyToClipboard(ctx: Context, label: String, text: String) {
     Toast.makeText(ctx, "Copied to clipboard", Toast.LENGTH_SHORT).show()
 }
 
-private data class QueuedDownload(
-    val packId: String,
-    val title: String,
-    val urlResolver: suspend () -> String,
-    val localFileName: String,
-)
-
 @Composable
 private fun OpenSearchScreen() {
     val ctx = LocalContext.current
@@ -205,10 +200,12 @@ private fun OpenSearchScreen() {
 
     // Search state
     var query by remember { mutableStateOf("") }
-    var selectedModulePath by remember { mutableStateOf<String?>(null) } // null = all
+    // Smart auto-category routing: default on; manual multi-pack selection below.
+    var useSmartRouting by remember { mutableStateOf(true) }
+    var selectedModulePaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var smartRoutedTitles by remember { mutableStateOf<List<String>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var searchHits by remember { mutableStateOf<List<ZimReader.SearchHit>>(emptyList()) }
-    var sampleHits by remember { mutableStateOf<List<ZimReader.SearchHit>>(emptyList()) }
     var recentQueries by remember { mutableStateOf(BrightKbBridge.getRecentQueries(ctx)) }
 
     // Local Qwen AI Smart Search state (test 457: Quick 1.5B & Better 4B via shared WriterService)
@@ -230,12 +227,11 @@ private fun OpenSearchScreen() {
     var articleLoadJob by remember { mutableStateOf<Job?>(null) }
     var articleLoadToken by remember { mutableIntStateOf(0) }
 
-    // Download manager state (active download + sequential queue so other packs stay bright & clickable!)
-    var activeDownload by remember { mutableStateOf<OpenSearchCatalog.DownloadProgress?>(null) }
+    // Process-scoped download queue (survives tab switches, article opens, rotation!)
+    val activeDownload by OpenSearchCatalog.DownloadManager.activeDownload.collectAsState()
+    val queuedPacks by OpenSearchCatalog.DownloadManager.queuedPacks.collectAsState()
+    val dmLastEvent by OpenSearchCatalog.DownloadManager.lastEvent.collectAsState()
     var importingZim by remember { mutableStateOf(false) }
-    val downloadQueue = remember { mutableStateListOf<QueuedDownload>() }
-    var downloadJob by remember { mutableStateOf<Job?>(null) }
-    var downloadToken by remember { mutableIntStateOf(0) }
     var pendingDelete by remember { mutableStateOf<OpenSearchCatalog.InstalledModule?>(null) }
 
     // Live Kiwix catalog search state
@@ -274,19 +270,8 @@ private fun OpenSearchScreen() {
             loadingModules = true
             val list = OpenSearchCatalog.listInstalledModules(ctx)
             installedModules = list
-            if (selectedModulePath != null && list.none { it.file.absolutePath == selectedModulePath }) {
-                selectedModulePath = null
-            }
-            // Build sample starting articles from installed packs
-            sampleHits = withContext(Dispatchers.IO) {
-                list.take(4).flatMap { mod ->
-                    OpenSearchCatalog.getOrOpenReader(mod.file)
-                        ?.sampleArticles(6)
-                        .orEmpty()
-                        .filter { ZimReader.isUsefulBrowseTitle(it.title, it.url) }
-                        .take(3)
-                }.take(10)
-            }
+            val validPaths = list.map { it.file.absolutePath }.toSet()
+            selectedModulePaths = selectedModulePaths.filter { it in validPaths }.toSet()
             loadingModules = false
         }
     }
@@ -311,96 +296,75 @@ private fun OpenSearchScreen() {
         }
     }
 
-    // Live debounced offline search
-    LaunchedEffect(query, selectedModulePath, installedModules) {
+    // Live debounced offline search (smart routing or manual multi-pack selection)
+    LaunchedEffect(query, useSmartRouting, selectedModulePaths, installedModules) {
         val q = query.trim()
         if (q.isEmpty()) {
             searchHits = emptyList()
+            smartRoutedTitles = emptyList()
             searching = false
             return@LaunchedEffect
         }
         if (installedModules.isEmpty()) {
             searchHits = emptyList()
+            smartRoutedTitles = emptyList()
             searching = false
             return@LaunchedEffect
         }
         searching = true
         delay(180L)
-        val filterFile = selectedModulePath?.let { File(it) }
-        searchHits = OpenSearchCatalog.searchAllOffline(ctx, q, filterFile = filterFile, maxTotal = 45)
+        if (useSmartRouting) {
+            val routed = OpenSearchRouter.routeModules(q, installedModules)
+            smartRoutedTitles = routed.map { it.title }
+            searchHits = OpenSearchCatalog.searchAllOffline(
+                ctx = ctx,
+                query = q,
+                filterFiles = routed.map { it.file }.toSet(),
+                maxTotal = 45,
+            )
+        } else {
+            smartRoutedTitles = emptyList()
+            val filterFiles = if (selectedModulePaths.isNotEmpty()) {
+                selectedModulePaths.map { File(it) }.toSet()
+            } else {
+                emptySet()
+            }
+            searchHits = OpenSearchCatalog.searchAllOffline(ctx = ctx, query = q, filterFiles = filterFiles, maxTotal = 45)
+        }
         searching = false
     }
 
-    fun runNextQueuedDownload() {
-        if (downloadJob?.isActive == true || downloadQueue.isEmpty()) return
-        val next = downloadQueue.removeAt(0)
-        val myToken = ++downloadToken
-        // Set activeDownload SYNCHRONOUSLY (before the coroutine starts) so a rapid
-        // double-tap on the same pack sees activeDownload?.packId == packId immediately
-        // in startDownload and cannot enqueue a duplicate.
-        activeDownload = OpenSearchCatalog.DownloadProgress(next.packId, next.title, 0L, -1L)
-        downloadJob = scope.launch {
-            try {
-                val resolvedUrl = next.urlResolver()
-                val res = OpenSearchCatalog.downloadPack(
-                    ctx = ctx,
-                    packId = next.packId,
-                    title = next.title,
-                    downloadUrl = resolvedUrl,
-                    localFileName = next.localFileName,
-                    onProgress = { prog ->
-                        scope.launch {
-                            if (downloadToken == myToken) activeDownload = prog
-                        }
-                    },
-                )
-                if (downloadToken == myToken) {
-                    res.onSuccess { mod ->
-                        Toast.makeText(ctx, "Installed ${mod.title} (${OpenSearchCatalog.formatCount(mod.articleCount)} articles)", Toast.LENGTH_LONG).show()
-                        refreshInstalled()
-                    }.onFailure { err ->
-                        Toast.makeText(ctx, "Download failed: ${err.message}", Toast.LENGTH_LONG).show()
-                    }
-                }
-            } finally {
-                if (downloadToken == myToken) {
-                    activeDownload = null
-                    downloadJob = null
-                    if (downloadQueue.isNotEmpty()) {
-                        runNextQueuedDownload()
-                    }
-                }
+    // Surface queued-download results from the process-scoped DownloadManager.
+    LaunchedEffect(dmLastEvent) {
+        when (val event = dmLastEvent) {
+            is OpenSearchCatalog.DownloadManager.DownloadEvent.Finished -> {
+                Toast.makeText(ctx, "Installed ${event.title}", Toast.LENGTH_LONG).show()
+                refreshInstalled()
             }
+            is OpenSearchCatalog.DownloadManager.DownloadEvent.Failed -> {
+                Toast.makeText(ctx, "Download failed: ${event.message}", Toast.LENGTH_LONG).show()
+            }
+            null -> {}
         }
     }
 
     fun startDownload(packId: String, title: String, urlResolver: suspend () -> String, localFileName: String) {
-        if (activeDownload?.packId == packId || downloadQueue.any { it.packId == packId }) return
-        val item = QueuedDownload(packId, title, urlResolver, localFileName)
-        if (downloadJob?.isActive == true) {
-            downloadQueue.add(item)
-            Toast.makeText(ctx, "Queued $title (#${downloadQueue.size})", Toast.LENGTH_SHORT).show()
-        } else {
-            downloadQueue.add(item)
-            runNextQueuedDownload()
-        }
+        OpenSearchCatalog.DownloadManager.enqueue(
+            ctx = ctx,
+            packId = packId,
+            title = title,
+            localFileName = localFileName,
+            urlResolver = urlResolver,
+        )
     }
 
     fun cancelActiveDownload() {
-        // Bump token BEFORE cancelling so the cancelled job's finally block and any
-        // in-flight progress callbacks become no-ops and cannot wipe the next queued job.
-        downloadToken++
-        downloadJob?.cancel()
-        downloadJob = null
-        activeDownload = null
+        OpenSearchCatalog.DownloadManager.cancelActive()
         Toast.makeText(ctx, "Download cancelled", Toast.LENGTH_SHORT).show()
-        if (downloadQueue.isNotEmpty()) {
-            runNextQueuedDownload()
-        }
     }
 
     fun removeQueuedDownload(packId: String) {
-        downloadQueue.removeAll { it.packId == packId }
+        OpenSearchCatalog.DownloadManager.removeQueued(packId)
     }
 
     fun openArticleFromHit(hit: ZimReader.SearchHit) {
@@ -471,12 +435,12 @@ private fun OpenSearchScreen() {
             aiResult = null
             aiError = null
             try {
-                val filterFile = selectedModulePath?.let { File(it) }
                 val res = OpenSearchAi.runSmartSearch(
                     ctx = ctx,
                     mode = targetMode,
                     question = cleanQ,
-                    filterFile = filterFile,
+                    filterFiles = selectedModulePaths.map { File(it) }.toSet(),
+                    smartRouting = useSmartRouting,
                     onStage = { stage ->
                         scope.launch { if (aiToken == myToken) aiStage = stage }
                     },
@@ -561,6 +525,11 @@ private fun OpenSearchScreen() {
         }
     }
 
+    // Hoisted search scroll state keeps the exact pixel position when returning
+    // from the article reader (Back) across tab switches.
+    val searchListState = rememberLazyListState()
+
+    // Back button closes article reader stack first before exiting app
     // Back button closes article reader stack first before exiting app
     BackHandler(enabled = articleStack.isNotEmpty()) {
         articleStack.removeAt(articleStack.lastIndex)
@@ -672,7 +641,7 @@ private fun OpenSearchScreen() {
         activeDownload?.let { prog ->
             DownloadBanner(
                 progress = prog,
-                queuedCount = downloadQueue.size,
+                queuedCount = queuedPacks.size,
                 onCancel = { cancelActiveDownload() },
             )
         }
@@ -771,12 +740,43 @@ private fun OpenSearchScreen() {
                     onCopyAiAnswer = { qTitle, answerBody -> copyToClipboard(ctx, qTitle, answerBody) },
                     installedModules = installedModules,
                     loadingModules = loadingModules,
-                    selectedModulePath = selectedModulePath,
-                    onSelectModule = { selectedModulePath = it },
+                    listState = searchListState,
+                    useSmartRouting = useSmartRouting,
+                    selectedModulePaths = selectedModulePaths,
+                    onSelectSmartRouting = {
+                        useSmartRouting = true
+                        selectedModulePaths = emptySet()
+                    },
+                    onSelectAllModules = {
+                        useSmartRouting = false
+                        selectedModulePaths = emptySet()
+                    },
+                    onToggleModulePath = { path ->
+                        useSmartRouting = false
+                        selectedModulePaths = if (selectedModulePaths.contains(path)) {
+                            selectedModulePaths - path
+                        } else {
+                            selectedModulePaths + path
+                        }
+                    },
+                    smartRoutedTitles = smartRoutedTitles,
                     searching = searching,
                     loadingArticle = loadingArticle,
                     searchHits = searchHits,
-                    sampleHits = sampleHits,
+                    starterTopics = OpenSearchRouter.curatedStarterTopics(installedModules, selectedModulePaths),
+                    onPickStarter = { starter ->
+                        query = starter.query
+                        if (query.trim().length >= 2) {
+                            BrightKbBridge.addRecentQuery(ctx, starter.query)
+                            recentQueries = BrightKbBridge.getRecentQueries(ctx)
+                        }
+                        if (aiMode != OpenSearchAi.AiMode.INSTANT) {
+                            runLocalAiSearch(aiMode, starter.query)
+                        }
+                        if (brightKbServerUrl.isNotBlank()) {
+                            askBrightKb(starter.query)
+                        }
+                    },
                     recentQueries = recentQueries,
                     brightKbServerUrl = brightKbServerUrl,
                     brightKbAsking = brightKbAsking,
@@ -806,7 +806,7 @@ private fun OpenSearchScreen() {
                 ModulesTabContent(
                     installedModules = installedModules,
                     activeDownload = activeDownload,
-                    queuedPackIds = downloadQueue.map { it.packId },
+                    queuedPackIds = queuedPacks.map { it.packId },
                     onCancelActiveDownload = { cancelActiveDownload() },
                     onRemoveQueued = { removeQueuedDownload(it) },
                     onDeleteModule = { pendingDelete = it },

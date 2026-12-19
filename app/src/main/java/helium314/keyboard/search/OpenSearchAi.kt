@@ -89,7 +89,9 @@ object OpenSearchAi {
         ctx: Context,
         mode: AiMode,
         question: String,
-        filterFile: File?,
+        filterFile: File? = null,
+        filterFiles: Set<File> = emptySet(),
+        smartRouting: Boolean = true,
         onStage: (String) -> Unit,
         onTopicsReady: (List<String>, List<ZimReader.SearchHit>) -> Unit,
         onStreamText: (String) -> Unit,
@@ -138,11 +140,19 @@ object OpenSearchAi {
                 android.util.Log.d("OpenSearchAi", "planned topics: ${combinedTopics.size}")
             }
             onStage("Searching offline libraries…")
+            // Smart auto-category routing: pick only the packs that match the query
+            // domain unless the caller explicitly filtered packs.
+            val routedFiles = if (filterFiles.isEmpty() && filterFile == null && smartRouting) {
+                val installed = OpenSearchCatalog.listInstalledModules(ctx)
+                OpenSearchRouter.routeModules(cleanQ, installed).map { it.file }.toSet()
+            } else {
+                if (filterFile != null) setOf(filterFile) else filterFiles
+            }
             val expandedHits = OpenSearchCatalog.searchByTopics(
                 ctx = ctx,
                 originalQuery = cleanQ,
                 topics = combinedTopics,
-                filterFile = filterFile,
+                filterFiles = routedFiles,
                 maxTotal = 40,
             )
             runCatching {
@@ -263,7 +273,8 @@ object OpenSearchAi {
                 "briefly noting which parts came from general knowledge and which came from the downloaded packs. " +
                 "Never refuse just because the excerpts don't contain the answer. " +
                 "Write in clean, short paragraphs or simple numbered steps. " +
-                "Do not invent fake statistics or citations. Keep the answer concise, accurate, and easy to listen to."
+                "Do not invent fake statistics or citations. Never repeat the same step, sentence, or phrase twice. " +
+                "Keep the answer concise, accurate, and easy to listen to."
         } else {
             "You are Open Search, a helpful offline knowledge assistant. No directly matching article was found in the user's downloaded packs. " +
                 "Note briefly that it wasn't found in the downloaded offline packs. " +

@@ -783,4 +783,164 @@ class OpenSearchHardeningTest {
             assertTrue("${mode.name} modeDescription must be non-blank", mode.modeDescription.isNotBlank())
         }
     }
+    // ---------------------------------------------------------------------------
+    // R16-1: Smart routing, curated starter topics & small-pack full-text fallback
+    // ---------------------------------------------------------------------------
+
+    private fun fakeModule(name: String, title: String): OpenSearchCatalog.InstalledModule =
+        OpenSearchCatalog.InstalledModule(
+            file = File(name), title = title, description = "", date = "", articleCount = 0, sizeBytes = 0L,
+        )
+
+    @Test
+    fun routerRoutesMedicalCookingAndVetQueriesToMatchingPacksOnly() {
+        val installed = listOf(
+            fakeModule("wikimed_mini.zim", "WikiMed"),
+            fakeModule("military_medicine.zim", "Military Medicine"),
+            fakeModule("wikipedia.zim", "Wikipedia"),
+            fakeModule("cooking_qa.zim", "Cooking QA"),
+            fakeModule("gardening_qa.zim", "Gardening QA"),
+            fakeModule("woodworking_qa.zim", "Woodworking QA"),
+            fakeModule("mechanics_qa.zim", "Mechanics QA"),
+            fakeModule("wikivet.zim", "WikiVet"),
+        )
+
+        val medical = OpenSearchRouter.routeModules("shingles rash on my back", installed).map { it.file.name }
+        assertTrue(medical.contains("wikimed_mini.zim"))
+        assertTrue(medical.contains("military_medicine.zim"))
+        assertTrue(medical.contains("wikipedia.zim"))
+        assertFalse(medical.contains("cooking_qa.zim"))
+        assertFalse(medical.contains("gardening_qa.zim"))
+        assertFalse(medical.contains("woodworking_qa.zim"))
+        assertFalse(medical.contains("mechanics_qa.zim"))
+        assertTrue(medical.size <= 4)
+
+        val cooking = OpenSearchRouter.routeModules("why did my mayonnaise split in the fridge", installed).map { it.file.name }
+        assertTrue(cooking.contains("cooking_qa.zim"))
+        assertFalse(cooking.contains("wikimed_mini.zim"))
+
+        val vet = OpenSearchRouter.routeModules("my dog ate a bar of chocolate", installed).map { it.file.name }
+        assertTrue(vet.contains("wikivet.zim"))
+        assertTrue(vet.size <= 4)
+        assertFalse(vet.contains("cooking_qa.zim"))
+        assertFalse(vet.contains("gardening_qa.zim"))
+        assertFalse(vet.contains("woodworking_qa.zim"))
+
+        val noMatch = OpenSearchRouter.routeModules("what is the capital of france", installed)
+        assertEquals(installed, noMatch)
+        assertTrue(OpenSearchRouter.routeModules("shingles rash", emptyList()).isEmpty())
+    }
+
+    @Test
+    fun curatedStarterTopicsFilterBySelectedPackPaths() {
+        val wikiMed = fakeModule("wikimed_mini.zim", "WikiMed")
+        val wikipedia = fakeModule("wikipedia.zim", "Wikipedia")
+        val installed = listOf(wikiMed, wikipedia)
+
+        val all = OpenSearchRouter.curatedStarterTopics(installed)
+        assertEquals(6, all.size)
+        assertTrue(all.any { it.label == "Tourniquet" && it.packFileName == "wikimed_mini.zim" })
+        assertTrue(all.any { it.label == "Photosynthesis" && it.packFileName == "wikipedia.zim" })
+
+        val filtered = OpenSearchRouter.curatedStarterTopics(installed, setOf(wikiMed.file.absolutePath))
+        assertEquals(3, filtered.size)
+        assertTrue(filtered.all { it.packFileName == "wikimed_mini.zim" })
+        assertTrue(filtered.any { it.label == "Tourniquet" })
+    }
+
+    @Test
+    fun smallPackFullTextFallbackFindsTourniquetInsideManualBody() {
+        val dest = File(tempFolder.newFolder("fieldmanual"), "fm_4_25_11.zim")
+        dest.writeBytes(buildFieldManualZimBytes())
+        ZimReader.open(dest).use { reader ->
+            assertNotNull(reader)
+            val hits = reader!!.searchByTopics("tourniquet", emptyList())
+            assertTrue(hits.isNotEmpty())
+            assertEquals("FM 4-25.11 Field Manual", hits.first().title)
+            assertTrue(hits.first().score >= 450)
+        }
+    }
+
+    // Small synthetic ZIM (legacy title table included) so searchByTopics can scan entry bodies.
+    private fun buildFieldManualZimBytes(): ByteArray {
+        val manualHtml = "<html><head><title>FM 4-25.11 Field Manual</title></head><body><p>In severe bleeding apply a windlass tourniquet above the wound and twist the rod until bleeding stops.</p></body></html>"
+            .toByteArray(Charsets.UTF_8)
+        val metaTitle = "Field Manual Pack".toByteArray(Charsets.UTF_8)
+        val counter = "text/html=1".toByteArray(Charsets.UTF_8)
+
+        data class EntrySpec(val ns: Char, val url: String, val title: String, val blob: ByteArray)
+        val specs = listOf(
+            EntrySpec('C', "fm_4_25_11", "FM 4-25.11 Field Manual", manualHtml),
+            EntrySpec('M', "Counter", "Counter", counter),
+            EntrySpec('M', "Title", "Title", metaTitle),
+        ).sortedWith(compareBy({ it.ns.code }, { it.url }))
+
+        fun encodeUncompressedCluster(payload: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(1) // uncompressed
+            out.write(intToLE(8))
+            out.write(intToLE(8 + payload.size))
+            out.write(payload)
+            return out.toByteArray()
+        }
+
+        val clusters = specs.map { encodeUncompressedCluster(it.blob) }
+        val entries = specs.mapIndexed { idx, s ->
+            val urlB = s.url.toByteArray(Charsets.UTF_8)
+            val titleB = s.title.toByteArray(Charsets.UTF_8)
+            val buf = ByteArray(16 + urlB.size + 1 + titleB.size + 1)
+            buf[3] = s.ns.code.toByte()
+            intToLE(idx).forEachIndexed { j, b -> buf[8 + j] = b } // cluster = idx, blob = 0
+            var p = 16
+            urlB.forEach { buf[p++] = it }
+            buf[p++] = 0
+            titleB.forEach { buf[p++] = it }
+            buf
+        }
+
+        val mimeBytes = "text/html\u0000\u0000".toByteArray(Charsets.UTF_8)
+        val mimePos = 80
+        val dirPos = mimePos + mimeBytes.size
+        val dirSize = entries.sumOf { it.size }
+        val urlPtrPos = dirPos + dirSize
+        val clusterPtrPos = urlPtrPos + specs.size * 8
+        val clustersStart = clusterPtrPos + clusters.size * 8
+
+        val entryOffsets = LongArray(entries.size)
+        var eo = dirPos.toLong()
+        entries.forEachIndexed { i, b -> entryOffsets[i] = eo; eo += b.size }
+
+        val clusterOffsets = LongArray(clusters.size)
+        var co = clustersStart.toLong()
+        clusters.forEachIndexed { i, b -> clusterOffsets[i] = co; co += b.size }
+
+        val titleTablePos = clustersStart + clusters.sumOf { it.size }
+        val titleTable = ByteArray(specs.size * 4)
+        var tp = 0
+        for (i in specs.indices) {
+            intToLE(i).forEachIndexed { j, b -> titleTable[tp + j] = b }
+            tp += 4
+        }
+
+        val out = ByteArrayOutputStream()
+        val hdr = ByteArray(80)
+        intToLE(0x044D495A).forEachIndexed { j, b -> hdr[j] = b }
+        intToLE(6).forEachIndexed { j, b -> hdr[4 + j] = b }
+        intToLE(1).forEachIndexed { j, b -> hdr[6 + j] = b }
+        intToLE(specs.size).forEachIndexed { j, b -> hdr[24 + j] = b }
+        intToLE(clusters.size).forEachIndexed { j, b -> hdr[28 + j] = b }
+        longToLE(urlPtrPos.toLong()).forEachIndexed { j, b -> hdr[32 + j] = b }
+        longToLE(titleTablePos.toLong()).forEachIndexed { j, b -> hdr[40 + j] = b }
+        longToLE(clusterPtrPos.toLong()).forEachIndexed { j, b -> hdr[48 + j] = b }
+        longToLE(mimePos.toLong()).forEachIndexed { j, b -> hdr[56 + j] = b }
+        intToLE(0).forEachIndexed { j, b -> hdr[64 + j] = b }
+        out.write(hdr)
+        out.write(mimeBytes)
+        entries.forEach { out.write(it) }
+        entryOffsets.forEach { out.write(longToLE(it)) }
+        clusterOffsets.forEach { out.write(longToLE(it)) }
+        clusters.forEach { out.write(it) }
+        out.write(titleTable)
+        return out.toByteArray()
+    }
 }
