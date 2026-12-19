@@ -602,6 +602,15 @@ private fun OpenSearchScreen() {
                     Text(badgeText, color = InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
                 Spacer(Modifier.width(10.dp))
+                // 🔊 Voice & Read Aloud settings (R16-2: Supertonic 3 / Kokoro + speed + highlight)
+                Text(
+                    text = "🔊",
+                    fontSize = 19.sp,
+                    modifier = Modifier
+                        .semantics { contentDescription = "Voice and read aloud settings" }
+                        .clickable { (ctx as? Activity)?.let { OpenSearchSpeaker.showSettingsSheet(it) } },
+                )
+                Spacer(Modifier.width(10.dp))
                 // 🎨 theme picker — Open Chat's shared theme system (R13-2)
                 Text(
                     text = "🎨",

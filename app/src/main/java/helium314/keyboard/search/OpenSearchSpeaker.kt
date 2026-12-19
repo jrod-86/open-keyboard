@@ -330,6 +330,7 @@ class SearchReadAloudPlayer(ctx: Context) {
 
     fun release() {
         stop()
+        speaker.close()
     }
 
     private companion object {

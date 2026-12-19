@@ -37,12 +37,16 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import android.widget.Toast
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -823,16 +827,55 @@ private fun AiOfflineAnswerCard(
 
         if (activeBody.isNotBlank()) {
             Spacer(Modifier.height(10.dp))
-            val accentColor = CrimsonSoft
-            val formattedAnswer = remember(activeBody, accentColor) {
-                formatAiAnswerAnnotatedString(activeBody, accentColor)
+            val ctx = LocalContext.current
+            val cleanSpeechBody = remember(activeBody) { OpenSearchAi.stripMarkdownForSpeech(activeBody) }
+            val speechParagraphs = remember(cleanSpeechBody) {
+                cleanSpeechBody.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
             }
-            Text(
-                text = formattedAnswer,
-                color = InkPrimary,
-                fontSize = 14.5.sp,
-                lineHeight = 22.sp,
-            )
+            val player = remember { SearchReadAloudPlayer(ctx) }
+            val isSpeaking by player.isSpeaking.collectAsState()
+            val activePara by player.activeParagraphIndex.collectAsState()
+            val activeWord by player.activeWordIndex.collectAsState()
+            DisposableEffect(activeBody) {
+                onDispose { player.stop() }
+            }
+            DisposableEffect(Unit) {
+                onDispose { player.release() }
+            }
+
+            if (isSpeaking && speechParagraphs.isNotEmpty()) {
+                val hlMode = OpenSearchSpeaker.getHighlightMode(ctx)
+                val paraBg = CrimsonAccent.copy(alpha = 0.14f)
+                val wordBg = CrimsonAccent.copy(alpha = 0.36f)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    speechParagraphs.forEachIndexed { pIdx, para ->
+                        Text(
+                            text = buildHighlightedParagraph(
+                                text = para,
+                                isActiveParagraph = pIdx == activePara,
+                                activeWordIndex = if (pIdx == activePara) activeWord else -1,
+                                mode = hlMode,
+                                highlightBg = paraBg,
+                                wordBg = wordBg,
+                            ),
+                            color = InkPrimary,
+                            fontSize = 14.5.sp,
+                            lineHeight = 22.sp,
+                        )
+                    }
+                }
+            } else {
+                val accentColor = CrimsonSoft
+                val formattedAnswer = remember(activeBody, accentColor) {
+                    formatAiAnswerAnnotatedString(activeBody, accentColor)
+                }
+                Text(
+                    text = formattedAnswer,
+                    color = InkPrimary,
+                    fontSize = 14.5.sp,
+                    lineHeight = 22.sp,
+                )
+            }
 
             if (activeSources.isNotEmpty() && !running) {
                 Spacer(Modifier.height(10.dp))
@@ -865,15 +908,33 @@ private fun AiOfflineAnswerCard(
 
             if (!running) {
                 Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val cleanSpeechBody = remember(activeBody) { OpenSearchAi.stripMarkdownForSpeech(activeBody) }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Button(
-                        onClick = { onSendToOpenRead(result?.query ?: query, cleanSpeechBody) },
-                        colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                        onClick = {
+                            if (isSpeaking) {
+                                player.stop()
+                            } else {
+                                player.start(speechParagraphs) {
+                                    Toast.makeText(ctx, "Download a Supertonic 3 or Kokoro voice in 🔊 settings first", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = if (isSpeaking) CardDark else CrimsonAccent),
                         shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
-                        Text("📖 Send to Open Read", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(if (isSpeaking) "⏹ Stop" else "🔊 Read Aloud", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { onSendToOpenRead(result?.query ?: query, cleanSpeechBody) },
+                        border = androidx.compose.foundation.BorderStroke(1.dp, CrimsonAccent.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("📖 Open Read", color = InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(
                         onClick = { onCopy(result?.query ?: query, cleanSpeechBody) },

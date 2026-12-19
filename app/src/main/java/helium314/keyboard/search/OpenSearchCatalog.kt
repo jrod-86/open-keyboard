@@ -517,7 +517,8 @@ object OpenSearchCatalog {
         ) {
             if (_activeDownload.value?.packId == packId || _queuedPacks.value.any { it.packId == packId }) return
             _queuedPacks.value = _queuedPacks.value + QueuedPack(packId, title, localFileName, urlResolver)
-            if (pumpJob?.isActive != true) pumpJob = scope.launch { pump(ctx) }
+            val appCtx = ctx.applicationContext
+            if (pumpJob?.isActive != true) pumpJob = scope.launch { pump(appCtx) }
         }
 
         private suspend fun pump(ctx: Context) {
