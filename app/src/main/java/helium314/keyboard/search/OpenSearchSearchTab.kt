@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -79,12 +80,18 @@ internal fun SearchTabContent(
     onCopyAiAnswer: (String, String) -> Unit,
     installedModules: List<OpenSearchCatalog.InstalledModule>,
     loadingModules: Boolean,
-    selectedModulePath: String?,
-    onSelectModule: (String?) -> Unit,
+    listState: LazyListState,
+    useSmartRouting: Boolean,
+    selectedModulePaths: Set<String>,
+    onSelectSmartRouting: () -> Unit,
+    onSelectAllModules: () -> Unit,
+    onToggleModulePath: (String) -> Unit,
+    smartRoutedTitles: List<String>,
     searching: Boolean,
     loadingArticle: Boolean,
     searchHits: List<ZimReader.SearchHit>,
-    sampleHits: List<ZimReader.SearchHit>,
+    starterTopics: List<OpenSearchRouter.StarterTopic>,
+    onPickStarter: (OpenSearchRouter.StarterTopic) -> Unit,
     recentQueries: List<String>,
     brightKbServerUrl: String,
     brightKbAsking: Boolean,
@@ -101,6 +108,9 @@ internal fun SearchTabContent(
     var recentExpanded by rememberSaveable { mutableStateOf(true) }
     var selectingRecent by remember { mutableStateOf(false) }
     var selectedRecent by remember { mutableStateOf(setOf<String>()) }
+    val topHits = searchHits.filter { it.score >= 450 }.ifEmpty { searchHits.take(6) }
+    val moreHits = searchHits.drop(topHits.size)
+    var moreExpanded by remember(topHits.size >= 3) { mutableStateOf(topHits.size < 3) }
 
     Column(Modifier.fillMaxSize()) {
         // Search Input Bar + explicit Ask / Search action
@@ -246,8 +256,9 @@ internal fun SearchTabContent(
                 )
             }
         }
+        Spacer(Modifier.height(8.dp))
 
-        // Module filter pills (when multiple offline modules are installed)
+        // Module filter pills: Smart auto-routing, All, or any multi-pack subset
         if (installedModules.size > 1) {
             Row(
                 modifier = Modifier
@@ -257,15 +268,42 @@ internal fun SearchTabContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 FilterChipPill(
+                    label = "🎯 Smart",
+                    selected = useSmartRouting,
+                    onClick = { onSelectSmartRouting() },
+                )
+                FilterChipPill(
                     label = "All (${installedModules.size})",
-                    selected = selectedModulePath == null,
-                    onClick = { onSelectModule(null) },
+                    selected = !useSmartRouting && selectedModulePaths.isEmpty(),
+                    onClick = { onSelectAllModules() },
                 )
                 installedModules.forEach { mod ->
                     FilterChipPill(
                         label = mod.title,
-                        selected = selectedModulePath == mod.file.absolutePath,
-                        onClick = { onSelectModule(mod.file.absolutePath) },
+                        selected = mod.file.absolutePath in selectedModulePaths,
+                        onClick = { onToggleModulePath(mod.file.absolutePath) },
+                    )
+                }
+            }
+        }
+        if (useSmartRouting && smartRoutedTitles.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = 6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(BgDark)
+                        .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        "Smart routed: ${smartRoutedTitles.joinToString(", ")}",
+                        color = InkDim,
+                        fontSize = 11.sp,
                     )
                 }
             }
@@ -284,6 +322,7 @@ internal fun SearchTabContent(
         }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -569,14 +608,36 @@ internal fun SearchTabContent(
                     }
                 }
 
-                // Sample articles from installed packs
-                if (sampleHits.isNotEmpty()) {
+                // Curated starter topics from installed packs (hand-picked 1-tap searches)
+                if (starterTopics.isNotEmpty()) {
                     item(key = "explore_header") {
                         Spacer(Modifier.height(4.dp))
-                        Text("Explore your offline library", color = InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Explore your offline library",
+                            color = InkSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
-                    items(sampleHits, key = { "sample_${it.moduleFile.name}_${it.entryIndex}" }) { hit ->
-                        SearchHitCard(hit = hit, onClick = { onOpenHit(hit) })
+                    items(starterTopics, key = { "starter_${it.packFileName}_${it.label}" }) { starter ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(CardDark)
+                                .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
+                                .clickable { onPickStarter(starter) }
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                        ) {
+                            Text(
+                                starter.label,
+                                color = InkPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(starter.packTitle, color = InkDim, fontSize = 11.sp)
+                        }
                     }
                 }
             } else {
@@ -624,8 +685,40 @@ internal fun SearchTabContent(
                             fontWeight = FontWeight.Medium,
                         )
                     }
-                    items(searchHits, key = { "${it.moduleFile.name}_${it.entryIndex}" }) { hit ->
+                    item(key = "top_matches_header") {
+                        Text(
+                            "Top matches (${topHits.size})",
+                            color = InkSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    items(topHits, key = { "hit_${it.moduleFile.name}_${it.entryIndex}" }) { hit ->
                         SearchHitCard(hit = hit, onClick = { onOpenHit(hit) })
+                    }
+                    if (moreHits.isNotEmpty()) {
+                        item(key = "more_matches_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(CardDark)
+                                    .clickable { moreExpanded = !moreExpanded }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    "More keyword matches (${moreHits.size}) " + if (moreExpanded) "▴" else "▾",
+                                    color = InkSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                        if (moreExpanded) {
+                            items(moreHits, key = { "hit_${it.moduleFile.name}_${it.entryIndex}" }) { hit ->
+                                SearchHitCard(hit = hit, onClick = { onOpenHit(hit) })
+                            }
+                        }
                     }
                 }
             }

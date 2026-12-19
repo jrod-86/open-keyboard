@@ -5,11 +5,17 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayOutputStream
@@ -312,16 +318,29 @@ object OpenSearchCatalog {
         }
     }
 
+    /** Search all installed packs offline (smart routing / multi-pack selection). */
     suspend fun searchAllOffline(
         ctx: Context,
         query: String,
-        filterFile: File? = null,
+        filterFiles: Set<File> = emptySet(),
         maxTotal: Int = 40,
     ): List<ZimReader.SearchHit> = searchByTopics(
         ctx = ctx,
         originalQuery = query,
         topics = ZimReader.extractSmartTopics(query),
-        filterFile = filterFile,
+        filterFiles = filterFiles,
+        maxTotal = maxTotal,
+    )
+
+    suspend fun searchAllOffline(
+        ctx: Context,
+        query: String,
+        filterFile: File? = null,
+        maxTotal: Int = 40,
+    ): List<ZimReader.SearchHit> = searchAllOffline(
+        ctx = ctx,
+        query = query,
+        filterFiles = if (filterFile != null) setOf(filterFile) else emptySet(),
         maxTotal = maxTotal,
     )
 
@@ -329,12 +348,13 @@ object OpenSearchCatalog {
         ctx: Context,
         originalQuery: String,
         topics: List<String>,
-        filterFile: File? = null,
+        filterFiles: Set<File> = emptySet(),
         maxTotal: Int = 40,
     ): List<ZimReader.SearchHit> = withContext(Dispatchers.IO) {
         val dir = modulesDir(ctx)
-        val files = if (filterFile != null && filterFile.exists()) {
-            listOf(filterFile)
+        val explicit = filterFiles.filter { it.exists() && it.isFile }
+        val files = if (explicit.isNotEmpty()) {
+            explicit
         } else {
             dir.listFiles()?.filter { it.isFile && it.name.endsWith(".zim", true) && it.length() > 80 }.orEmpty()
         }
@@ -349,6 +369,20 @@ object OpenSearchCatalog {
             .distinctBy { "${it.moduleFile.name}_${it.entryIndex}" }
             .take(maxTotal)
     }
+
+    suspend fun searchByTopics(
+        ctx: Context,
+        originalQuery: String,
+        topics: List<String>,
+        filterFile: File? = null,
+        maxTotal: Int = 40,
+    ): List<ZimReader.SearchHit> = searchByTopics(
+        ctx = ctx,
+        originalQuery = originalQuery,
+        topics = topics,
+        filterFiles = if (filterFile != null) setOf(filterFile) else emptySet(),
+        maxTotal = maxTotal,
+    )
 
     suspend fun deleteModule(file: File): Boolean = withContext(Dispatchers.IO) {
         closeReader(file)
@@ -444,6 +478,95 @@ object OpenSearchCatalog {
         onProgress = onProgress,
     )
 
+    /**
+     * Process-scoped download queue manager. Queued multi-pack downloads survive opening
+     * articles, tab switches, or screen rotation because the queue lives on the object graph
+     * of the :search process instead of an ephemeral composable scope.
+     */
+    object DownloadManager {
+        data class QueuedPack(
+            val packId: String,
+            val title: String,
+            val localFileName: String,
+            val urlResolver: suspend () -> String,
+        )
+
+        sealed class DownloadEvent {
+            data class Finished(val packId: String, val title: String) : DownloadEvent()
+            data class Failed(val packId: String, val title: String, val message: String) : DownloadEvent()
+        }
+
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val _activeDownload = MutableStateFlow<DownloadProgress?>(null)
+        val activeDownload = _activeDownload
+        private val _queuedPacks = MutableStateFlow<List<QueuedPack>>(emptyList())
+        val queuedPacks = _queuedPacks
+        private val _lastEvent = MutableStateFlow<DownloadEvent?>(null)
+        val lastEvent = _lastEvent
+
+        private var pumpJob: Job? = null
+        private var activeJob: Job? = null
+
+        /** Add a pack to the queue (deduped against the active download and the queue). */
+        fun enqueue(
+            ctx: Context,
+            packId: String,
+            title: String,
+            localFileName: String,
+            urlResolver: suspend () -> String,
+        ) {
+            if (_activeDownload.value?.packId == packId || _queuedPacks.value.any { it.packId == packId }) return
+            _queuedPacks.value = _queuedPacks.value + QueuedPack(packId, title, localFileName, urlResolver)
+            if (pumpJob?.isActive != true) pumpJob = scope.launch { pump(ctx) }
+        }
+
+        private suspend fun pump(ctx: Context) {
+            while (true) {
+                val item = _queuedPacks.value.firstOrNull() ?: return
+                _queuedPacks.value = _queuedPacks.value.filter { it.packId != item.packId }
+                val job = scope.launch { runItem(ctx, item) }
+                activeJob = job
+                job.join()
+                activeJob = null
+                _activeDownload.value = null
+            }
+        }
+
+        private suspend fun runItem(ctx: Context, item: QueuedPack) {
+            try {
+                val url = withTimeout(20_000L) { item.urlResolver() }
+                var result = downloadPack(ctx, item.packId, item.title, url, item.localFileName) { p ->
+                    _activeDownload.value = p
+                }
+                if (result.isFailure && result.exceptionOrNull() is IOException) {
+                    delay(1_500L)
+                    result = downloadPack(ctx, item.packId, item.title, url, item.localFileName) { p ->
+                        _activeDownload.value = p
+                    }
+                }
+                val ex = result.exceptionOrNull()
+                _lastEvent.value = if (ex == null) {
+                    DownloadEvent.Finished(item.packId, item.title)
+                } else {
+                    DownloadEvent.Failed(item.packId, item.title, ex.message ?: "Download failed")
+                }
+            } catch (t: Throwable) {
+                if (currentCoroutineContext()[Job]?.isActive == false) throw t
+                _lastEvent.value = DownloadEvent.Failed(
+                    item.packId, item.title, t.message?.takeIf { it.isNotBlank() } ?: "Download failed",
+                )
+            }
+        }
+
+        /** Cancel only the current pack; the pump then advances to the next queued pack. */
+        fun cancelActive() {
+            activeJob?.cancel()
+        }
+
+        fun removeQueued(packId: String) {
+            _queuedPacks.value = _queuedPacks.value.filterNot { it.packId == packId }
+        }
+    }
     internal suspend fun downloadPackToDir(
         dir: File,
         packId: String,

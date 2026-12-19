@@ -260,6 +260,44 @@ class ZimReader private constructor(
                 )
             }
 
+            // 6. Bounded full-text fallback for small packs: when nothing matched any title,
+            //    scan HTML article bodies so handbook-style packs (e.g. Military Medicine /
+            //    irp.fas.org field manuals) still find a keyword like "tourniquet" mentioned
+            //    inside the body text. Capped at 120 HTML entries, a 350 ms time budget and
+            //    32 KiB per blob, only for small archives (1..2000 articles).
+            if (results.isEmpty() && articleCount in 1..2000 && keywords.isNotEmpty()) {
+                val bodyDeadline = System.currentTimeMillis() + 350L
+                var scannedHtml = 0
+                for (pos in 0 until titleTableCount) {
+                    if (scannedHtml >= 120) break
+                    if (System.currentTimeMillis() > bodyDeadline) break
+                    val entryIdx = readTitleIndexLocked(pos)
+                    if (entryIdx < 0) continue
+                    val raw = readEntryLocked(raf, urlPtrPos, articleCount, entryIdx) ?: continue
+                    if (raw.namespace != 'C' && raw.namespace != 'A') continue
+                    val resolved = resolveRedirectLocked(raw) ?: continue
+                    if (!isHtmlMime(resolved.mimeType)) continue
+                    if (!seenTargets.add(resolved.index)) continue
+                    val disp = raw.displayTitle.trim()
+                    if (disp.isBlank() || disp.startsWith("_")) continue
+                    scannedHtml++
+                    val blob = readBlobLocked(resolved.clusterNumber, resolved.blobNumber) ?: continue
+                    val bodyLower = String(blob, 0, minOf(blob.size, 32_768), Charsets.ISO_8859_1).lowercase()
+                    val matchedWords = keywords.count { bodyLower.contains(it) }
+                    if (matchedWords >= 1) {
+                        results += SearchHit(
+                            moduleFile = file,
+                            moduleName = title,
+                            entryIndex = resolved.index,
+                            title = disp,
+                            url = resolved.url,
+                            namespace = resolved.namespace,
+                            score = 380 + matchedWords * 80,
+                        )
+                    }
+                }
+            }
+
             return results
                 .sortedWith(compareByDescending<SearchHit> { it.score }.thenBy { it.title.length })
                 .take(maxResults)
