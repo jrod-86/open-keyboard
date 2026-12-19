@@ -83,6 +83,16 @@ object BrightKbBridge {
             .apply()
     }
 
+    /** Removes the given recent queries (exact match) from the recent-search history. */
+    fun removeRecentQueries(ctx: Context, toRemove: Set<String>) {
+        if (toRemove.isEmpty()) return
+        val remaining = getRecentQueries(ctx).filterNot { it in toRemove }
+        ctx.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RECENT_QUERIES, remaining.joinToString("\n"))
+            .apply()
+    }
+
     /** Fetches live BrightKB releases from brightkb.com/files/versions.json. */
     suspend fun fetchLiveCatalog(): Result<BrightKbFeed> = withContext(Dispatchers.IO) {
         runCatchingCancellable {

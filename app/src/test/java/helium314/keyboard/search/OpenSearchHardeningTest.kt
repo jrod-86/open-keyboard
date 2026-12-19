@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.search
 
+import android.content.Context
 import androidx.compose.ui.graphics.Color
+import androidx.test.core.app.ApplicationProvider
 import com.sun.net.httpserver.HttpServer
 import helium314.keyboard.media.ImageThemes
 import kotlinx.coroutines.CancellationException
@@ -750,5 +752,35 @@ class OpenSearchHardeningTest {
         assertNotEquals(darkPalette.inkPrimary, lightPalette.inkPrimary)
         assertTrue(darkPalette.inkPrimary != darkPalette.bg)
         assertTrue(lightPalette.inkPrimary != lightPalette.bg)
+    }
+
+    @Test
+    fun removeRecentQueriesDeletesOnlySelectedAndPreservesUnchecked() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        // Start from a clean slate so shared SharedPreferences state cannot skew results.
+        ctx.getSharedPreferences("open_search_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .remove("recent_queries")
+            .apply()
+        BrightKbBridge.addRecentQuery(ctx, "q1")
+        BrightKbBridge.addRecentQuery(ctx, "q2")
+        BrightKbBridge.addRecentQuery(ctx, "q3")
+        BrightKbBridge.removeRecentQueries(ctx, setOf("q1", "q3"))
+        assertEquals(listOf("q2"), BrightKbBridge.getRecentQueries(ctx))
+    }
+
+    @Test
+    fun aiModeBatteryLabelsAndDescriptionsArePopulated() {
+        for (mode in OpenSearchAi.AiMode.entries) {
+            val label = mode.batteryLabel
+            assertTrue("${mode.name} batteryLabel must be non-blank", label.isNotBlank())
+            val expected = when (mode) {
+                OpenSearchAi.AiMode.INSTANT -> "Low"
+                OpenSearchAi.AiMode.QUICK -> "Medium"
+                OpenSearchAi.AiMode.BETTER -> "High"
+            }
+            assertTrue("${mode.name} batteryLabel must contain '$expected'", label.contains(expected))
+            assertTrue("${mode.name} modeDescription must be non-blank", mode.modeDescription.isNotBlank())
+        }
     }
 }

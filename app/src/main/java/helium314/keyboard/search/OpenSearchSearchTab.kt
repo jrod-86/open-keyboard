@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -36,7 +37,11 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -91,7 +96,12 @@ internal fun SearchTabContent(
     onOpenHit: (ZimReader.SearchHit) -> Unit,
     onGoToModules: () -> Unit,
     onQuickDownloadFeatured: (OpenSearchCatalog.FeaturedPack) -> Unit,
+    onRemoveRecentQueries: (Set<String>) -> Unit = {},
 ) {
+    var recentExpanded by rememberSaveable { mutableStateOf(true) }
+    var selectingRecent by remember { mutableStateOf(false) }
+    var selectedRecent by remember { mutableStateOf(setOf<String>()) }
+
     Column(Modifier.fillMaxSize()) {
         // Search Input Bar + explicit Ask / Search action
         Row(
@@ -208,6 +218,32 @@ internal fun SearchTabContent(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+
+        // Battery usage + plain-English explainer for the selected search mode
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(CardDark)
+                .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "${aiMode.fullLabel} · ${aiMode.batteryLabel}",
+                    color = if (aiMode == OpenSearchAi.AiMode.INSTANT) GreenReady else CrimsonSoft,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = aiMode.modeDescription,
+                    color = InkSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                )
             }
         }
 
@@ -393,22 +429,140 @@ internal fun SearchTabContent(
                 // Recent searches
                 if (recentQueries.isNotEmpty()) {
                     item(key = "recent_header") {
-                        Text("Recent searches", color = InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(6.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            recentQueries.forEach { rq ->
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(CardDark)
-                                        .border(1.dp, BorderSubtle, RoundedCornerShape(50))
-                                        .clickable { onQueryChange(rq) }
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                            Text(
+                                text = "Recent searches (${recentQueries.size}) ${if (recentExpanded) "▾" else "▴"}",
+                                color = InkSecondary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { recentExpanded = !recentExpanded }
+                                    .padding(vertical = 4.dp),
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (!selectingRecent) {
+                                    Text(
+                                        text = "Clear",
+                                        color = CrimsonSoft,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                recentExpanded = true
+                                                selectingRecent = true
+                                                selectedRecent = recentQueries.toSet()
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                } else {
+                                    Text(
+                                        text = if (selectedRecent.size == recentQueries.size) "None" else "All",
+                                        color = InkSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                selectedRecent = if (selectedRecent.size == recentQueries.size) {
+                                                    emptySet()
+                                                } else {
+                                                    recentQueries.toSet()
+                                                }
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                    Text(
+                                        text = "Delete (${selectedRecent.size})",
+                                        color = if (selectedRecent.isNotEmpty()) CrimsonSoft else InkDim,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .then(
+                                                if (selectedRecent.isNotEmpty()) {
+                                                    Modifier.clickable {
+                                                        onRemoveRecentQueries(selectedRecent)
+                                                        selectedRecent = emptySet()
+                                                        selectingRecent = false
+                                                    }
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                    Text(
+                                        text = "Cancel",
+                                        color = InkSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                selectingRecent = false
+                                                selectedRecent = emptySet()
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                        if (recentExpanded) {
+                            Spacer(Modifier.height(6.dp))
+                            if (!selectingRecent) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text(rq, color = InkPrimary, fontSize = 13.sp)
+                                    recentQueries.forEach { rq ->
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(CardDark)
+                                                .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                                                .clickable { onQueryChange(rq) }
+                                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                                        ) {
+                                            Text(rq, color = InkPrimary, fontSize = 13.sp)
+                                        }
+                                    }
+                                }
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    recentQueries.forEach { rq ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    selectedRecent = if (rq in selectedRecent) {
+                                                        selectedRecent - rq
+                                                    } else {
+                                                        selectedRecent + rq
+                                                    }
+                                                }
+                                                .padding(vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Checkbox(
+                                                checked = rq in selectedRecent,
+                                                onCheckedChange = { checked ->
+                                                    selectedRecent = if (checked) {
+                                                        selectedRecent + rq
+                                                    } else {
+                                                        selectedRecent - rq
+                                                    }
+                                                },
+                                            )
+                                            Text(rq, color = InkPrimary, fontSize = 13.sp)
+                                        }
+                                    }
                                 }
                             }
                         }

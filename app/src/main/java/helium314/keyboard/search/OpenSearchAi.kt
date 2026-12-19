@@ -33,7 +33,23 @@ object OpenSearchAi {
     enum class AiMode(val id: String, val chipLabel: String, val fullLabel: String, val modelId: String?) {
         INSTANT("instant", "⚡ Instant", "Instant (No AI)", null),
         QUICK("quick", "✨ Quick 1.5B", "Qwen 1.5B (Quick)", WritingTools.QUICK.id),
-        BETTER("better", "🧠 Better 4B", "Qwen 4B (Better)", WritingTools.BETTER.id),
+        BETTER("better", "🧠 Better 4B", "Qwen 4B (Better)", WritingTools.BETTER.id);
+
+    /** Rough battery impact of the mode, shown in the search tab explainer strip. */
+    val batteryLabel: String
+        get() = when (this) {
+            INSTANT -> "Low battery"
+            QUICK -> "Medium battery"
+            BETTER -> "High battery"
+        }
+
+    /** Plain-English explanation of what the selected mode actually does. */
+    val modeDescription: String
+        get() = when (this) {
+            INSTANT -> "Searches titles across your downloaded offline packs immediately — no AI runs, so it's instant and uses almost no battery."
+            QUICK -> "Runs a small offline AI (1.5B) to pick search topics, read your top matching articles, and write a fast cited summary."
+            BETTER -> "Runs a smarter offline AI (4B) for harder questions, symptom reasoning, and richer multi-pack answers — slower and uses more battery."
+        }
     }
 
     data class AiAnswerResult(
