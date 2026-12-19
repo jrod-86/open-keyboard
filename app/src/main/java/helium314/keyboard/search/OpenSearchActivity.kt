@@ -279,8 +279,12 @@ private fun OpenSearchScreen() {
             }
             // Build sample starting articles from installed packs
             sampleHits = withContext(Dispatchers.IO) {
-                list.take(3).flatMap { mod ->
-                    OpenSearchCatalog.getOrOpenReader(mod.file)?.sampleArticles(4).orEmpty()
+                list.take(4).flatMap { mod ->
+                    OpenSearchCatalog.getOrOpenReader(mod.file)
+                        ?.sampleArticles(6)
+                        .orEmpty()
+                        .filter { ZimReader.isUsefulBrowseTitle(it.title, it.url) }
+                        .take(3)
                 }.take(10)
             }
             loadingModules = false

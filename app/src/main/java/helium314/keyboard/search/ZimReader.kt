@@ -696,8 +696,8 @@ class ZimReader private constructor(
             if (t.length !in 2..80) return false
             if (t.startsWith("_")) return false
             val low = t.lowercase()
-            val genericNames = listOf("main page", "welcome", "index", "home")
-            if (genericNames.any { low == it || low.startsWith("$it ") }) return false
+            val genericExact = setOf("main page", "welcome", "index", "home")
+            if (low in genericExact || low.startsWith("welcome ") || low.startsWith("main page ")) return false
             val nsPrefixes = listOf(
                 "category:", "portal:", "template:", "user:", "file:", "help:", "special:",
                 "talk:", "wikipedia:", "appropedia:", "sustainable development goal", "sdg ",
