@@ -329,7 +329,9 @@ class ZimReader private constructor(
             val out = ArrayList<SearchHit>(limit)
             val seen = HashSet<Int>()
 
-            // Try Main Page first
+            // The header-declared main page is the pack author's explicit starting point, so it
+            // is always included first (score 999). Boilerplate/foreign titles are filtered out
+            // of the sampled list below instead.
             if (mainPageIndex in 0 until articleCount) {
                 val mp = readEntryLocked(raf, urlPtrPos, articleCount, mainPageIndex)
                 val resolved = mp?.let { resolveRedirectLocked(it) }
@@ -351,8 +353,32 @@ class ZimReader private constructor(
                         seen.add(resolved.index)
                     ) {
                         val label = resolved.displayTitle.trim()
-                        if (label.length in 2..80 && !label.startsWith("_")) {
+                        if (isUsefulBrowseTitle(label, resolved.url)) {
                             out += SearchHit(file, title, resolved.index, label, resolved.url, resolved.namespace, 500)
+                            pos += step
+                            continue
+                        }
+                        // Rejected (boilerplate / foreign / noise): probe the next few entries
+                        // one-by-one before resuming the wide step, so the limit still gets
+                        // filled with clean guides instead of wiki junk.
+                        var probes = 3
+                        while (probes > 0 && pos + 1 < titleTableCount && out.size < limit) {
+                            pos += 1
+                            probes -= 1
+                            val pIdx = readTitleIndexLocked(pos)
+                            val pRaw = readEntryLocked(raf, urlPtrPos, articleCount, pIdx)
+                            val pResolved = pRaw?.let { resolveRedirectLocked(it) }
+                            if (pResolved != null &&
+                                (pResolved.namespace == 'C' || pResolved.namespace == 'A') &&
+                                isHtmlMime(pResolved.mimeType) &&
+                                seen.add(pResolved.index)
+                            ) {
+                                val pLabel = pResolved.displayTitle.trim()
+                                if (isUsefulBrowseTitle(pLabel, pResolved.url)) {
+                                    out += SearchHit(file, title, pResolved.index, pLabel, pResolved.url, pResolved.namespace, 500)
+                                    probes = 0
+                                }
+                            }
                         }
                     }
                     pos += step
@@ -436,6 +462,9 @@ class ZimReader private constructor(
             if (href.isEmpty() || href.startsWith("#") || href.startsWith("http", true) || href.startsWith("javascript:", true)) continue
             if (href.endsWith(".png", true) || href.endsWith(".jpg", true) || href.endsWith(".svg", true) || href.endsWith(".css", true)) continue
             if (label.startsWith("[") && label.endsWith("]")) continue
+            // R15-2: skip wiki boilerplate / namespace / foreign-language junk links so
+            // Related Offline Topics chips stay useful.
+            if (!isUsefulBrowseTitle(label, href)) continue
             val key = label.lowercase()
             if (key !in linkMap && key != pageTitle.lowercase()) {
                 linkMap[key] = ArticleLink(label, href)
@@ -656,6 +685,31 @@ class ZimReader private constructor(
         /** R13-1: raised from 35,000 so question-titled packs like Cooking Q&A (~59k) get substring-scanned under a tight time cap. */
         internal const val SUBSTRING_SCAN_MAX_TITLES = 120_000
         internal const val SUBSTRING_SCAN_BUDGET_MS = 220L
+
+        /** R15-2: True only for clean, useful, English titles suitable for pack browsing.
+         *  Filters wiki boilerplate (Main Page / Welcome / Index / Home), wiki namespaces
+         *  (Category:, Portal:, Template:, User:, File:, Help:, Special:, Talk:, Wikipedia:,
+         *  Appropedia:), UN SDG pages, foreign-language subpage URLs (/es, /fr, ...) and
+         *  non-Latin-script titles, so browse cards and Related Topics stay useful. */
+        internal fun isUsefulBrowseTitle(title: String, url: String = ""): Boolean {
+            val t = title.trim()
+            if (t.length !in 2..80) return false
+            if (t.startsWith("_")) return false
+            val low = t.lowercase()
+            val genericNames = listOf("main page", "welcome", "index", "home")
+            if (genericNames.any { low == it || low.startsWith("$it ") }) return false
+            val nsPrefixes = listOf(
+                "category:", "portal:", "template:", "user:", "file:", "help:", "special:",
+                "talk:", "wikipedia:", "appropedia:", "sustainable development goal", "sdg ",
+            )
+            if (nsPrefixes.any { low.startsWith(it) }) return false
+            val u = url.trim().lowercase()
+            val foreignSuffixes = listOf("/es", "/fr", "/pt", "/de", "/zh", "/ar", "/ru", "/it", "/ja", "/ko")
+            val foreignMid = listOf("/es/", "/fr/", "/pt/", "/de/", "/zh/", "/ar/", "/ru/")
+            if (foreignSuffixes.any { u.endsWith(it) } || foreignMid.any { u.contains(it) }) return false
+            if (t.any { it.isLetter() && it.code > 0x024F }) return false
+            return true
+        }
 
         private val STOP_WORDS = setOf(
             "a", "an", "and", "are", "as", "at", "be", "best", "but", "by", "can", "could",

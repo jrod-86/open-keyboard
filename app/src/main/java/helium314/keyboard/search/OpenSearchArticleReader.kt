@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.search
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -28,13 +30,23 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import helium314.keyboard.latin.WriterClient
+import helium314.keyboard.latin.WritingTools
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -48,6 +60,20 @@ internal fun ArticleReaderView(
     onCopy: () -> Unit,
     onOpenLink: (ZimReader.ArticleLink) -> Unit,
 ) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
+    // Per-article translation state; remember(...) keys reset it on every article change.
+    var translating by remember(article.moduleFile, article.entryIndex, article.url) { mutableStateOf(false) }
+    var translatedText by remember(article.moduleFile, article.entryIndex, article.url) { mutableStateOf<String?>(null) }
+    var showTranslated by remember(article.moduleFile, article.entryIndex, article.url) { mutableStateOf(false) }
+
+    // Always start at the top when a new article (or Related Topic) is opened.
+    LaunchedEffect(article.moduleFile, article.entryIndex, article.url) { listState.scrollToItem(0) }
+    // Jump back to the top whenever the Original/translation view is toggled.
+    LaunchedEffect(showTranslated) { listState.scrollToItem(0) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -101,6 +127,56 @@ internal fun ArticleReaderView(
                         .clickable(onClick = onCopy)
                         .padding(horizontal = 11.dp, vertical = 7.dp),
                 )
+                Text(
+                    text = if (translating) "…" else if (showTranslated) "Original" else "🌐",
+                    color = InkSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(CardElevated)
+                        .clickable(onClickLabel = "Translate article to English") {
+                            when {
+                                translating -> Unit
+                                translatedText != null -> showTranslated = !showTranslated
+                                else -> {
+                                    val modelId = when {
+                                        OpenSearchAi.isModelReady(ctx, OpenSearchAi.AiMode.BETTER) -> WritingTools.BETTER.id
+                                        OpenSearchAi.isModelReady(ctx, OpenSearchAi.AiMode.QUICK) -> WritingTools.QUICK.id
+                                        else -> null
+                                    }
+                                    if (modelId == null) {
+                                        Toast.makeText(ctx, "Download Quick 1.5B or Better 4B in Search to translate offline", Toast.LENGTH_LONG).show()
+                                    } else {
+                                        scope.launch {
+                                            translating = true
+                                            try {
+                                                val raw = WriterClient.ask(
+                                                    ctx = ctx,
+                                                    system = "You are a clear offline translator. Translate the following article cleanly into natural English. Preserve paragraph breaks and bullet points. Output ONLY the English translation, with no notes.",
+                                                    prompt = article.plainTextForReader.take(3600),
+                                                    maxTokens = 900,
+                                                    modelId = modelId,
+                                                )
+                                                val trimmed = raw?.let { OpenSearchAi.stripThinking(OpenSearchAi.stripMarkdownForSpeech(it)).trim() }
+                                                val clean = if (trimmed.isNullOrEmpty()) null else trimmed
+                                                translatedText = clean
+                                                showTranslated = clean != null
+                                                if (clean == null) {
+                                                    Toast.makeText(ctx, "Could not translate this article offline", Toast.LENGTH_SHORT).show()
+                                                }
+                                            } catch (_: Throwable) {
+                                                Toast.makeText(ctx, "Offline translation failed — try again", Toast.LENGTH_SHORT).show()
+                                            } finally {
+                                                translating = false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                )
                 Button(
                     onClick = onSendToOpenRead,
                     colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
@@ -119,6 +195,7 @@ internal fun ArticleReaderView(
 
         // Scrollable Article Body
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -135,9 +212,23 @@ internal fun ArticleReaderView(
                 )
                 Spacer(Modifier.height(6.dp))
                 HorizontalDivider(color = BorderSubtle)
+                if (showTranslated && !translatedText.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "🌐 Translated to English (offline AI) · Tap Original to switch back",
+                        color = CrimsonSoft,
+                        fontSize = 12.sp,
+                    )
+                }
             }
 
-            items(article.blocks) { block ->
+            val bodyBlocks = if (showTranslated && !translatedText.isNullOrBlank()) {
+                translatedText!!.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                    .map { ZimReader.ArticleBlock.Paragraph(it) }
+            } else {
+                article.blocks
+            }
+            items(bodyBlocks) { block ->
                 when (block) {
                     is ZimReader.ArticleBlock.Heading -> {
                         Spacer(Modifier.height(4.dp))
