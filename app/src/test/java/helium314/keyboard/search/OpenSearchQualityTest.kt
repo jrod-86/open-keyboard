@@ -508,4 +508,39 @@ class OpenSearchQualityTest {
         val withExcerpts = OpenSearchAi.buildAnswerSystemPrompt(hasExcerpts = true)
         assertTrue("With-excerpts prompt must include species/topic mismatch guard: $withExcerpts", withExcerpts.contains("species", ignoreCase = true))
     }
+
+    @Test
+    fun isUsefulBrowseTitleFiltersWikiBoilerplateAndForeignSubpages() {
+        assertFalse(ZimReader.isUsefulBrowseTitle("Main Page"))
+        assertFalse(ZimReader.isUsefulBrowseTitle("Welcome to Appropedia"))
+        assertFalse(ZimReader.isUsefulBrowseTitle("Sustainable Development Goal 3"))
+        assertFalse(ZimReader.isUsefulBrowseTitle("Category:Health"))
+        assertFalse(ZimReader.isUsefulBrowseTitle("Portal:Energy"))
+        assertFalse(ZimReader.isUsefulBrowseTitle("Fashion Revolution", "Fashion_Revolution/es"))
+        assertFalse(ZimReader.isUsefulBrowseTitle("百科全书"))
+        assertTrue(ZimReader.isUsefulBrowseTitle("Biosand water filter"))
+        assertTrue(ZimReader.isUsefulBrowseTitle("Rocket stove"))
+        assertTrue(ZimReader.isUsefulBrowseTitle("Composting toilet"))
+        assertTrue(ZimReader.isUsefulBrowseTitle("Tourniquet"))
+    }
+
+    @Test
+    fun sampleArticlesSkipsMainPageAndForeignPagesToReturnUsefulGuides() {
+        val f = buildZim(tempFolder.newFile("browse_mini.zim"), listOf(
+            Spec('C', "Biosand_water_filter", "Biosand water filter", "<html><body><p>Biosand filter details.</p></body></html>"),
+            Spec('C', "Guide/es", "Guide/es", "<html><body><p>Guia de ejemplo.</p></body></html>"),
+            Spec('C', "Main_Page", "Main Page", "<html><body><p>Welcome.</p></body></html>"),
+            Spec('C', "Rocket_stove", "Rocket stove", "<html><body><p>Rocket stove details.</p></body></html>"),
+            Spec('C', "Sustainable_Development_Goal_3", "Sustainable Development Goal 3", "<html><body><p>SDG 3.</p></body></html>"),
+        ))
+        ZimReader.open(f)?.use { r ->
+            val hits = r.sampleArticles(4)
+            val titles = hits.map { it.title }
+            assertTrue("Useful guide must be offered: $titles", titles.contains("Biosand water filter"))
+            assertTrue("Useful guide must be offered: $titles", titles.contains("Rocket stove"))
+            assertFalse("Wiki boilerplate must be filtered: $titles", titles.contains("Main Page"))
+            assertFalse("SDG page must be filtered: $titles", titles.contains("Sustainable Development Goal 3"))
+            assertFalse("Foreign subpage must be filtered: $titles", titles.contains("Guide/es"))
+        }
+    }
 }
