@@ -144,8 +144,10 @@ internal fun ArticleReaderView(
             }
         }
 
-        fun startReadAloud() {
-            player.start(paragraphsToRead) {
+        // R20-2: single read-aloud entry shared by the top button and paragraph taps.
+        fun startReadingFrom(startIndex: Int) {
+            lastCenteredKey.value = null
+            player.start(paragraphsToRead, startIndex) {
                 Toast.makeText(ctx, "Download a voice in Search to read aloud", Toast.LENGTH_LONG).show()
             }
         }
@@ -292,7 +294,7 @@ internal fun ArticleReaderView(
                             if (isSpeaking) {
                                 player.stop()
                             } else {
-                                startReadAloud()
+                                startReadingFrom(0)
                                 scope.launch { listState.animateScrollToItem(0) }
                             }
                         },
@@ -456,6 +458,7 @@ internal fun ArticleReaderView(
                             val ordinal = blockParagraphOrdinal[blockIndex]
                             val isActive = isSpeaking && ordinal == activeParagraphIndex
                             Text(
+                                modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "Read from this paragraph") { ordinal?.let { startReadingFrom(it) } },
                                 text = buildHighlightedParagraph(
                                     text = block.text,
                                     isActiveParagraph = isActive,

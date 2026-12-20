@@ -834,4 +834,15 @@ class OpenSearchQualityTest {
         assertTrue("END_CHUNK with one buffered chunk must start playback", OpenSearchSpeaker.shouldStartPlayback(1, true))
         assertFalse("END_CHUNK with zero buffered chunks must not start playback", OpenSearchSpeaker.shouldStartPlayback(0, true))
     }
+
+    // ---- R20-2: tap-to-jump start index clamping ----
+
+    @Test
+    fun clampStartParagraphIndexBoundsChecked() {
+        assertEquals("In-range zero start must pass through", 0, OpenSearchSpeaker.clampStartParagraphIndex(0, 5))
+        assertEquals("Mid start must pass through unchanged", 3, OpenSearchSpeaker.clampStartParagraphIndex(3, 5))
+        assertEquals("Negative start must clamp to first paragraph", 0, OpenSearchSpeaker.clampStartParagraphIndex(-2, 5))
+        assertEquals("Start beyond last paragraph must clamp to last index", 4, OpenSearchSpeaker.clampStartParagraphIndex(99, 5))
+        assertEquals("Empty article must clamp to zero", 0, OpenSearchSpeaker.clampStartParagraphIndex(3, 0))
+    }
 }
