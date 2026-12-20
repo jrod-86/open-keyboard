@@ -180,11 +180,9 @@ internal fun SearchTabContent(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item(key = "search_bar") {
-                // Search Input Bar + explicit Ask / Search action
+                // Search Input Bar + explicit Ask / Search action (uses LazyColumn horizontal contentPadding)
                 Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
