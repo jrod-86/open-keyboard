@@ -654,6 +654,116 @@ class ZimReader private constructor(
         }
     }
 
+    // ---------------------------------------------------------------------
+    // R17-1: Real A-Z / Random pack browsing for the Search tab explorer.
+    // ---------------------------------------------------------------------
+
+    /**
+     * Returns clean, useful article hits for the alphabetical (A-Z) or Random/Surprise
+     * browse mode. When [letter] != null ('A'..'Z'), binary-searches the title index
+     * table for the letter prefix (trying upper case then lower case), scans forward
+     * skipping non-HTML or boilerplate entries and returns up to [limit] clean hits,
+     * skipping the first [offset] valid matches. Stops when the title no longer starts
+     * with the letter (ignoreCase) or after checking 400 entries. When [letter] == null,
+     * picks evenly spaced stride positions starting at (offset * 17) % titleTableCount,
+     * probing up to 4 entries at each stride for useful titles.
+     */
+    fun browseByLetter(letter: Char?, offset: Int = 0, limit: Int = 20): List<SearchHit> =
+        synchronized(lock) {
+            if (closed || titleTableCount <= 0) return@synchronized emptyList()
+            val cap = limit.coerceIn(1, 200)
+            val out = ArrayList<SearchHit>(cap)
+            val seen = HashSet<Int>()
+            if (letter != null) {
+                var pos = lowerBoundForTitlePrefix(letter.uppercaseChar().toString())
+                val probeTitle = titleEntryAt(pos)?.displayTitle ?: ""
+                if (!probeTitle.startsWith(letter, ignoreCase = true)) {
+                    pos = lowerBoundForTitlePrefix(letter.lowercaseChar().toString())
+                }
+                var checked = 0
+                var valid = 0
+                while (pos < titleTableCount && checked < 400) {
+                    val raw = titleEntryAt(pos) ?: break
+                    val disp = raw.displayTitle.trim()
+                    if (!disp.startsWith(letter, ignoreCase = true)) break
+                    checked++
+                    val resolved = resolveRedirectLocked(raw)
+                    val isClean = resolved != null &&
+                        (resolved.namespace == 'C' || resolved.namespace == 'A') &&
+                        isHtmlMime(resolved.mimeType) &&
+                        isUsefulBrowseTitle(disp, resolved.url) &&
+                        seen.add(resolved.index)
+                    if (isClean) {
+                        if (valid >= offset && out.size < cap) {
+                            out += SearchHit(
+                                moduleFile = file,
+                                moduleName = title,
+                                entryIndex = resolved.index,
+                                title = disp,
+                                url = resolved.url,
+                                namespace = resolved.namespace,
+                                score = 450,
+                            )
+                        }
+                        valid++
+                    }
+                    pos++
+                }
+            } else {
+                val total = titleTableCount.coerceAtLeast(1)
+                val stride = (titleTableCount / (cap * 4)).coerceAtLeast(1)
+                var pos = (offset * 17) % total
+                var probes = 0
+                while (out.size < cap && probes < total && pos < total) {
+                    for (k in 0 until 4) {
+                        if (out.size >= cap) break
+                        val raw = titleEntryAt((pos + k) % total) ?: continue
+                        val disp = raw.displayTitle.trim()
+                        if (disp.isBlank() || disp.startsWith("_")) continue
+                        val resolved = resolveRedirectLocked(raw) ?: continue
+                        if ((resolved.namespace != 'C' && resolved.namespace != 'A') ||
+                            !isHtmlMime(resolved.mimeType) ||
+                            !isUsefulBrowseTitle(disp, resolved.url) ||
+                            !seen.add(resolved.index)
+                        ) continue
+                        out += SearchHit(
+                            moduleFile = file,
+                            moduleName = title,
+                            entryIndex = resolved.index,
+                            title = disp,
+                            url = resolved.url,
+                            namespace = resolved.namespace,
+                            score = 450,
+                        )
+                    }
+                    probes++
+                    pos += stride
+                }
+            }
+            return@synchronized out
+        }
+
+    /** Binary-search lower bound in the title index table for the given title prefix. */
+    private fun lowerBoundForTitlePrefix(prefix: String): Int {
+        var lo = 0
+        var hi = titleTableCount
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            val entryIdx = readTitleIndexLocked(mid)
+            val entry = readEntryLocked(raf, urlPtrPos, articleCount, entryIdx)
+            val t = entry?.displayTitle ?: ""
+            if (compareUtf8(t, prefix) < 0) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    /** Reads the directory entry at title index table position [pos] (null when out of range). */
+    private fun titleEntryAt(pos: Int): DirEntry? {
+        val entryIdx = readTitleIndexLocked(pos)
+        if (entryIdx < 0) return null
+        return readEntryLocked(raf, urlPtrPos, articleCount, entryIdx)
+    }
+
     private fun readBlobLocked(clusterNumber: Int, blobNumber: Int): ByteArray? {
         // Fast path: check cluster cache
         clusterCache[clusterNumber]?.let { cached ->

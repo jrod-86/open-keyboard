@@ -943,4 +943,121 @@ class OpenSearchHardeningTest {
         out.write(titleTable)
         return out.toByteArray()
     }
+    // ---- R17-1: Real A-Z / Random pack browsing + compact smart badge ----
+
+    @Test
+    fun browseByLetterReturnsCleanAlphabeticalArticlesAndSkipsBoilerplate() {
+        val dest = File(tempFolder.newFolder("browsezim"), "browse_test.zim")
+        dest.writeBytes(buildBrowseZimBytes())
+        ZimReader.open(dest).use { reader ->
+            assertNotNull(reader)
+            val hits = reader!!.browseByLetter('A', 0, 10)
+            assertEquals(listOf("Apple pie", "Aspirin"), hits.map { it.title })
+            assertTrue(hits.all { it.namespace == 'C' })
+        }
+    }
+
+    @Test
+    fun smartBadgeFormattingCapsLongPackListsToSingleCompactLine() {
+        val allLabel = "\uD83C\uDFAF Smart: All 15 packs"
+        assertEquals(allLabel, formatSmartRoutedSummary((0 until 15).map { "Pack $it" }, 15))
+        val cappedLabel = "\uD83C\uDFAF Smart: WikiMed, Military Medicine +2 more"
+        assertEquals(cappedLabel, formatSmartRoutedSummary(listOf("WikiMed", "Military Medicine", "Pack C", "Pack D"), 15))
+    }
+
+    // Synthetic ZIM with a title table SORTED BY TITLE so browseByLetter's
+    // binary search over titleTable works. Directory order (ns then URL):
+    // 0 C/Apple_pie, 1 C/Aspirin, 2 C/Biosand_filter, 3 C/Category_Bad,
+    // 4 C/Main_Page, 5 M/Counter, 6 M/Title.
+    private fun buildBrowseZimBytes(): ByteArray {
+        val htmlApple = "<html>Apple pie recipe</html>".toByteArray(Charsets.UTF_8)
+        val htmlAspirin = "<html>Aspirin pain relief</html>".toByteArray(Charsets.UTF_8)
+        val htmlBiosand = "<html>Biosand filter build guide</html>".toByteArray(Charsets.UTF_8)
+        val htmlCategory = "<html>Category page</html>".toByteArray(Charsets.UTF_8)
+        val htmlMain = "<html>Welcome to the test pack</html>".toByteArray(Charsets.UTF_8)
+        val counterBlob = "text/html=1".toByteArray(Charsets.UTF_8)
+        val titleBlob = "Browse Test Pack".toByteArray(Charsets.UTF_8)
+
+        data class EntrySpec(val ns: Char, val url: String, val title: String, val blob: ByteArray)
+
+        val specs = listOf(
+            EntrySpec('C', "Apple_pie", "Apple pie", htmlApple),
+            EntrySpec('C', "Aspirin", "Aspirin", htmlAspirin),
+            EntrySpec('C', "Biosand_filter", "Biosand filter", htmlBiosand),
+            EntrySpec('C', "Category_Bad", "Category:Bad", htmlCategory),
+            EntrySpec('C', "Main_Page", "Main Page", htmlMain),
+            EntrySpec('M', "Counter", "Counter", counterBlob),
+            EntrySpec('M', "Title", "Title", titleBlob),
+        ).sortedWith(compareBy({ it.ns.code }, { it.url }))
+
+        fun encodeUncompressedCluster(payload: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(1) // uncompressed
+            out.write(intToLE(8))
+            out.write(intToLE(8 + payload.size))
+            out.write(payload)
+            return out.toByteArray()
+        }
+
+        val clusters = specs.map { encodeUncompressedCluster(it.blob) }
+
+        val entries = specs.mapIndexed { idx, s ->
+            val urlB = s.url.toByteArray(Charsets.UTF_8)
+            val titleB = s.title.toByteArray(Charsets.UTF_8)
+            val buf = ByteArray(16 + urlB.size + 1 + titleB.size + 1)
+            buf[3] = s.ns.code.toByte()
+            intToLE(idx).forEachIndexed { j, b -> buf[8 + j] = b } // cluster = idx, blob = 0
+            var p = 16
+            urlB.forEach { buf[p++] = it }
+            buf[p++] = 0
+            titleB.forEach { buf[p++] = it }
+            buf
+        }
+
+        val mimeBytes = "text/html\u0000\u0000".toByteArray(Charsets.UTF_8)
+        val mimePos = 80
+        val dirPos = mimePos + mimeBytes.size
+        val dirSize = entries.sumOf { it.size }
+        val urlPtrPos = dirPos + dirSize
+        val clusterPtrPos = urlPtrPos + specs.size * 8
+        val clustersStart = clusterPtrPos + clusters.size * 8
+        val entryOffsets = LongArray(specs.size)
+        var eo = dirPos.toLong()
+        entries.forEachIndexed { i, b -> entryOffsets[i] = eo; eo += b.size }
+        val clusterOffsets = LongArray(specs.size)
+        var co = clustersStart.toLong()
+        clusters.forEachIndexed { i, b -> clusterOffsets[i] = co; co += b.size }
+        val titleTablePos = clustersStart + clusters.sumOf { it.size }
+
+        // Title table sorted BY TITLE: Apple pie(0), Aspirin(1), Biosand filter(2),
+        // Category:Bad(3), Counter(5), Main Page(4), Title(6).
+        val titleOrder = intArrayOf(0, 1, 2, 3, 5, 4, 6)
+        val titleTable = ByteArray(specs.size * 4)
+        var tp = 0
+        for (i in specs.indices) {
+            intToLE(titleOrder[i]).forEachIndexed { j, b -> titleTable[tp + j] = b }
+            tp += 4
+        }
+
+        val out = ByteArrayOutputStream()
+        val hdr = ByteArray(80)
+        intToLE(0x044D495A).forEachIndexed { j, b -> hdr[j] = b }
+        intToLE(6).forEachIndexed { j, b -> hdr[4 + j] = b }
+        intToLE(1).forEachIndexed { j, b -> hdr[6 + j] = b }
+        intToLE(specs.size).forEachIndexed { j, b -> hdr[24 + j] = b }
+        intToLE(clusters.size).forEachIndexed { j, b -> hdr[28 + j] = b }
+        longToLE(urlPtrPos.toLong()).forEachIndexed { j, b -> hdr[32 + j] = b }
+        longToLE(titleTablePos.toLong()).forEachIndexed { j, b -> hdr[40 + j] = b }
+        longToLE(clusterPtrPos.toLong()).forEachIndexed { j, b -> hdr[48 + j] = b }
+        longToLE(mimePos.toLong()).forEachIndexed { j, b -> hdr[56 + j] = b }
+        intToLE(0).forEachIndexed { j, b -> hdr[64 + j] = b }
+        out.write(hdr)
+        out.write(mimeBytes)
+        entries.forEach { out.write(it) }
+        entryOffsets.forEach { out.write(longToLE(it)) }
+        clusterOffsets.forEach { out.write(longToLE(it)) }
+        clusters.forEach { out.write(it) }
+        out.write(titleTable)
+        return out.toByteArray()
+    }
 }

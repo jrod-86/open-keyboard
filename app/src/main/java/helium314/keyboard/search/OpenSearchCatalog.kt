@@ -384,6 +384,55 @@ object OpenSearchCatalog {
         maxTotal = maxTotal,
     )
 
+    /**
+     * R17-1: Browse installed packs by title letter (A-Z) or randomly (letter == null).
+     * Uses the given [filterFiles] when non-empty, otherwise the first 3 installed packs
+     * (sorted by file name) so browsing stays fast. When [letter] != null, results are
+     * combined distinct hits sorted alphabetically; when null they are interleaved
+     * round-robin across packs for variety.
+     */
+    suspend fun browsePacksByLetter(
+        ctx: Context,
+        filterFiles: Set<File> = emptySet(),
+        letter: Char? = null,
+        offset: Int = 0,
+        limit: Int = 20,
+    ): List<ZimReader.SearchHit> = withContext(Dispatchers.IO) {
+        val dir = modulesDir(ctx)
+        val explicit = filterFiles.filter { it.exists() && it.isFile }
+        val files = if (explicit.isNotEmpty()) {
+            explicit
+        } else {
+            dir.listFiles()?.filter { it.isFile && it.name.endsWith(".zim", true) && it.length() > 80 }
+                .orEmpty()
+                .sortedBy { it.name.lowercase() }
+                .take(3)
+        }
+        val hits = ArrayList<ZimReader.SearchHit>()
+        for (f in files) {
+            currentCoroutineContext().ensureActive()
+            val reader = getOrOpenReader(f) ?: continue
+            hits += reader.browseByLetter(letter, offset, limit)
+        }
+        val distinct = hits.distinctBy { "${it.moduleFile.name}_${it.entryIndex}" }
+        if (letter != null) {
+            distinct.sortedBy { it.title.lowercase() }.take(limit)
+        } else {
+            // Interleave (round-robin) across packs so Random mode shows variety.
+            val queues = hits.groupBy { it.moduleFile.name }.values.map { ArrayDeque(it) }
+            val out = ArrayList<ZimReader.SearchHit>(limit)
+            var qi = 0
+            while (out.size < limit && queues.any { it.isNotEmpty() }) {
+                val q = queues[qi % queues.size]
+                qi++
+                if (q.isEmpty()) continue
+                val hit = q.removeFirst()
+                out += hit
+            }
+            out
+        }
+    }
+
     suspend fun deleteModule(file: File): Boolean = withContext(Dispatchers.IO) {
         closeReader(file)
         File(file.path + ".part").delete()
@@ -507,6 +556,15 @@ object OpenSearchCatalog {
         private var pumpJob: Job? = null
         private var activeJob: Job? = null
 
+        /**
+         * R17-1: single-tap cancel fix. [cancelledPackId] is stamped in [cancelActive]
+         * BEFORE the job is cancelled so [runItem] can distinguish a user cancel from a
+         * real network failure and skip the 1.5 s retry + Failed toast. [activePackId]
+         * tracks which queued pack is currently running so cancel can stamp the right id.
+         */
+        @Volatile private var cancelledPackId: String? = null
+        @Volatile private var activePackId: String? = null
+
         /** Add a pack to the queue (deduped against the active download and the queue). */
         fun enqueue(
             ctx: Context,
@@ -525,10 +583,13 @@ object OpenSearchCatalog {
             while (true) {
                 val item = _queuedPacks.value.firstOrNull() ?: return
                 _queuedPacks.value = _queuedPacks.value.filter { it.packId != item.packId }
+                activePackId = item.packId
                 val job = scope.launch { runItem(ctx, item) }
                 activeJob = job
                 job.join()
                 activeJob = null
+                activePackId = null
+                cancelledPackId = null
                 _activeDownload.value = null
             }
         }
@@ -540,10 +601,27 @@ object OpenSearchCatalog {
                     _activeDownload.value = p
                 }
                 if (result.isFailure && result.exceptionOrNull() is IOException) {
+                    // R17-1: single-tap cancel fix — if the user cancelled this pack (or the
+                    // coroutine is no longer active, which cancels via CancellationException),
+                    // do NOT retry after 1.5 s; let the pump advance to the next queued pack.
+                    val wasCancelled = cancelledPackId == item.packId ||
+                        result.exceptionOrNull() is CancellationException
+                    if (wasCancelled || currentCoroutineContext()[Job]?.isActive != true) {
+                        cancelledPackId = null
+                        return
+                    }
                     delay(1_500L)
+                    if (cancelledPackId == item.packId || currentCoroutineContext()[Job]?.isActive != true) {
+                        cancelledPackId = null
+                        return
+                    }
                     result = downloadPack(ctx, item.packId, item.title, url, item.localFileName) { p ->
                         _activeDownload.value = p
                     }
+                }
+                if (result.exceptionOrNull() is CancellationException || cancelledPackId == item.packId) {
+                    cancelledPackId = null
+                    return
                 }
                 val ex = result.exceptionOrNull()
                 _lastEvent.value = if (ex == null) {
@@ -553,6 +631,11 @@ object OpenSearchCatalog {
                 }
             } catch (t: Throwable) {
                 if (currentCoroutineContext()[Job]?.isActive == false) throw t
+                if (cancelledPackId == item.packId || t is CancellationException) {
+                    // R17-1: single-tap cancel fix — user tapped Cancel; no Failed toast.
+                    cancelledPackId = null
+                    return
+                }
                 _lastEvent.value = DownloadEvent.Failed(
                     item.packId, item.title, t.message?.takeIf { it.isNotBlank() } ?: "Download failed",
                 )
@@ -561,6 +644,7 @@ object OpenSearchCatalog {
 
         /** Cancel only the current pack; the pump then advances to the next queued pack. */
         fun cancelActive() {
+            cancelledPackId = activePackId
             activeJob?.cancel()
         }
 

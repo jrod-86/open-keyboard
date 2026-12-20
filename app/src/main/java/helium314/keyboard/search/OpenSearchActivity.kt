@@ -208,6 +208,12 @@ private fun OpenSearchScreen() {
     var searchHits by remember { mutableStateOf<List<ZimReader.SearchHit>>(emptyList()) }
     var recentQueries by remember { mutableStateOf(BrightKbBridge.getRecentQueries(ctx)) }
 
+    // R17-1: A-Z / Random pack browsing state (real offline library explorer)
+    var browseLetter by remember { mutableStateOf<Char?>(null) }
+    var browseOffset by remember { mutableStateOf(0) }
+    var browseHits by remember { mutableStateOf<List<ZimReader.SearchHit>>(emptyList()) }
+    var browseLoading by remember { mutableStateOf(false) }
+
     // Local Qwen AI Smart Search state (test 457: Quick 1.5B & Better 4B via shared WriterService)
     var aiMode by remember { mutableStateOf(OpenSearchAi.getMode(ctx)) }
     var quickReady by remember { mutableStateOf(OpenSearchAi.isModelReady(ctx, OpenSearchAi.AiMode.QUICK)) }
@@ -332,6 +338,28 @@ private fun OpenSearchScreen() {
             searchHits = OpenSearchCatalog.searchAllOffline(ctx = ctx, query = q, filterFiles = filterFiles, maxTotal = 45)
         }
         searching = false
+    }
+
+    // R17-1: Browse the offline library for the A-Z / Random explorer (empty-query state).
+    LaunchedEffect(installedModules, selectedModulePaths, browseLetter, browseOffset) {
+        browseLoading = true
+        try {
+            val filterFiles = if (!useSmartRouting && selectedModulePaths.isNotEmpty()) {
+                selectedModulePaths.map { File(it) }.toSet()
+            } else {
+                emptySet()
+            }
+            val hits = OpenSearchCatalog.browsePacksByLetter(
+                ctx = ctx,
+                filterFiles = filterFiles,
+                letter = browseLetter,
+                offset = browseOffset,
+                limit = 16,
+            )
+            browseHits = if (browseOffset > 0) browseHits + hits else hits
+        } finally {
+            browseLoading = false
+        }
     }
 
     // Surface queued-download results from the process-scoped DownloadManager.
@@ -772,6 +800,16 @@ private fun OpenSearchScreen() {
                     searching = searching,
                     loadingArticle = loadingArticle,
                     searchHits = searchHits,
+                    browseLetter = browseLetter,
+                    browseHits = browseHits,
+                    browseLoading = browseLoading,
+                    onSelectLetter = { letter ->
+                        browseLetter = letter
+                        browseOffset = 0
+                    },
+                    onLoadMoreBrowse = {
+                        browseOffset += 16
+                    },
                     starterTopics = OpenSearchRouter.curatedStarterTopics(installedModules, selectedModulePaths),
                     onPickStarter = { starter ->
                         query = starter.query
