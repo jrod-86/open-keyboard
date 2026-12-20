@@ -2,10 +2,10 @@
 
 - **Last updated:** 2026-12-20 by Gemini 4 Neon (Antigravity)
 - **Brand suite:** **O-Board** (keyboard) + **Open Hub** (built-in mini app store / plugins) + **Open Waves** (music player) + **Open Read** (offline book reader) + **Open Torrent** (BitTorrent search & downloader) + **Open Chat** (offline local AI chat) + **Open Search** (offline knowledge search engine)
-- **Active branch:** `main` (local commits through Round 17; `jrod-86/open-keyboard` Pre-Releases up to `test-478`)
-- **Latest APK:** **test 478** (GitHub Pre-Release `test-478` → `OBoard-test478.apk`, signed with shared `app/debug.keystore`)
-- **Next build number:** **test 479**
-- **Unit test suite:** **64 classes, 870 total tests** (`861` passing, `0` failures, `9` pre-existing skipped; **18/18** chunks PASS — **10/10 apps** audited, hardened & tested!)
+- **Active branch:** `main` (local commits through Round 18; `jrod-86/open-keyboard` Pre-Releases up to `test-479`)
+- **Latest APK:** **test 479** (GitHub Pre-Release `test-479` → `OBoard-test479.apk`, signed with shared `app/debug.keystore`)
+- **Next build number:** **test 480**
+- **Unit test suite:** **64 classes, 874 total tests** (`865` passing, `0` failures, `9` pre-existing skipped; **18/18** chunks PASS — **10/10 apps** audited, hardened & tested!)
 
 ## Confirmed Working on S24 (through Test 471, 17 Dec 2026)
 - ✅ Full 9-app security & hardening pass (Rounds 1–5): cleartext HTTP off app-wide, Android cloud auto-backup off, `MusicService` caller check, `OpenWavesIconWidget` in `:music`, `AiWriterActivity` in `:chat` + live IC delivery + Undo, NVIDIA Nemotron licence notice & SHA-256 verification, zip-slip / streaming caps across all apps, incognito/password privacy guards.
@@ -16,8 +16,7 @@
 - ✅ Earlier S24-confirmed features (Tests 332–462): Open Waves playback/stems/Sing mode/DJ/Smart Playlists/EQ/Radio/Podcasts, Open Read (PDF/EPUB/Clean Up Book/Audiobooks), Open Torrent, Open Chat, Open Search, O-Board + Open Hub rebrand.
 
 ## Outstanding / Next
-- [ ] **S24 verification of Test 478 (Open Search Round 17 Upgrade):** Full-screen scrolling, categorized Pack Dropdown, compact 1-line `Smart: …` badge, real A–Z + `🎲 Random` + `Load more` Pack Explorer, single-tap Download Cancel, native Read-Aloud crash fix + real `AudioTrack.playbackHeadPosition` 25 ms word sync, dark-mode `🔊` settings contrast, clean Reader 2-row header, and `🌐 Translate` `⏹ Stop` button.
-- [ ] **60-second simultaneous dual-GPU `--ple-io ram` benchmark** on RTX 3090 (`8096`) + RTX A4500 (`8094`) before locking `--ple-io ram` into the master indexes.
+- [ ] **S24 verification of Test 479 (Open Search Round 18 Polish):** True 100% full-screen scrolling (header + tabs + search bar all scroll away), mutually exclusive `Smart` / `All` / Custom Pack Dropdown buttons, cleaner A–Z Explorer (no `A242`/`A=Z+N` formula noise), consistent blue `UiKit.ACCENT` in `🔊` settings, gapless look-ahead short-chunk Read Aloud (zero pauses + dead-on word sync), and single `⏹ Stop` button during `🌐 Translate`.
 - [ ] **S24 verification of Test 472 (Open Torrent) & Test 473 (BrightKB Tracker):** Verify Open Torrent VPN/Wi-Fi guards + BrightKB `v0.5.4` module stats.
 - [ ] **Push `main` to GitHub:** When Jarrod gives the word, `git push origin main` to sync Rounds 12–13 commits to `jrod-86/open-keyboard`.
 - [ ] **Local `stickers` branch (`1a29da8`):** Kept separate from app coding so it never collides with the Sticker Pack Pipeline chat (`100-pack-sticker`).
