@@ -178,6 +178,10 @@ object OpenSearchSpeaker {
         return chunks
     }
 
+    /** R20-2: clamp a requested read-aloud start paragraph index into [0, totalParagraphs - 1]. */
+    internal fun clampStartParagraphIndex(requested: Int, totalParagraphs: Int): Int =
+        if (totalParagraphs <= 0) 0 else requested.coerceIn(0, totalParagraphs - 1)
+
     // ---- Process-wide shared playback engine state (R17-2) ----
 
     /** Monotonic session counter. A session owns the engine only while it equals its captured generation. */
@@ -513,7 +517,7 @@ class SearchReadAloudPlayer(ctx: Context) {
 
     internal fun workerThreads(): List<Thread> = listOfNotNull(producer, consumer, syncThread)
 
-    fun start(paragraphs: List<String>, onMissingVoice: () -> Unit) {
+    fun start(paragraphs: List<String>, startIndex: Int = 0, onMissingVoice: () -> Unit) {
         val voice = OpenSearchSpeaker.resolveVoice(appCtx)
         if (voice == null) {
             onMissingVoice()
@@ -522,6 +526,7 @@ class SearchReadAloudPlayer(ctx: Context) {
         stop()
         val clean = paragraphs.map { it.trim() }.filter { it.isNotEmpty() }
         if (clean.isEmpty()) return
+        val safeStart = OpenSearchSpeaker.clampStartParagraphIndex(startIndex, clean.size)
         val speed = OpenSearchSpeaker.getSpeed(appCtx)
         val myGen = OpenSearchSpeaker.nextGeneration()
         sessionGen = myGen
@@ -541,7 +546,7 @@ class SearchReadAloudPlayer(ctx: Context) {
             }, if (isSupertonic) "open-search-tts-supertonic" else "open-search-tts-kokoro-pool").apply { isDaemon = true }
         }
         synthPool = pool
-        val t = Thread({ runProducer(voice, speed, clean, myGen, pending, pool) }, "open-search-tts-synth")
+        val t = Thread({ runProducer(voice, speed, clean, myGen, pending, pool, startIndex = safeStart) }, "open-search-tts-synth")
         t.isDaemon = true
         producer = t
         val u = Thread({ runConsumer(rate, myGen, pending) }, "open-search-tts-play")
@@ -581,6 +586,7 @@ class SearchReadAloudPlayer(ctx: Context) {
     private fun runProducer(
         voice: TtsVoice, speed: Float, clean: List<String>, myGen: Long,
         pending: LinkedBlockingQueue<Future<ReadyChunk?>>, pool: ExecutorService,
+        startIndex: Int = 0,
     ) {
         val gen = OpenSearchSpeaker.generation
         val isSupertonic = voice.engine == TextToSpeechActivity.SUPERTONIC && voice.supertonic != null
@@ -593,7 +599,7 @@ class SearchReadAloudPlayer(ctx: Context) {
         // pool synthesizes chunks in parallel; chunk 0 uses preferFreeSlot to grab an idle slot.
         val seqNum = AtomicInteger(0)
         try {
-            for (pIdx in clean.indices) {
+            for (pIdx in startIndex until clean.size) {
                 if (gen.get() != myGen) break
                 val chunks = OpenSearchSpeaker.splitIntoSpeechChunks(clean[pIdx], MAX_CHUNK_WORDS)
                 for (chunk in chunks) {
