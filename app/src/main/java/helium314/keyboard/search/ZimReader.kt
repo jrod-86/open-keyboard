@@ -691,7 +691,7 @@ class ZimReader private constructor(
                     val isClean = resolved != null &&
                         (resolved.namespace == 'C' || resolved.namespace == 'A') &&
                         isHtmlMime(resolved.mimeType) &&
-                        isUsefulBrowseTitle(disp, resolved.url) &&
+                        isCleanExploreTitle(disp, resolved.url) &&
                         seen.add(resolved.index)
                     if (isClean) {
                         if (valid >= offset && out.size < cap) {
@@ -723,7 +723,7 @@ class ZimReader private constructor(
                         val resolved = resolveRedirectLocked(raw) ?: continue
                         if ((resolved.namespace != 'C' && resolved.namespace != 'A') ||
                             !isHtmlMime(resolved.mimeType) ||
-                            !isUsefulBrowseTitle(disp, resolved.url) ||
+                            !isCleanExploreTitle(disp, resolved.url) ||
                             !seen.add(resolved.index)
                         ) continue
                         out += SearchHit(
@@ -856,6 +856,18 @@ class ZimReader private constructor(
             val foreignMid = listOf("/es/", "/fr/", "/pt/", "/de/", "/zh/", "/ar/", "/ru/")
             if (foreignSuffixes.any { u.endsWith(it) } || foreignMid.any { u.contains(it) }) return false
             if (t.any { it.isLetter() && it.code > 0x024F }) return false
+            return true
+        }
+
+        /** R18-1: stricter filter for the A-Z explore list: also drops formula/equation/code
+         *  noise like "A242", "A = Z + N", "C6H12O6", "B12" while keeping readable topics. */
+        internal fun isCleanExploreTitle(title: String, url: String = ""): Boolean {
+            if (!isUsefulBrowseTitle(title, url)) return false
+            if (title.any { it in "[]=<>{}+\\" }) return false
+            val digits = title.count { it.isDigit() }
+            val letters = title.count { it.isLetter() }
+            if (digits > 0 && letters < 4) return false
+            if (digits > 0 && digits * 2 >= letters) return false
             return true
         }
 

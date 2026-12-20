@@ -1060,4 +1060,34 @@ class OpenSearchHardeningTest {
         out.write(titleTable)
         return out.toByteArray()
     }
+
+    @Test
+    fun isCleanExploreTitleRejectsFormulaAndCodeNoiseWhileKeepingReadableTopics() {
+        // Obvious formula / equation / code noise is rejected.
+        assertFalse(ZimReader.isCleanExploreTitle("A242"))
+        assertFalse(ZimReader.isCleanExploreTitle("A = Z + N"))
+        assertFalse(ZimReader.isCleanExploreTitle("C6H12O6"))
+        assertFalse(ZimReader.isCleanExploreTitle("B12"))
+        // Readable topics survive.
+        assertTrue(ZimReader.isCleanExploreTitle("Acid"))
+        assertTrue(ZimReader.isCleanExploreTitle("Antibiotic"))
+        assertTrue(ZimReader.isCleanExploreTitle("Biosand water filter"))
+        assertTrue(ZimReader.isCleanExploreTitle("Vitamin B12"))
+    }
+
+    @Test
+    fun packDropdownModeStateIsMutuallyExclusive() {
+        assertEquals(
+            PackFilterSelection.SMART,
+            resolvePackFilterSelection(true, emptySet()),
+        )
+        assertEquals(
+            PackFilterSelection.ALL,
+            resolvePackFilterSelection(false, emptySet()),
+        )
+        assertEquals(
+            PackFilterSelection.CUSTOM,
+            resolvePackFilterSelection(false, setOf("/a.zim")),
+        )
+    }
 }
