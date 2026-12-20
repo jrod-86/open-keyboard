@@ -34,9 +34,15 @@ import helium314.keyboard.tts.SupertonicTts
 import helium314.keyboard.tts.TextToSpeechActivity
 import helium314.keyboard.tts.TtsVoice
 import helium314.keyboard.tts.VoicePickerDialog
+import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -188,6 +194,21 @@ object OpenSearchSpeaker {
     internal fun unregisterPlayer(player: SearchReadAloudPlayer) {
         synchronized(engineLock) { livePlayers.remove(player) }
     }
+
+    /**
+     * R19-2: Kokoro gets a 2-thread fixed pool so slot 0 and slot 1 synthesize in
+     * parallel (slot = seqNum % 2) at ~2x speed and stays ahead of playback;
+     * Supertonic 3 keeps a single worker (steps = 8, maxThreads = 4).
+     */
+    internal fun synthesisWorkerCount(isSupertonic: Boolean): Int = if (isSupertonic) 1 else 2
+
+    /**
+     * R19-2 line-center glide helper: positive `scrollOffset` scrolls the item UP in
+     * `LazyListState.animateScrollToItem`, so offsetting by (lineCenterY - viewportCenterY)
+     * lands the spoken line's center exactly at the viewport's vertical center.
+     */
+    internal fun computeReaderLineCenterOffset(viewportHeightPx: Int, lineTopPx: Float, lineBottomPx: Float): Int =
+        ((lineTopPx + lineBottomPx) / 2f - viewportHeightPx / 2f).toInt()
 
     /**
      * Stop every live player, wait (bounded ~4 s total) for any active synthesis
@@ -476,6 +497,7 @@ class SearchReadAloudPlayer(ctx: Context) {
     @Volatile private var consumer: Thread? = null
     @Volatile private var syncThread: Thread? = null
     @Volatile private var syncTrack: AudioTrack? = null
+    @Volatile private var synthPool: ExecutorService? = null
 
     init {
         OpenSearchSpeaker.registerPlayer(this)
@@ -499,8 +521,19 @@ class SearchReadAloudPlayer(ctx: Context) {
         spans.clear()
         val isSupertonic = voice.engine == TextToSpeechActivity.SUPERTONIC && voice.supertonic != null
         val rate = if (isSupertonic) SupertonicTts.RATE else KokoroTts.RATE
-        val pending = LinkedBlockingQueue<ReadyChunk>(QUEUE_CAPACITY)
-        val t = Thread({ runProducer(voice, speed, clean, myGen, pending) }, "open-search-tts-synth")
+        val pending = LinkedBlockingQueue<Future<ReadyChunk?>>(QUEUE_CAPACITY)
+        // R19-2: Kokoro gets a 2-thread fixed pool (slot = seqNum % 2) so chunks k and
+        // k+1 synthesize simultaneously on the two slot locks (~2x throughput);
+        // Supertonic 3 keeps a single worker (steps = 8, maxThreads = 4).
+        val workerCount = OpenSearchSpeaker.synthesisWorkerCount(isSupertonic)
+        val pool = Executors.newFixedThreadPool(workerCount) { r ->
+            Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE) }
+                r.run()
+            }, if (isSupertonic) "open-search-tts-supertonic" else "open-search-tts-kokoro-pool").apply { isDaemon = true }
+        }
+        synthPool = pool
+        val t = Thread({ runProducer(voice, speed, clean, myGen, pending, pool) }, "open-search-tts-synth")
         t.isDaemon = true
         producer = t
         val u = Thread({ runConsumer(rate, myGen, pending) }, "open-search-tts-play")
@@ -521,6 +554,7 @@ class SearchReadAloudPlayer(ctx: Context) {
         runCatching { producer?.interrupt() }
         runCatching { consumer?.interrupt() }
         runCatching { syncThread?.interrupt() }
+        runCatching { synthPool?.shutdownNow() } // R19-2: kill queued/running synth tasks; engines freed only in shutdownAll()
         val t = syncTrack
         syncTrack = null
         runCatching { t?.stop(); t?.release() }
@@ -536,7 +570,10 @@ class SearchReadAloudPlayer(ctx: Context) {
         OpenSearchSpeaker.unregisterPlayer(this)
     }
 
-    private fun runProducer(voice: TtsVoice, speed: Float, clean: List<String>, myGen: Long, pending: LinkedBlockingQueue<ReadyChunk>) {
+    private fun runProducer(
+        voice: TtsVoice, speed: Float, clean: List<String>, myGen: Long,
+        pending: LinkedBlockingQueue<Future<ReadyChunk?>>, pool: ExecutorService,
+    ) {
         val gen = OpenSearchSpeaker.generation
         val isSupertonic = voice.engine == TextToSpeechActivity.SUPERTONIC && voice.supertonic != null
         val knownWords = if (!isSupertonic && voice.kokoro != null) {
@@ -544,6 +581,9 @@ class SearchReadAloudPlayer(ctx: Context) {
         } else {
             emptySet()
         }
+        // R19-2: seqNum alternates the Kokoro slot lock (slot = seqNum % 2) so the 2-thread
+        // pool synthesizes chunks in parallel; chunk 0 uses preferFreeSlot to grab an idle slot.
+        val seqNum = AtomicInteger(0)
         try {
             for (pIdx in clean.indices) {
                 if (gen.get() != myGen) break
@@ -554,48 +594,71 @@ class SearchReadAloudPlayer(ctx: Context) {
                     val wordOffset = chunk.first
                     val speakText = sanitizeForTts(cWords.joinToString(" "))
                     if (speakText.isEmpty()) continue
-                    val samples = if (isSupertonic) {
-                        SupertonicTts.generate(
-                            ctx = appCtx, voice = voice.supertonic!!, text = speakText,
-                            speed = speed, steps = 8, maxThreads = 4,
-                            isCancelled = { gen.get() != myGen },
-                        )
-                    } else {
-                        val prepared = Pronounce.prepare(speakText, knownWords)
-                        KokoroTts.generateAt(
-                            ctx = appCtx, voice = voice.kokoro!!, slot = 0, text = prepared,
-                            speed = speed, maxThreads = 2,
-                            isCancelled = { gen.get() != myGen },
-                        )
-                    }
-                    if (samples.isEmpty()) continue
-                    pending.put(ReadyChunk(pIdx, wordOffset, samples, OpenSearchSpeaker.computeWordWeights(cWords)))
+                    val wordEnds = OpenSearchSpeaker.computeWordWeights(cWords)
+                    val future = pool.submit(Callable<ReadyChunk?> {
+                        try {
+                            if (gen.get() != myGen) {
+                                null
+                            } else {
+                                val samples = if (isSupertonic) {
+                                    SupertonicTts.generate(
+                                        ctx = appCtx, voice = voice.supertonic!!, text = speakText,
+                                        speed = speed, steps = 8, maxThreads = 4,
+                                        isCancelled = { gen.get() != myGen },
+                                    )
+                                } else {
+                                    val seq = seqNum.getAndIncrement()
+                                    val prepared = Pronounce.prepare(speakText, knownWords)
+                                    KokoroTts.generateAt(
+                                        ctx = appCtx, voice = voice.kokoro!!, slot = seq % 2, text = prepared,
+                                        speed = speed, maxThreads = 2,
+                                        isCancelled = { gen.get() != myGen },
+                                        preferFreeSlot = seq == 0,
+                                    )
+                                }
+                                if (samples.isEmpty()) null else ReadyChunk(pIdx, wordOffset, samples, wordEnds)
+                            }
+                        } catch (_: Throwable) {
+                            null // engine errors never crash the app; the consumer skips null chunks
+                        }
+                    })
+                    pending.put(future)
                 }
             }
         } catch (_: Throwable) {
             // Engine errors must never crash the app; the sentinel below still closes the pipe.
         } finally {
             runCatching {
-                if (sessionGen == myGen) pending.put(END_CHUNK) else pending.offer(END_CHUNK)
+                val endFuture = CompletableFuture.completedFuture(END_CHUNK)
+                if (sessionGen == myGen) pending.put(endFuture) else pending.offer(endFuture)
             }
         }
     }
 
-    private fun runConsumer(rate: Int, myGen: Long, pending: LinkedBlockingQueue<ReadyChunk>) {
+    private fun runConsumer(rate: Int, myGen: Long, pending: LinkedBlockingQueue<Future<ReadyChunk?>>) {
         val gen = OpenSearchSpeaker.generation
         var track: AudioTrack? = null
         var totalFrames = 0L
+        // R19-2 pre-buffer cushion: write the first 2 chunks into the 1.5 s ring buffer
+        // BEFORE play() so playback starts with a smooth cushion (zero underruns). If the
+        // article yields only 1 chunk, start playback when END_CHUNK arrives instead.
+        var bufferedChunks = 0
+        var played = false
+        var sawEnd = false
         try {
             while (gen.get() == myGen) {
-                val item = pending.poll(50, TimeUnit.MILLISECONDS) ?: continue
-                if (item === END_CHUNK) break
+                val future = pending.poll(50, TimeUnit.MILLISECONDS) ?: continue
+                val item = future.get()
+                if (item === END_CHUNK) {
+                    sawEnd = true
+                    break
+                }
+                if (item == null) continue // failed or empty chunk - skip without buffering
                 var at = track
                 if (at == null) {
                     at = buildTrack(rate)
                     track = at
                     syncTrack = at
-                    at.play()
-                    startSyncThread(rate, myGen)
                 }
                 val (speechStart, speechEnd) = speechBounds(item.samples)
                 val startFrame = totalFrames
@@ -609,6 +672,17 @@ class SearchReadAloudPlayer(ctx: Context) {
                     wordEnds = item.wordEnds,
                 ))
                 totalFrames += writeAll(at, item.samples, gen, myGen)
+                bufferedChunks++
+                if (!played && bufferedChunks >= 2) {
+                    at.play()
+                    played = true
+                    startSyncThread(rate, myGen)
+                }
+            }
+            if (sawEnd && !played && bufferedChunks >= 1) {
+                track?.play()
+                played = true
+                startSyncThread(rate, myGen)
             }
         } catch (_: Throwable) {
             // Engine errors must never crash the app; the finally below resets UI state.
@@ -666,7 +740,8 @@ class SearchReadAloudPlayer(ctx: Context) {
                 .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                 .build())
-            .setBufferSizeInBytes(maxOf(minBuf, rate * 4))
+            // 1.5 s of float PCM (4 bytes/sample): pre-buffer cushion against underruns (R19-2)
+            .setBufferSizeInBytes(maxOf(minBuf, rate * 6))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
     }
@@ -676,7 +751,7 @@ class SearchReadAloudPlayer(ctx: Context) {
 
         private val END_CHUNK = ReadyChunk(-1, 0, FloatArray(0), FloatArray(0))
 
-        const val QUEUE_CAPACITY = 6
+        const val QUEUE_CAPACITY = 8 // R19-2: ordered Future queue feeding the synth pool
         const val MAX_CHUNK_WORDS = 18
 
         fun sentenceIndexOf(spans: List<ChunkFrameSpan>, para: Int, word: Int): Int {
