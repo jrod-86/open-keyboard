@@ -15,6 +15,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -560,6 +562,14 @@ private fun OpenSearchScreen() {
     // from the article reader (Back) across tab switches.
     val searchListState = rememberLazyListState()
 
+    // R18-1: true 100% full-screen scrolling - collapse the top header + tab bar
+    // while scrolling down on the Search tab; they reappear when back at the top.
+    val hideTopChrome by remember {
+        derivedStateOf {
+            tab == 0 && (searchListState.firstVisibleItemIndex > 0 || searchListState.firstVisibleItemScrollOffset > 48)
+        }
+    }
+
     // Back button closes article reader stack first before exiting app
     // Back button closes article reader stack first before exiting app
     BackHandler(enabled = articleStack.isNotEmpty()) {
@@ -590,6 +600,7 @@ private fun OpenSearchScreen() {
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
+        AnimatedVisibility(visible = !hideTopChrome) {
         // Top Header: Jarrod's transparent borderless OPEN SEARCH logo on top-left (NO box around it!)
         Row(
             modifier = Modifier
@@ -676,6 +687,7 @@ private fun OpenSearchScreen() {
                 onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
             )
         }
+        } // end AnimatedVisibility top chrome (header + tab bar collapse on scroll)
 
         // Global download progress bar (visible on either tab!)
         activeDownload?.let { prog ->
@@ -702,7 +714,9 @@ private fun OpenSearchScreen() {
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        AnimatedVisibility(visible = !hideTopChrome) {
+            Spacer(Modifier.height(10.dp))
+        }
 
         HorizontalPager(
             state = pagerState,

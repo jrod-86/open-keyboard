@@ -3,6 +3,7 @@ package helium314.keyboard.search
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -66,6 +67,16 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
 internal val PACK_CATEGORY_ORDER = listOf("Health & Medical", "Food & Home", "Off-Grid & Outdoors", "Vehicles & Tech", "General Reference")
+
+// R18-1: mutually exclusive Smart / All / Custom pack-filter selection state.
+internal enum class PackFilterSelection { SMART, ALL, CUSTOM }
+
+internal fun resolvePackFilterSelection(useSmartRouting: Boolean, selectedPaths: Set<String>): PackFilterSelection =
+    when {
+        useSmartRouting -> PackFilterSelection.SMART
+        selectedPaths.isEmpty() -> PackFilterSelection.ALL
+        else -> PackFilterSelection.CUSTOM
+    }
 
 internal fun formatSmartRoutedSummary(routedNames: List<String>, totalInstalled: Int): String {
     if (routedNames.isEmpty()) return "\uD83C\uDFAF Smart"
@@ -147,11 +158,30 @@ internal fun SearchTabContent(
 
     val scope = rememberCoroutineScope()
     var packDialogOpen by remember { mutableStateOf(false) }
-    val headerItemCount = 2 + (if (installedModules.size > 1) 1 else 0) + (if (useSmartRouting && smartRoutedTitles.isNotEmpty()) 1 else 0)
+    val headerItemCount = 3 + (if (installedModules.size > 1) 1 else 0) + (if (useSmartRouting && smartRoutedTitles.isNotEmpty()) 1 else 0)
     val onScrollToAiCard: () -> Unit = { scope.launch { listState.animateScrollToItem(headerItemCount) } }
     Column(Modifier.fillMaxSize()) {
-        // Search Input Bar + explicit Ask / Search action
-        Row(
+        if (loadingArticle) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .height(3.dp),
+                color = CrimsonAccent,
+                trackColor = BorderSubtle,
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item(key = "search_bar") {
+                // Search Input Bar + explicit Ask / Search action
+                Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
@@ -217,25 +247,8 @@ internal fun SearchTabContent(
                 }
             }
         }
+            }
 
-        if (loadingArticle) {
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .height(3.dp),
-                color = CrimsonAccent,
-                trackColor = BorderSubtle,
-            )
-            Spacer(Modifier.height(6.dp))
-        }
-
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
             item(key = "mode_selector") {
                 // 3-Way Local Search Mode Selector: Instant | Quick 1.5B | Better 4B
                 Row(
@@ -849,11 +862,48 @@ internal fun SearchTabContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { onSelectSmartRouting(); packDialogOpen = false }) {
-                                Text("🎯 Smart (Auto)")
+                            val packSel = resolvePackFilterSelection(useSmartRouting, selectedModulePaths)
+                            if (packSel == PackFilterSelection.SMART) {
+                                Button(
+                                    onClick = { onSelectSmartRouting(); packDialogOpen = false },
+                                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                                    shape = RoundedCornerShape(14.dp),
+                                ) {
+                                    Text("🎯 Smart (Auto)", color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onSelectSmartRouting(); packDialogOpen = false },
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = CardDark,
+                                        contentColor = InkSecondary,
+                                    ),
+                                    border = BorderStroke(1.dp, BorderSubtle),
+                                    shape = RoundedCornerShape(14.dp),
+                                ) {
+                                    Text("🎯 Smart (Auto)", color = InkSecondary)
+                                }
                             }
-                            Button(onClick = { onSelectAllModules(); packDialogOpen = false }) {
-                                Text("All (${installedModules.size})")
+                            if (packSel == PackFilterSelection.ALL) {
+                                Button(
+                                    onClick = { onSelectAllModules(); packDialogOpen = false },
+                                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                                    shape = RoundedCornerShape(14.dp),
+                                ) {
+                                    Text("All (${installedModules.size})", color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onSelectAllModules(); packDialogOpen = false },
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = CardDark,
+                                        contentColor = InkSecondary,
+                                    ),
+                                    border = BorderStroke(1.dp, BorderSubtle),
+                                    shape = RoundedCornerShape(14.dp),
+                                ) {
+                                    Text("All (${installedModules.size})", color = InkSecondary)
+                                }
                             }
                         }
                         PACK_CATEGORY_ORDER.forEach { category ->
