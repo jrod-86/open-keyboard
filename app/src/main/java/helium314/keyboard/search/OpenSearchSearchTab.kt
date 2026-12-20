@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Checkbox
@@ -44,6 +46,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -60,6 +63,27 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+
+internal val PACK_CATEGORY_ORDER = listOf("Health & Medical", "Food & Home", "Off-Grid & Outdoors", "Vehicles & Tech", "General Reference")
+
+internal fun formatSmartRoutedSummary(routedNames: List<String>, totalInstalled: Int): String {
+    if (routedNames.isEmpty()) return "\uD83C\uDFAF Smart"
+    if (routedNames.size >= totalInstalled) return "\uD83C\uDFAF Smart: All ${totalInstalled} packs"
+    if (routedNames.size <= 2) return "\uD83C\uDFAF Smart: ${routedNames.joinToString(", ")}"
+    return "\uD83C\uDFAF Smart: ${routedNames.take(2).joinToString(", ")} +${routedNames.size - 2} more"
+}
+
+internal fun packCategoryFor(fileName: String, title: String): String {
+    val hay = (fileName + " " + title).lowercase()
+    return when {
+        listOf("wikimed", "military_medicine", "wikivet", "medical", "medicine", "health", "veterinary", "first aid").any { hay.contains(it) } -> "Health & Medical"
+        listOf("cooking", "home_improvement", "woodworking", "food", "recipes", "cook").any { hay.contains(it) } -> "Food & Home"
+        listOf("appropedia", "outdoors", "cd3wd", "gardening", "sustainable", "off-grid", "offgrid").any { hay.contains(it) } -> "Off-Grid & Outdoors"
+        listOf("mechanics", "chemistry", "vehicles", "tech", "electronics").any { hay.contains(it) } -> "Vehicles & Tech"
+        else -> "General Reference"
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -108,6 +132,11 @@ internal fun SearchTabContent(
     onGoToModules: () -> Unit,
     onQuickDownloadFeatured: (OpenSearchCatalog.FeaturedPack) -> Unit,
     onRemoveRecentQueries: (Set<String>) -> Unit = {},
+    browseLetter: Char? = null,
+    browseHits: List<ZimReader.SearchHit> = emptyList(),
+    browseLoading: Boolean = false,
+    onSelectLetter: (Char?) -> Unit = {},
+    onLoadMoreBrowse: () -> Unit = {},
 ) {
     var recentExpanded by rememberSaveable { mutableStateOf(true) }
     var selectingRecent by remember { mutableStateOf(false) }
@@ -116,6 +145,10 @@ internal fun SearchTabContent(
     val moreHits = searchHits.drop(topHits.size)
     var moreExpanded by remember(topHits.size >= 3) { mutableStateOf(topHits.size < 3) }
 
+    val scope = rememberCoroutineScope()
+    var packDialogOpen by remember { mutableStateOf(false) }
+    val headerItemCount = 2 + (if (installedModules.size > 1) 1 else 0) + (if (useSmartRouting && smartRoutedTitles.isNotEmpty()) 1 else 0)
+    val onScrollToAiCard: () -> Unit = { scope.launch { listState.animateScrollToItem(headerItemCount) } }
     Column(Modifier.fillMaxSize()) {
         // Search Input Bar + explicit Ask / Search action
         Row(
@@ -185,134 +218,6 @@ internal fun SearchTabContent(
             }
         }
 
-        // 3-Way Local Search Mode Selector: ⚡ Instant | ✨ Quick 1.5B | 🧠 Better 4B
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OpenSearchAi.AiMode.entries.forEach { mode ->
-                val selected = aiMode == mode
-                val ready = when (mode) {
-                    OpenSearchAi.AiMode.INSTANT -> true
-                    OpenSearchAi.AiMode.QUICK -> quickReady
-                    OpenSearchAi.AiMode.BETTER -> betterReady
-                }
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(if (selected) CrimsonAccent.copy(alpha = 0.22f) else CardDark)
-                        .border(
-                            width = 1.dp,
-                            color = if (selected) CrimsonAccent else BorderSubtle,
-                            shape = RoundedCornerShape(11.dp),
-                        )
-                        .clickable { onSelectAiMode(mode) }
-                        .padding(horizontal = 6.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (mode != OpenSearchAi.AiMode.INSTANT) {
-                        Box(
-                            Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(if (ready) GreenReady else InkDim),
-                        )
-                        Spacer(Modifier.width(5.dp))
-                    }
-                    Text(
-                        text = mode.chipLabel,
-                        color = if (selected) InkPrimary else InkSecondary,
-                        fontSize = 11.5.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-
-        // Battery usage + plain-English explainer for the selected search mode
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(CardDark)
-                .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "${aiMode.fullLabel} · ${aiMode.batteryLabel}",
-                    color = if (aiMode == OpenSearchAi.AiMode.INSTANT) GreenReady else CrimsonSoft,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = aiMode.modeDescription,
-                    color = InkSecondary,
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                )
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-
-        // Module filter pills: Smart auto-routing, All, or any multi-pack subset
-        if (installedModules.size > 1) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChipPill(
-                    label = "🎯 Smart",
-                    selected = useSmartRouting,
-                    onClick = { onSelectSmartRouting() },
-                )
-                FilterChipPill(
-                    label = "All (${installedModules.size})",
-                    selected = !useSmartRouting && selectedModulePaths.isEmpty(),
-                    onClick = { onSelectAllModules() },
-                )
-                installedModules.forEach { mod ->
-                    FilterChipPill(
-                        label = mod.title,
-                        selected = mod.file.absolutePath in selectedModulePaths,
-                        onClick = { onToggleModulePath(mod.file.absolutePath) },
-                    )
-                }
-            }
-        }
-        if (useSmartRouting && smartRoutedTitles.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .padding(bottom = 6.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(BgDark)
-                        .border(1.dp, BorderSubtle, RoundedCornerShape(50))
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        "Smart routed: ${smartRoutedTitles.joinToString(", ")}",
-                        color = InkDim,
-                        fontSize = 11.sp,
-                    )
-                }
-            }
-        }
-
         if (loadingArticle) {
             LinearProgressIndicator(
                 modifier = Modifier
@@ -331,6 +236,130 @@ internal fun SearchTabContent(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            item(key = "mode_selector") {
+                // 3-Way Local Search Mode Selector: Instant | Quick 1.5B | Better 4B
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OpenSearchAi.AiMode.entries.forEach { mode ->
+                        val selected = aiMode == mode
+                        val ready = when (mode) {
+                            OpenSearchAi.AiMode.INSTANT -> true
+                            OpenSearchAi.AiMode.QUICK -> quickReady
+                            OpenSearchAi.AiMode.BETTER -> betterReady
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(if (selected) CrimsonAccent.copy(alpha = 0.22f) else CardDark)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (selected) CrimsonAccent else BorderSubtle,
+                                    shape = RoundedCornerShape(11.dp),
+                                )
+                                .clickable { onSelectAiMode(mode) }
+                                .padding(horizontal = 6.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (mode != OpenSearchAi.AiMode.INSTANT) {
+                                Box(
+                                    Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (ready) GreenReady else InkDim),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                            }
+                            Text(
+                                text = mode.chipLabel,
+                                color = if (selected) InkPrimary else InkSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+            item(key = "mode_explainer") {
+                // Battery usage + plain-English explainer for the selected search mode
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(CardDark)
+                        .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "${aiMode.fullLabel} · ${aiMode.batteryLabel}",
+                            color = if (aiMode == OpenSearchAi.AiMode.INSTANT) GreenReady else CrimsonSoft,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = aiMode.modeDescription,
+                            color = InkSecondary,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                }
+            }
+            if (installedModules.size > 1) {
+                // Categorized pack filter dropdown — replaces the sideways 15-pack chip scroll
+                item(key = "pack_dropdown") {
+                    val dropdownLabel = when {
+                        useSmartRouting -> "🎯 Packs: Smart (Auto) ▾"
+                        selectedModulePaths.isEmpty() -> "📚 Packs: All (${installedModules.size}) ▾"
+                        selectedModulePaths.size == 1 -> "📚 Pack: ${installedModules.firstOrNull { it.file.absolutePath in selectedModulePaths }?.title ?: "1 selected"} ▾"
+                        else -> "📚 Packs: ${selectedModulePaths.size} selected ▾"
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CardDark)
+                            .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                            .clickable { packDialogOpen = true }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                    ) {
+                        Text(
+                            text = dropdownLabel,
+                            color = InkPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            if (useSmartRouting && smartRoutedTitles.isNotEmpty()) {
+                // Compact one-line smart-routing badge
+                item(key = "smart_badge") {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(BgDark)
+                            .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            formatSmartRoutedSummary(smartRoutedTitles, installedModules.size),
+                            color = InkDim,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
             // Local Qwen AI Smart Search card (when Quick 1.5B or Better 4B is selected)
             if (aiMode != OpenSearchAi.AiMode.INSTANT) {
                 val selectedReady = if (aiMode == OpenSearchAi.AiMode.QUICK) quickReady else betterReady
@@ -380,6 +409,7 @@ internal fun SearchTabContent(
                             onOpenSource = onOpenHit,
                             onSendToOpenRead = onSendAiToOpenRead,
                             onCopy = onCopyAiAnswer,
+                            onScrollToAiCard = onScrollToAiCard,
                         )
                     }
                 }
@@ -612,35 +642,112 @@ internal fun SearchTabContent(
                     }
                 }
 
-                // Curated starter topics from installed packs (hand-picked 1-tap searches)
+                // Real A-Z / Random browse of the installed offline packs (empty-query state)
                 if (starterTopics.isNotEmpty()) {
-                    item(key = "explore_header") {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Explore your offline library",
-                            color = InkSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    items(starterTopics, key = { "starter_${it.packFileName}_${it.label}" }) { starter ->
-                        Column(
+                    item(key = "starter_chips") {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(CardDark)
-                                .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
-                                .clickable { onPickStarter(starter) }
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            starterTopics.forEach { starter ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(CardDark)
+                                        .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                                        .clickable { onPickStarter(starter) }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        starter.label,
+                                        color = InkPrimary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                item(key = "explore_header") {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Explore your offline library",
+                        color = InkSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                item(key = "az_bar") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val randomSelected = browseLetter == null
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(if (randomSelected) CrimsonAccent else CardDark)
+                                .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                                .clickable { onSelectLetter(null) }
+                                .padding(horizontal = 11.dp, vertical = 6.dp)
                         ) {
                             Text(
-                                starter.label,
-                                color = InkPrimary,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Medium,
+                                "🎲 Random",
+                                color = if (randomSelected) Color.White else InkPrimary,
+                                fontSize = 12.sp,
+                                maxLines = 1
                             )
-                            Spacer(Modifier.height(2.dp))
-                            Text(starter.packTitle, color = InkDim, fontSize = 11.sp)
+                        }
+                        ('A'..'Z').forEach { ch ->
+                            val letterSelected = browseLetter != null && browseLetter.equals(ch, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (letterSelected) CrimsonAccent else CardDark)
+                                    .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                                    .clickable { onSelectLetter(ch) }
+                                    .padding(horizontal = 9.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    ch.toString(),
+                                    color = if (letterSelected) Color.White else InkPrimary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+                if (browseLoading && browseHits.isEmpty()) {
+                    item {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = CrimsonAccent
+                        )
+                    }
+                }
+                items(browseHits, key = { "browse_${it.moduleFile.name}_${it.entryIndex}" }) { hit ->
+                    SearchHitCard(hit = hit, onClick = { onOpenHit(hit) })
+                }
+                if (browseHits.isNotEmpty()) {
+                    item(key = "browse_load_more") {
+                        OutlinedButton(
+                            onClick = onLoadMoreBrowse,
+                            modifier = Modifier.fillMaxWidth(),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                if (browseLoading) "Loading…" else "Load more →",
+                                color = InkPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
                 }
@@ -727,6 +834,50 @@ internal fun SearchTabContent(
                 }
             }
         }
+        if (packDialogOpen) {
+            AlertDialog(
+                onDismissRequest = { packDialogOpen = false },
+                confirmButton = {
+                    TextButton(onClick = { packDialogOpen = false }) {
+                        Text("Done", color = CrimsonAccent, fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                containerColor = CardElevated,
+                text = {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { onSelectSmartRouting(); packDialogOpen = false }) {
+                                Text("🎯 Smart (Auto)")
+                            }
+                            Button(onClick = { onSelectAllModules(); packDialogOpen = false }) {
+                                Text("All (${installedModules.size})")
+                            }
+                        }
+                        PACK_CATEGORY_ORDER.forEach { category ->
+                            val packsInCategory = installedModules.filter { packCategoryFor(it.file.name, it.title) == category }
+                            if (packsInCategory.isEmpty()) return@forEach
+                            Text(category, color = InkSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            packsInCategory.forEach { mod ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = mod.file.absolutePath in selectedModulePaths,
+                                        onCheckedChange = { onToggleModulePath(mod.file.absolutePath) }
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Column {
+                                        Text(mod.title, color = InkPrimary, fontSize = 13.sp)
+                                        Text("${mod.articleCount} articles", color = InkDim, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -746,6 +897,7 @@ private fun AiOfflineAnswerCard(
     onOpenSource: (ZimReader.SearchHit) -> Unit,
     onSendToOpenRead: (String, String) -> Unit,
     onCopy: (String, String) -> Unit,
+    onScrollToAiCard: () -> Unit,
 ) {
     val activeBody = streamText.ifBlank { result?.answerText.orEmpty() }
     val activeSources = result?.sources.orEmpty()
@@ -917,6 +1069,7 @@ private fun AiOfflineAnswerCard(
                             if (isSpeaking) {
                                 player.stop()
                             } else {
+                                onScrollToAiCard()
                                 player.start(speechParagraphs) {
                                     Toast.makeText(ctx, "Download a Supertonic 3 or Kokoro voice in 🔊 settings first", Toast.LENGTH_LONG).show()
                                 }
