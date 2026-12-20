@@ -3,6 +3,7 @@ package helium314.keyboard.search
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import helium314.keyboard.media.UiKit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -782,5 +783,30 @@ class OpenSearchQualityTest {
         assertFalse("A player created after releases must still start idle", third.isSpeaking.value)
         assertEquals("A player created after releases must start at paragraph -1", -1, third.activeParagraphIndex.value)
         third.release()
+    }
+
+    @Test
+    fun splitIntoSpeechChunksSplitsLongParagraphsWithExactWordOffsets() {
+        val text = "The satellite was launched at dawn. Its solar panels unfolded cleanly within minutes. Ground teams confirmed the first signal without any delays at all. Engineers monitored the telemetry stream through the long night. Every reading matched the predictions exactly. The orbit settled by morning light."
+        val words = text.split(" ")
+        assertEquals("Test paragraph must contain exactly 45 words", 45, words.size)
+        val chunks = OpenSearchSpeaker.splitIntoSpeechChunks(text, maxWords = 18)
+        assertTrue("Splitting must produce at least one chunk", chunks.isNotEmpty())
+        var expectedOffset = 0
+        val rebuilt = ArrayList<String>()
+        for ((index, chunk) in chunks.withIndex()) {
+            val (offset, chunkWords) = chunk
+            assertEquals("Chunk $index start offset must equal the accumulated previous chunk sizes", expectedOffset, offset)
+            assertTrue("Chunk $index must have between 1 and 18 words", chunkWords.size in 1..18)
+            expectedOffset += chunkWords.size
+            rebuilt.addAll(chunkWords)
+        }
+        assertEquals("Concatenating all chunks must reproduce exactly 45 words", 45, rebuilt.size)
+        assertEquals("Concatenated chunks must match the original paragraph word for word", words, rebuilt)
+    }
+
+    @Test
+    fun settingsHighlightUsesConsistentUiKitAccent() {
+        assertEquals("Settings sheet accent must be the shared UiKit.ACCENT", UiKit.ACCENT, OpenSearchSpeaker.SETTINGS_ACCENT_COLOR)
     }
 }

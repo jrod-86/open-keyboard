@@ -34,8 +34,8 @@ import helium314.keyboard.tts.SupertonicTts
 import helium314.keyboard.tts.TextToSpeechActivity
 import helium314.keyboard.tts.TtsVoice
 import helium314.keyboard.tts.VoicePickerDialog
-import helium314.keyboard.tts.endsAtSentenceBoundary
-import helium314.keyboard.tts.splitReaderSentenceChunks
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -86,6 +86,11 @@ object OpenSearchSpeaker {
     private const val KEY_HIGHLIGHT_MODE = "reader_highlight_mode"
     private const val KEY_KEEP_CENTERED = "reader_keep_centered"
 
+    /** Single blue accent for the whole Read Aloud settings sheet — the same
+     *  UiKit.ACCENT used by VoicePickerDialog and the speed slider, so every
+     *  control in the sheet shares one consistent accent. */
+    internal val SETTINGS_ACCENT_COLOR: Int get() = UiKit.ACCENT
+
     private fun prefs(ctx: Context) =
         ctx.applicationContext.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
 
@@ -128,6 +133,45 @@ object OpenSearchSpeaker {
         return voices.firstOrNull { it.id == savedId } ?: voices.first()
     }
 
+    /**
+     * Split a paragraph into short speech chunks for the look-ahead TTS pipeline.
+     * Pure function: splits the text on whitespace, then cuts the word list into
+     * chunks of at most [maxWords] words. Once a chunk holds at least 8 words it
+     * prefers to end at a sentence boundary (. ! ? or ellipsis); if none is
+     * available it falls back to a clause boundary (; or ,); otherwise the chunk
+     * ends at the hard cap. Returns (startWordOffsetInParagraph, chunkWords) pairs
+     * so synthesized audio maps back to exact word positions.
+     */
+    internal fun splitIntoSpeechChunks(text: String, maxWords: Int = 18): List<Pair<Int, List<String>>> {
+        val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return emptyList()
+        val cap = maxWords.coerceAtLeast(1)
+        val chunks = ArrayList<Pair<Int, List<String>>>()
+        var start = 0
+        while (start < words.size) {
+            val hardLimit = minOf(start + cap, words.size)
+            var sentenceEnd = -1
+            var clauseEnd = -1
+            for (i in start until hardLimit) {
+                if (i - start + 1 < 8) continue
+                val lastChar = words[i].last()
+                if (lastChar == '.' || lastChar == '!' || lastChar == '?' || lastChar == '\u2026') {
+                    sentenceEnd = i
+                } else if (lastChar == ';' || lastChar == ',') {
+                    clauseEnd = i
+                }
+            }
+            val end = when {
+                sentenceEnd >= 0 -> sentenceEnd
+                clauseEnd >= 0 -> clauseEnd
+                else -> hardLimit - 1
+            }
+            chunks.add(start to words.subList(start, end + 1))
+            start = end + 1
+        }
+        return chunks
+    }
+
     // ---- Process-wide shared playback engine state (R17-2) ----
 
     /** Monotonic session counter. A session owns the engine only while it equals its captured generation. */
@@ -158,7 +202,11 @@ object OpenSearchSpeaker {
         for (p in snapshot) {
             val remaining = deadline - System.currentTimeMillis()
             if (remaining <= 0) break
-            runCatching { p.workerThread()?.join(remaining) }
+            for (t in p.workerThreads()) {
+                val rem = deadline - System.currentTimeMillis()
+                if (rem <= 0) break
+                runCatching { t.join(rem) }
+            }
         }
         runCatching { SupertonicTts.release() }
         runCatching { KokoroTts.release() }
@@ -227,7 +275,7 @@ object OpenSearchSpeaker {
         val night = UiKit.night(activity)
         val textColor = if (night) AColor.WHITE else AColor.BLACK
         val dimColor = if (night) 0xFF9EA3AA.toInt() else 0xFF6B7078.toInt()
-        val selectedBg = 0xFFE53935.toInt()
+        val selectedBg = SETTINGS_ACCENT_COLOR
         val selectedText = AColor.WHITE
 
         val dialog = Dialog(activity)
@@ -376,7 +424,7 @@ object OpenSearchSpeaker {
         val keepSwitch = Switch(activity).apply {
             isChecked = isKeepCentered(activity)
             thumbTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(selectedBg, 0xFF6B7078.toInt()))
-            trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(0x66E53935, 0xFF3A3F4B.toInt()))
+            trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf((SETTINGS_ACCENT_COLOR and 0x00FFFFFF) or 0x66000000, 0xFF3A3F4B.toInt()))
             setOnCheckedChangeListener { _, on ->
                 setKeepCentered(activity, on)
                 onChanged()
@@ -424,14 +472,16 @@ class SearchReadAloudPlayer(ctx: Context) {
 
     private val spans = CopyOnWriteArrayList<ChunkFrameSpan>()
     @Volatile private var sessionGen: Long? = null
-    @Volatile private var worker: Thread? = null
+    @Volatile private var producer: Thread? = null
+    @Volatile private var consumer: Thread? = null
+    @Volatile private var syncThread: Thread? = null
     @Volatile private var syncTrack: AudioTrack? = null
 
     init {
         OpenSearchSpeaker.registerPlayer(this)
     }
 
-    internal fun workerThread(): Thread? = worker
+    internal fun workerThreads(): List<Thread> = listOfNotNull(producer, consumer, syncThread)
 
     fun start(paragraphs: List<String>, onMissingVoice: () -> Unit) {
         val voice = OpenSearchSpeaker.resolveVoice(appCtx)
@@ -446,9 +496,17 @@ class SearchReadAloudPlayer(ctx: Context) {
         val myGen = OpenSearchSpeaker.nextGeneration()
         sessionGen = myGen
         _isSpeaking.value = true
-        val t = Thread({ runSession(voice, speed, clean, myGen) }, "open-search-reader-synth")
+        spans.clear()
+        val isSupertonic = voice.engine == TextToSpeechActivity.SUPERTONIC && voice.supertonic != null
+        val rate = if (isSupertonic) SupertonicTts.RATE else KokoroTts.RATE
+        val pending = LinkedBlockingQueue<ReadyChunk>(QUEUE_CAPACITY)
+        val t = Thread({ runProducer(voice, speed, clean, myGen, pending) }, "open-search-tts-synth")
         t.isDaemon = true
-        worker = t
+        producer = t
+        val u = Thread({ runConsumer(rate, myGen, pending) }, "open-search-tts-play")
+        u.isDaemon = true
+        consumer = u
+        u.start()
         t.start()
     }
 
@@ -460,6 +518,9 @@ class SearchReadAloudPlayer(ctx: Context) {
             OpenSearchSpeaker.generation.incrementAndGet()
         }
         sessionGen = null
+        runCatching { producer?.interrupt() }
+        runCatching { consumer?.interrupt() }
+        runCatching { syncThread?.interrupt() }
         val t = syncTrack
         syncTrack = null
         runCatching { t?.stop(); t?.release() }
@@ -475,34 +536,24 @@ class SearchReadAloudPlayer(ctx: Context) {
         OpenSearchSpeaker.unregisterPlayer(this)
     }
 
-    private fun runSession(voice: TtsVoice, speed: Float, clean: List<String>, myGen: Long) {
+    private fun runProducer(voice: TtsVoice, speed: Float, clean: List<String>, myGen: Long, pending: LinkedBlockingQueue<ReadyChunk>) {
         val gen = OpenSearchSpeaker.generation
         val isSupertonic = voice.engine == TextToSpeechActivity.SUPERTONIC && voice.supertonic != null
-        val rate = if (isSupertonic) SupertonicTts.RATE else KokoroTts.RATE
         val knownWords = if (!isSupertonic && voice.kokoro != null) {
             runCatching { KokoroTts.knownWords(appCtx, voice.kokoro) }.getOrDefault(emptySet())
         } else {
             emptySet()
         }
-        spans.clear()
-        var track: AudioTrack? = null
-        var totalFrames = 0L
         try {
             for (pIdx in clean.indices) {
                 if (gen.get() != myGen) break
-                val text = clean[pIdx]
-                val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                if (words.isEmpty()) continue
-                val chunks = splitReaderSentenceChunks(words, fastFirstChunk = pIdx == 0)
-                val isLastPara = pIdx == clean.lastIndex
+                val chunks = OpenSearchSpeaker.splitIntoSpeechChunks(clean[pIdx], MAX_CHUNK_WORDS)
                 for (chunk in chunks) {
                     if (gen.get() != myGen) break
                     val cWords = chunk.second
                     val wordOffset = chunk.first
-                    val joined = cWords.joinToString(" ")
-                    val speakText = sanitizeForTts(joined)
+                    val speakText = sanitizeForTts(cWords.joinToString(" "))
                     if (speakText.isEmpty()) continue
-                    val endsSentence = endsAtSentenceBoundary(joined)
                     val samples = if (isSupertonic) {
                         SupertonicTts.generate(
                             ctx = appCtx, voice = voice.supertonic!!, text = speakText,
@@ -518,33 +569,44 @@ class SearchReadAloudPlayer(ctx: Context) {
                         )
                     }
                     if (samples.isEmpty()) continue
-                    var at = track
-                    if (at == null) {
-                        at = buildTrack(rate)
-                        track = at
-                        syncTrack = at
-                        at.play()
-                        startSyncThread(rate, myGen)
-                    }
-                    val (speechStart, speechEnd) = speechBounds(samples)
-                    val startFrame = totalFrames
-                    totalFrames += writeAll(at, samples, gen, myGen)
-                    val silenceFrames = when {
-                        endsSentence && !isLastPara -> (rate * 0.28f).toInt()
-                        endsSentence -> (rate * 0.09f).toInt()
-                        else -> 0
-                    }
-                    totalFrames += writeSilence(at, silenceFrames, gen, myGen)
-                    spans.add(ChunkFrameSpan(
-                        paraIndex = pIdx,
-                        wordOffset = wordOffset,
-                        startFrame = startFrame,
-                        endFrame = startFrame + samples.size + silenceFrames,
-                        speechStart = speechStart,
-                        speechEnd = speechEnd,
-                        wordEnds = OpenSearchSpeaker.computeWordWeights(cWords),
-                    ))
+                    pending.put(ReadyChunk(pIdx, wordOffset, samples, OpenSearchSpeaker.computeWordWeights(cWords)))
                 }
+            }
+        } catch (_: Throwable) {
+            // Engine errors must never crash the app; the sentinel below still closes the pipe.
+        } finally {
+            runCatching { pending.put(END_CHUNK) }
+        }
+    }
+
+    private fun runConsumer(rate: Int, myGen: Long, pending: LinkedBlockingQueue<ReadyChunk>) {
+        val gen = OpenSearchSpeaker.generation
+        var track: AudioTrack? = null
+        var totalFrames = 0L
+        try {
+            while (gen.get() == myGen) {
+                val item = pending.poll(50, TimeUnit.MILLISECONDS) ?: continue
+                if (item === END_CHUNK) break
+                var at = track
+                if (at == null) {
+                    at = buildTrack(rate)
+                    track = at
+                    syncTrack = at
+                    at.play()
+                    startSyncThread(rate, myGen)
+                }
+                val (speechStart, speechEnd) = speechBounds(item.samples)
+                val startFrame = totalFrames
+                spans.add(ChunkFrameSpan(
+                    paraIndex = item.paraIndex,
+                    wordOffset = item.wordOffset,
+                    startFrame = startFrame,
+                    endFrame = startFrame + item.samples.size,
+                    speechStart = speechStart,
+                    speechEnd = speechEnd,
+                    wordEnds = item.wordEnds,
+                ))
+                totalFrames += writeAll(at, item.samples, gen, myGen)
             }
         } catch (_: Throwable) {
             // Engine errors must never crash the app; the finally below resets UI state.
@@ -585,6 +647,7 @@ class SearchReadAloudPlayer(ctx: Context) {
             }
         }, "open-search-reader-sync")
         t.isDaemon = true
+        syncThread = t
         t.start()
     }
 
@@ -607,6 +670,13 @@ class SearchReadAloudPlayer(ctx: Context) {
     }
 
     private companion object {
+        private class ReadyChunk(val paraIndex: Int, val wordOffset: Int, val samples: FloatArray, val wordEnds: FloatArray)
+
+        private val END_CHUNK = ReadyChunk(-1, 0, FloatArray(0), FloatArray(0))
+
+        const val QUEUE_CAPACITY = 6
+        const val MAX_CHUNK_WORDS = 18
+
         fun sentenceIndexOf(spans: List<ChunkFrameSpan>, para: Int, word: Int): Int {
             // Sentence index = number of chunks on this paragraph before the active one.
             var idx = -1
