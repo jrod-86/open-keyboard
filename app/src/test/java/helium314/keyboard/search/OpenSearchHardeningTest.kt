@@ -1090,4 +1090,12 @@ class OpenSearchHardeningTest {
             resolvePackFilterSelection(false, setOf("/a.zim")),
         )
     }
+
+    @Test
+    fun computeAiLineCenterOffsetCentersSpokenLineInViewport() {
+        // Line centre 820 in a 1000px viewport -> +320 (scroll item up so the line sits dead centre).
+        assertEquals(320, computeAiLineCenterOffset(1000, 800f, 840f))
+        // Line centre 120 in a 1000px viewport -> -380 (push item down so the line sits dead centre).
+        assertEquals(-380, computeAiLineCenterOffset(1000, 100f, 140f))
+    }
 }
