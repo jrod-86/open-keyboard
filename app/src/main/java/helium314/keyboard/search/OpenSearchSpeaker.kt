@@ -4,9 +4,13 @@ package helium314.keyboard.search
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color as AColor
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
@@ -24,17 +28,20 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import helium314.keyboard.media.UiKit
 import helium314.keyboard.tts.ChatSpeaker
+import helium314.keyboard.tts.KokoroTts
+import helium314.keyboard.tts.Pronounce
+import helium314.keyboard.tts.SupertonicTts
+import helium314.keyboard.tts.TextToSpeechActivity
 import helium314.keyboard.tts.TtsVoice
 import helium314.keyboard.tts.VoicePickerDialog
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
+import helium314.keyboard.tts.endsAtSentenceBoundary
+import helium314.keyboard.tts.splitReaderSentenceChunks
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 
 /** How loudly the Open Search reader highlights text while it reads aloud. */
 enum class HighlightMode(val id: String, val label: String) {
@@ -45,8 +52,32 @@ enum class HighlightMode(val id: String, val label: String) {
 }
 
 /**
+ * Frame range + word timeline of one synthesized chunk, mapped against the single
+ * shared [AudioTrack] so the sync thread can turn a hardware playback frame into an
+ * exact (paragraph, word) position. [endFrame] includes the trailing silence gap so
+ * spans are always contiguous.
+ */
+internal data class ChunkFrameSpan(
+    val paraIndex: Int,
+    val wordOffset: Int,
+    val startFrame: Long,
+    val endFrame: Long,
+    val speechStart: Int,
+    val speechEnd: Int,
+    val wordEnds: FloatArray,
+)
+
+/**
  * Saved Read Aloud settings for the Open Search article reader. Shares the
  * `open_search_prefs` file with [OpenSearchAi] but uses its own `reader_*` keys.
+ *
+ * The object also owns the ONE process-wide shared playback engine (R17-2):
+ * [generation] is the master session counter guarded by [engineLock]. Every
+ * [SearchReadAloudPlayer] session captures a generation number; workers and the
+ * 25 ms sync thread watch it and exit the moment `generation.get() != myGen`.
+ * This is what fixes the native SIGSEGV: [SearchReadAloudPlayer.release] only ever
+ * calls `stop()` and NEVER [SupertonicTts.release]/[KokoroTts.release], so the
+ * native ONNX engine can never be freed underneath a live synthesis thread.
  */
 object OpenSearchSpeaker {
     private const val PREF_FILE = "open_search_prefs"
@@ -97,6 +128,97 @@ object OpenSearchSpeaker {
         return voices.firstOrNull { it.id == savedId } ?: voices.first()
     }
 
+    // ---- Process-wide shared playback engine state (R17-2) ----
+
+    /** Monotonic session counter. A session owns the engine only while it equals its captured generation. */
+    internal val generation = AtomicLong(0L)
+    private val engineLock = Any()
+    private val livePlayers = CopyOnWriteArrayList<SearchReadAloudPlayer>()
+
+    internal fun nextGeneration(): Long = generation.incrementAndGet()
+
+    internal fun registerPlayer(player: SearchReadAloudPlayer) {
+        synchronized(engineLock) { livePlayers.add(player) }
+    }
+
+    internal fun unregisterPlayer(player: SearchReadAloudPlayer) {
+        synchronized(engineLock) { livePlayers.remove(player) }
+    }
+
+    /**
+     * Stop every live player, wait (bounded ~4 s total) for any active synthesis
+     * thread to exit, then free the native engines once. Only for
+     * `Activity.onDestroy(isFinishing)` — never from a Composable `onDispose`.
+     */
+    fun shutdownAll() {
+        val snapshot = synchronized(engineLock) { livePlayers.toList() }
+        nextGeneration() // cancel every session so workers/syncers exit via the generation check
+        for (p in snapshot) p.stop()
+        val deadline = System.currentTimeMillis() + 4_000
+        for (p in snapshot) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) break
+            runCatching { p.workerThread()?.join(remaining) }
+        }
+        runCatching { SupertonicTts.release() }
+        runCatching { KokoroTts.release() }
+    }
+
+    /**
+     * BookReaderActivity `wordTimeline` weighting: longer words weigh more, and a
+     * word ending in sentence punctuation gets a 3.5-frame pause, comma-family a
+     * 1.8-frame pause. Returns cumulative fractions in 0f..1f, one per word.
+     */
+    internal fun computeWordWeights(words: List<String>): FloatArray {
+        if (words.isEmpty()) return FloatArray(0)
+        val weights = FloatArray(words.size)
+        var total = 0f
+        for (i in words.indices) {
+            val w = words[i]
+            val letters = w.count { it.isLetterOrDigit() }.coerceAtLeast(1)
+            val pause = when {
+                w.endsWith(".") || w.endsWith("!") || w.endsWith("?") || w.endsWith('\u2026') -> 3.5f
+                w.endsWith(",") || w.endsWith(";") || w.endsWith(":") || w.endsWith('\u201d') -> 1.8f
+                else -> 0f
+            }
+            val wt = letters.toFloat().coerceAtLeast(2.0f) + pause
+            weights[i] = wt
+            total += wt
+        }
+        var acc = 0f
+        for (i in words.indices) {
+            acc += weights[i]
+            weights[i] = acc / total.coerceAtLeast(1f)
+        }
+        return weights
+    }
+
+    /**
+     * Map a hardware playback frame to an exact (paragraph, word) position.
+     * Returns (-1, -1) at frame 0 / before playback starts, otherwise finds the
+     * chunk whose [startFrame, endFrame) contains the frame and walks its word
+     * timeline. A frame past every span resolves to the last span's paragraph.
+     */
+    internal fun resolveFrameToPosition(frame: Long, spans: List<ChunkFrameSpan>): Pair<Int, Int> {
+        if (frame <= 0 || spans.isEmpty()) return -1 to -1
+        var chosen: ChunkFrameSpan? = null
+        for (s in spans) {
+            if (s.startFrame <= frame) chosen = s else break
+        }
+        val span = chosen ?: return -1 to -1
+        if (frame >= span.endFrame) {
+            // Past this chunk (or all chunks): stay on its paragraph at the last word.
+            return span.paraIndex to (span.wordOffset + span.wordEnds.size - 1).coerceAtLeast(span.wordOffset)
+        }
+        if (span.wordEnds.isEmpty()) return span.paraIndex to span.wordOffset
+        val inChunk = frame - span.startFrame
+        val speechLen = (span.speechEnd - span.speechStart).coerceAtLeast(1).toFloat()
+        val frac = ((inChunk - span.speechStart).toFloat() / speechLen).coerceIn(0f, 1f)
+        var wi = 0
+        while (wi < span.wordEnds.lastIndex && frac > span.wordEnds[wi]) wi++
+        return span.paraIndex to (span.wordOffset + wi)
+    }
+
     /**
      * Bottom sheet with the voice picker button, reading speed slider, highlight
      * mode selector and the keep-centered switch for the Open Search reader.
@@ -105,6 +227,8 @@ object OpenSearchSpeaker {
         val night = UiKit.night(activity)
         val textColor = if (night) AColor.WHITE else AColor.BLACK
         val dimColor = if (night) 0xFF9EA3AA.toInt() else 0xFF6B7078.toInt()
+        val selectedBg = 0xFFE53935.toInt()
+        val selectedText = AColor.WHITE
 
         val dialog = Dialog(activity)
         dialog.window?.setBackgroundDrawable(GradientDrawable().apply {
@@ -192,24 +316,49 @@ object OpenSearchSpeaker {
             layoutParams = lp
         }
         column.addView(highlightLabel)
+
+        val unselectedBg = UiKit.cardColor(activity)
+        val borderColor = UiKit.lineColor(activity)
+        fun styleRadioButton(radio: RadioButton, selected: Boolean) {
+            if (selected) {
+                radio.setTextColor(selectedText)
+                radio.setTypeface(Typeface.DEFAULT_BOLD)
+                radio.background = GradientDrawable().apply {
+                    cornerRadius = dp(activity, 10f).toFloat()
+                    setColor(selectedBg)
+                }
+            } else {
+                radio.setTextColor(textColor)
+                radio.setTypeface(Typeface.DEFAULT)
+                radio.background = GradientDrawable().apply {
+                    cornerRadius = dp(activity, 10f).toFloat()
+                    setColor(unselectedBg)
+                    setStroke(dp(activity, 1f), borderColor)
+                }
+            }
+        }
         val radioGroup = RadioGroup(activity)
         HighlightMode.entries.forEach { mode ->
             radioGroup.addView(RadioButton(activity).apply {
                 text = mode.label
                 id = mode.id.hashCode()
-                setTextColor(textColor)
                 isChecked = mode == getHighlightMode(activity)
+                setPadding(dp(activity, 14f), dp(activity, 10f), dp(activity, 14f), dp(activity, 10f))
+                styleRadioButton(this, isChecked)
             })
         }
         radioGroup.setOnCheckedChangeListener { _, checkedId ->
             val mode = HighlightMode.entries.firstOrNull { it.id.hashCode() == checkedId }
                 ?: return@setOnCheckedChangeListener
             setHighlightMode(activity, mode)
+            for (i in 0 until radioGroup.childCount) {
+                styleRadioButton(radioGroup.getChildAt(i) as RadioButton, radioGroup.getChildAt(i).id == checkedId)
+            }
             onChanged()
         }
         column.addView(radioGroup)
 
-        // Keep spoken text centered switch.
+        // Keep spoken text centered switch — explicit tint lists so ON/OFF is unmistakable.
         val keepRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -226,6 +375,8 @@ object OpenSearchSpeaker {
         }
         val keepSwitch = Switch(activity).apply {
             isChecked = isKeepCentered(activity)
+            thumbTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(selectedBg, 0xFF6B7078.toInt()))
+            trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(0x66E53935, 0xFF3A3F4B.toInt()))
             setOnCheckedChangeListener { _, on ->
                 setKeepCentered(activity, on)
                 onChanged()
@@ -247,15 +398,20 @@ object OpenSearchSpeaker {
 }
 
 /**
- * Live read-aloud playback for Open Search articles. Holds a [ChatSpeaker] session plus
- * a lightweight coroutine progress ticker that estimates the active paragraph, sentence
- * and word (~2.6 words/sec, scaled by the reading speed) while the speaker is talking,
- * so the reader UI can highlight and keep the active paragraph centered.
+ * Live read-aloud playback for Open Search articles (R17-2).
+ *
+ * Instead of a wall-clock ~2.6 words/sec timer, each session synthesizes every
+ * chunk with the exact native engines used by Open Read (SupertonicTts.generate /
+ * KokoroTts.generateAt), streams the float PCM into ONE shared AudioTrack, and a
+ * lightweight 25 ms sync thread polls `AudioTrack.playbackHeadPosition` to map the
+ * hardware frame onto the exact (paragraph, word) being spoken.
+ *
+ * The native engines are process-wide shared: this player NEVER frees them.
+ * [release] only stops playback; [OpenSearchSpeaker.shutdownAll] is the single
+ * place that joins synthesis threads and releases the native engines once.
  */
 class SearchReadAloudPlayer(ctx: Context) {
     private val appCtx = ctx.applicationContext
-    private val speaker = ChatSpeaker(appCtx)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -266,9 +422,16 @@ class SearchReadAloudPlayer(ctx: Context) {
     private val _activeSentenceIndex = MutableStateFlow(-1)
     val activeSentenceIndex: StateFlow<Int> = _activeSentenceIndex.asStateFlow()
 
-    private var tickerJob: Job? = null
+    private val spans = CopyOnWriteArrayList<ChunkFrameSpan>()
+    @Volatile private var sessionGen: Long? = null
+    @Volatile private var worker: Thread? = null
+    @Volatile private var syncTrack: AudioTrack? = null
 
-    private class ParagraphPlan(val wordCount: Int, val sentenceWordRanges: List<IntRange>)
+    init {
+        OpenSearchSpeaker.registerPlayer(this)
+    }
+
+    internal fun workerThread(): Thread? = worker
 
     fun start(paragraphs: List<String>, onMissingVoice: () -> Unit) {
         val voice = OpenSearchSpeaker.resolveVoice(appCtx)
@@ -277,80 +440,233 @@ class SearchReadAloudPlayer(ctx: Context) {
             return
         }
         stop()
-        val speed = OpenSearchSpeaker.getSpeed(appCtx)
         val clean = paragraphs.map { it.trim() }.filter { it.isNotEmpty() }
         if (clean.isEmpty()) return
-        val plans = clean.map { ParagraphPlan(countWords(it), sentenceWordRanges(it)) }
-
-        speaker.begin(voice, speed)
-        for (p in clean) speaker.add(p)
-        speaker.finish {}
-
+        val speed = OpenSearchSpeaker.getSpeed(appCtx)
+        val myGen = OpenSearchSpeaker.nextGeneration()
+        sessionGen = myGen
         _isSpeaking.value = true
-        val wordsPerSecond = 2.6f * speed
-        tickerJob = scope.launch {
-            val startNanos = System.nanoTime()
-            while (true) {
-                delay(120)
-                if (!speaker.speaking) break
-                val elapsedSec = (System.nanoTime() - startNanos) / 1_000_000_000.0
-                var remaining = elapsedSec * wordsPerSecond
-                var paraIndex = 0
-                var plan = plans[0]
-                for (i in plans.indices) {
-                    plan = plans[i]
-                    if (remaining < plan.wordCount || i == plans.lastIndex) {
-                        paraIndex = i
-                        break
-                    }
-                    remaining -= plan.wordCount
-                }
-                val wordIndex = remaining.coerceIn(0.0, (plan.wordCount - 1).toDouble()).toInt()
-                val sentenceIndex = plan.sentenceWordRanges.indexOfFirst { wordIndex in it }.coerceAtLeast(0)
-                _activeParagraphIndex.value = paraIndex
-                _activeWordIndex.value = wordIndex
-                _activeSentenceIndex.value = sentenceIndex
-            }
-            _isSpeaking.value = false
-            _activeParagraphIndex.value = -1
-            _activeWordIndex.value = -1
-            _activeSentenceIndex.value = -1
-        }
+        val t = Thread({ runSession(voice, speed, clean, myGen) }, "open-search-reader-synth")
+        t.isDaemon = true
+        worker = t
+        t.start()
     }
 
     fun stop() {
-        tickerJob?.cancel()
-        tickerJob = null
-        speaker.stop()
+        val mySession = sessionGen
+        // Ownership-bump rule: only bump when this player still owns the current
+        // session, so a preempted stale player can never kill a newer session.
+        if (mySession != null && OpenSearchSpeaker.generation.get() == mySession) {
+            OpenSearchSpeaker.generation.incrementAndGet()
+        }
+        sessionGen = null
+        val t = syncTrack
+        syncTrack = null
+        runCatching { t?.stop(); t?.release() }
         _isSpeaking.value = false
         _activeParagraphIndex.value = -1
         _activeWordIndex.value = -1
         _activeSentenceIndex.value = -1
     }
 
+    /** Stop playback and forget this player. NEVER frees the native engines. */
     fun release() {
         stop()
-        speaker.close()
+        OpenSearchSpeaker.unregisterPlayer(this)
+    }
+
+    private fun runSession(voice: TtsVoice, speed: Float, clean: List<String>, myGen: Long) {
+        val gen = OpenSearchSpeaker.generation
+        val isSupertonic = voice.engine == TextToSpeechActivity.SUPERTONIC && voice.supertonic != null
+        val rate = if (isSupertonic) SupertonicTts.RATE else KokoroTts.RATE
+        val knownWords = if (!isSupertonic && voice.kokoro != null) {
+            runCatching { KokoroTts.knownWords(appCtx, voice.kokoro) }.getOrDefault(emptySet())
+        } else {
+            emptySet()
+        }
+        spans.clear()
+        var track: AudioTrack? = null
+        var totalFrames = 0L
+        try {
+            for (pIdx in clean.indices) {
+                if (gen.get() != myGen) break
+                val text = clean[pIdx]
+                val words = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                if (words.isEmpty()) continue
+                val chunks = splitReaderSentenceChunks(words, fastFirstChunk = pIdx == 0)
+                val isLastPara = pIdx == clean.lastIndex
+                for (chunk in chunks) {
+                    if (gen.get() != myGen) break
+                    val cWords = chunk.second
+                    val wordOffset = chunk.first
+                    val joined = cWords.joinToString(" ")
+                    val speakText = sanitizeForTts(joined)
+                    if (speakText.isEmpty()) continue
+                    val endsSentence = endsAtSentenceBoundary(joined)
+                    val samples = if (isSupertonic) {
+                        SupertonicTts.generate(
+                            ctx = appCtx, voice = voice.supertonic!!, text = speakText,
+                            speed = speed, steps = 8, maxThreads = 4,
+                            isCancelled = { gen.get() != myGen },
+                        )
+                    } else {
+                        val prepared = Pronounce.prepare(speakText, knownWords)
+                        KokoroTts.generateAt(
+                            ctx = appCtx, voice = voice.kokoro!!, slot = 0, text = prepared,
+                            speed = speed, maxThreads = 2,
+                            isCancelled = { gen.get() != myGen },
+                        )
+                    }
+                    if (samples.isEmpty()) continue
+                    var at = track
+                    if (at == null) {
+                        at = buildTrack(rate)
+                        track = at
+                        syncTrack = at
+                        at.play()
+                        startSyncThread(rate, myGen)
+                    }
+                    val (speechStart, speechEnd) = speechBounds(samples)
+                    val startFrame = totalFrames
+                    totalFrames += writeAll(at, samples, gen, myGen)
+                    val silenceFrames = when {
+                        endsSentence && !isLastPara -> (rate * 0.28f).toInt()
+                        endsSentence -> (rate * 0.09f).toInt()
+                        else -> 0
+                    }
+                    totalFrames += writeSilence(at, silenceFrames, gen, myGen)
+                    spans.add(ChunkFrameSpan(
+                        paraIndex = pIdx,
+                        wordOffset = wordOffset,
+                        startFrame = startFrame,
+                        endFrame = startFrame + samples.size + silenceFrames,
+                        speechStart = speechStart,
+                        speechEnd = speechEnd,
+                        wordEnds = OpenSearchSpeaker.computeWordWeights(cWords),
+                    ))
+                }
+            }
+        } catch (_: Throwable) {
+            // Engine errors must never crash the app; the finally below resets UI state.
+        } finally {
+            val cur = track
+            runCatching { cur?.stop(); cur?.release() }
+            if (sessionGen == myGen) {
+                // Only reset flows when this session still owns them (not preempted).
+                syncTrack = null
+                sessionGen = null
+                _isSpeaking.value = false
+                _activeParagraphIndex.value = -1
+                _activeWordIndex.value = -1
+                _activeSentenceIndex.value = -1
+            }
+        }
+    }
+
+    private fun startSyncThread(rate: Int, myGen: Long) {
+        val gen = OpenSearchSpeaker.generation
+        val dacLag = (rate * 0.065f).toLong()
+        val t = Thread({
+            try {
+                while (gen.get() == myGen) {
+                    val at = syncTrack
+                    if (at == null) break
+                    val heard = (at.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - dacLag
+                    if (heard > 0) {
+                        val snapshot = spans.toList()
+                        val (p, w) = OpenSearchSpeaker.resolveFrameToPosition(heard, snapshot)
+                        _activeParagraphIndex.value = p
+                        _activeWordIndex.value = w
+                        _activeSentenceIndex.value = sentenceIndexOf(snapshot, p, w)
+                    }
+                    Thread.sleep(25)
+                }
+            } catch (_: Throwable) {
+            }
+        }, "open-search-reader-sync")
+        t.isDaemon = true
+        t.start()
+    }
+
+    private fun buildTrack(rate: Int): AudioTrack {
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+        return AudioTrack.Builder()
+            .setAudioAttributes(audioAttrs)
+            .setAudioFormat(AudioFormat.Builder()
+                .setSampleRate(rate)
+                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build())
+            .setBufferSizeInBytes(maxOf(minBuf, rate * 4))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
     }
 
     private companion object {
-        val WORD_REGEX = Regex("\\S+")
-        val SENTENCE_REGEX = Regex("[^.!?\\n]+[.!?]*")
-
-        fun countWords(text: String): Int = WORD_REGEX.findAll(text).toList().size
-
-        /** Per sentence: the inclusive-ish range of word indices (within the paragraph) it covers. */
-        fun sentenceWordRanges(text: String): List<IntRange> {
-            val ranges = mutableListOf<IntRange>()
-            var wordCursor = 0
-            for (m in SENTENCE_REGEX.findAll(text)) {
-                val count = WORD_REGEX.findAll(m.value).toList().size
-                if (count > 0) {
-                    ranges.add(wordCursor until wordCursor + count)
-                    wordCursor += count
-                }
+        fun sentenceIndexOf(spans: List<ChunkFrameSpan>, para: Int, word: Int): Int {
+            // Sentence index = number of chunks on this paragraph before the active one.
+            var idx = -1
+            for (s in spans) {
+                if (s.paraIndex != para) continue
+                if (s.wordOffset <= word) idx++ else break
             }
-            return ranges
+            return idx.coerceAtLeast(0)
+        }
+
+        /** BookReaderActivity `sanitizeForTts` (private there, copied verbatim). */
+        fun sanitizeForTts(raw: String): String = raw
+            .replace('\u2019', '\'')
+            .replace('\u2018', '\'')
+            .replace(Regex("([A-Za-z0-9])/([A-Za-z0-9])"), "$1 $2")
+            .replace(Regex("[\"\u201c\u201d\u00ab\u00bb()\\[\\]{}*_`]"), "")
+            .replace("\u2014", ", ")
+            .replace("\u2013", ", ")
+            .replace(Regex("\\s+-\\s+"), ", ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        /** BookReaderActivity `speechBounds` (private there, copied verbatim). */
+        fun speechBounds(samples: FloatArray): Pair<Int, Int> {
+            if (samples.isEmpty()) return 0 to 0
+            val threshold = 0.012f
+            var start = 0
+            while (start < samples.size && abs(samples[start]) < threshold) start += 8
+            var end = samples.lastIndex
+            while (end > start && abs(samples[end]) < threshold) end -= 8
+            return if (end > start + 64) start to end else 0 to samples.size
+        }
+
+        /** BookReaderActivity `writeAll` (private there, copied verbatim; Long generation). */
+        fun writeAll(at: AudioTrack, samples: FloatArray, gen: AtomicLong, myGen: Long): Long {
+            val block = 4096
+            var pos = 0
+            while (pos < samples.size && gen.get() == myGen) {
+                val n = minOf(block, samples.size - pos)
+                val w = at.write(samples, pos, n, AudioTrack.WRITE_BLOCKING)
+                if (w <= 0) break
+                pos += w
+            }
+            return pos.toLong()
+        }
+
+        /** BookReaderActivity `writeSilence` (private there, copied verbatim; Long generation). */
+        fun writeSilence(at: AudioTrack, count: Int, gen: AtomicLong, myGen: Long): Long {
+            if (count <= 0) return 0
+            val zeros = FloatArray(minOf(count, 4096))
+            var rem = count
+            var done = 0
+            while (rem > 0 && gen.get() == myGen) {
+                val n = minOf(zeros.size, rem)
+                val w = at.write(zeros, 0, n, AudioTrack.WRITE_BLOCKING)
+                if (w <= 0) break
+                done += w
+                rem -= w
+            }
+            return done.toLong()
         }
     }
 }
