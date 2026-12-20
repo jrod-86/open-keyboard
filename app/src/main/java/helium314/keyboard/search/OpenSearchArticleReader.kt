@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -98,6 +100,9 @@ internal fun ArticleReaderView(
     // starts at pixel 0 and that playback is torn down when navigating away.
     key(article.moduleFile, article.entryIndex, article.url) {
         val listState = rememberLazyListState()
+        // R19-2: once the article scrolls away from the top the 2-row header collapses, giving
+        // the article body 100% full-screen reading room (Open Read style).
+        val hideReaderBar by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 48 } }
         val scope = rememberCoroutineScope()
         val player = remember { SearchReadAloudPlayer(ctx) }
 
@@ -110,6 +115,9 @@ internal fun ArticleReaderView(
         val activeWordIndex by player.activeWordIndex.collectAsState()
 
         val viewportHeightPx = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp.roundToPx() }
+        // R19-2: remembers the last (paragraphOrdinal, lineIndex) we centered so the line-by-line
+        // center glide only animates when the spoken line actually changes.
+        val lastCenteredKey = remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
         // Body blocks actually shown (translated or original). Computed before the LaunchedEffects
         // and the Column so the keep-centered scroll effect, the Read-Aloud handler, and the
@@ -173,6 +181,8 @@ internal fun ArticleReaderView(
                 .navigationBarsPadding(),
         ) {
             // Tidy 2-row compact header so nothing ever wraps letter-by-letter on any phone width.
+            // R19-2: the whole 2-row header collapses while scrolling for full-screen reading.
+            AnimatedVisibility(visible = !hideReaderBar) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 // Row 1: Back (plus a compact Close icon when history is browsable) on the left;
                 // voice settings, Copy and Open Read on the right. Every label is single-line.
@@ -380,6 +390,7 @@ internal fun ArticleReaderView(
                     }
                 }
             }
+            } // end AnimatedVisibility (R19-2 collapsing header)
 
             // Live streaming preview while the offline translation is in progress.
             if (translating && !streamingPreview.isNullOrBlank()) {
@@ -455,6 +466,32 @@ internal fun ArticleReaderView(
                                 color = InkPrimary.copy(alpha = 0.94f),
                                 fontSize = 15.5.sp,
                                 lineHeight = 24.sp,
+                                onTextLayout = { layout ->
+                                    // R19-2 line-by-line center glide (matching Open Read):
+                                    // activeWordIndex is a WORD index (same mapping as
+                                    // buildHighlightedParagraph). Find the spoken word's character
+                                    // start, look up its laid-out line, and smoothly glide that exact
+                                    // line to the vertical center of the screen.
+                                    if (isActive && ordinal != null && OpenSearchSpeaker.isKeepCentered(ctx)) {
+                                        val words = Regex("\\S+").findAll(block.text).toList()
+                                        if (words.isNotEmpty() && activeWordIndex >= 0) {
+                                            val charOffset = words[activeWordIndex.coerceIn(0, words.size - 1)].range.first
+                                            val line = layout.getLineForOffset(charOffset.coerceIn(0, block.text.length))
+                                            val top = layout.getLineTop(line)
+                                            val bottom = layout.getLineBottom(line)
+                                            val itemIndex = paraItemIndexByOrdinal[ordinal]
+                                            if (itemIndex != null && lastCenteredKey.value != (ordinal to line)) {
+                                                lastCenteredKey.value = ordinal to line
+                                                scope.launch {
+                                                    listState.animateScrollToItem(
+                                                        index = itemIndex,
+                                                        scrollOffset = OpenSearchSpeaker.computeReaderLineCenterOffset(viewportHeightPx, top, bottom),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
                             )
                         }
                         is ZimReader.ArticleBlock.Bullet -> {

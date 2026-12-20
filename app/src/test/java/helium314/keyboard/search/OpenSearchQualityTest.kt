@@ -809,4 +809,18 @@ class OpenSearchQualityTest {
     fun settingsHighlightUsesConsistentUiKitAccent() {
         assertEquals("Settings sheet accent must be the shared UiKit.ACCENT", UiKit.ACCENT, OpenSearchSpeaker.SETTINGS_ACCENT_COLOR)
     }
+
+    // ---- R19-2: 2-slot parallel Kokoro synthesis + line-center glide helpers ----
+
+    @Test
+    fun synthesisWorkerCountUsesTwoSlotsForKokoroAndOneForSupertonic() {
+        assertEquals("Kokoro must synthesize on 2 parallel worker slots", 2, OpenSearchSpeaker.synthesisWorkerCount(isSupertonic = false))
+        assertEquals("Supertonic 3 must stay on a single worker", 1, OpenSearchSpeaker.synthesisWorkerCount(isSupertonic = true))
+    }
+
+    @Test
+    fun computeReaderLineCenterOffsetCentersActiveLineInViewport() {
+        assertEquals("Line below viewport center must return a positive push-up offset", 220, OpenSearchSpeaker.computeReaderLineCenterOffset(1000, 700f, 740f))
+        assertEquals("Line above viewport center must return a negative push-down offset", -400, OpenSearchSpeaker.computeReaderLineCenterOffset(1000, 80f, 120f))
+    }
 }
