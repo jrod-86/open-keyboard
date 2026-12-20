@@ -601,6 +601,9 @@ private fun OpenSearchScreen() {
             .navigationBarsPadding(),
     ) {
         AnimatedVisibility(visible = !hideTopChrome) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+        // R19-1: both chrome Rows now stack vertically inside ONE Column (AnimatedVisibility
+        // lays out direct children Box-like, which made the tab switcher overlap the header).
         // Top Header: Jarrod's transparent borderless OPEN SEARCH logo on top-left (NO box around it!)
         Row(
             modifier = Modifier
@@ -687,6 +690,7 @@ private fun OpenSearchScreen() {
                 onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
             )
         }
+        } // end R19-1 wrapping Column (header + tab switcher stack vertically)
         } // end AnimatedVisibility top chrome (header + tab bar collapse on scroll)
 
         // Global download progress bar (visible on either tab!)

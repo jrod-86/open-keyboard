@@ -50,7 +50,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -94,6 +96,19 @@ internal fun packCategoryFor(fileName: String, title: String): String {
         listOf("mechanics", "chemistry", "vehicles", "tech", "electronics").any { hay.contains(it) } -> "Vehicles & Tech"
         else -> "General Reference"
     }
+}
+
+/**
+ * R19-1 pure helper for AI answer read-aloud line centring.
+ * Given the viewport height (px) and the top/bottom (px) of a text line inside a LazyList item,
+ * returns the scrollOffset for LazyListState.animateScrollToItem(index, scrollOffset) that puts
+ * the centre of the line dead-centre in the viewport. In Compose a POSITIVE scrollOffset scrolls
+ * the item UP past the top edge and a NEGATIVE one pushes it DOWN, so the offset needed is
+ * lineCenterY - viewportHeightPx / 2f.
+ */
+internal fun computeAiLineCenterOffset(viewportHeightPx: Int, lineTopPx: Float, lineBottomPx: Float): Int {
+    val lineCenterY = (lineTopPx + lineBottomPx) / 2f
+    return (lineCenterY - viewportHeightPx / 2f).toInt()
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -160,6 +175,13 @@ internal fun SearchTabContent(
     var packDialogOpen by remember { mutableStateOf(false) }
     val headerItemCount = 3 + (if (installedModules.size > 1) 1 else 0) + (if (useSmartRouting && smartRoutedTitles.isNotEmpty()) 1 else 0)
     val onScrollToAiCard: () -> Unit = { scope.launch { listState.animateScrollToItem(headerItemCount) } }
+    val viewportHeightPx = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp.roundToPx() }
+    // R19-1: smoothly centre the active spoken line of the AI answer card in the viewport.
+    val onCenterActiveLine: (Float, Float) -> Unit = { top, bottom ->
+        scope.launch {
+            listState.animateScrollToItem(headerItemCount, computeAiLineCenterOffset(viewportHeightPx, top, bottom))
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         if (loadingArticle) {
             LinearProgressIndicator(
@@ -421,6 +443,7 @@ internal fun SearchTabContent(
                             onSendToOpenRead = onSendAiToOpenRead,
                             onCopy = onCopyAiAnswer,
                             onScrollToAiCard = onScrollToAiCard,
+                            onCenterActiveLine = onCenterActiveLine,
                         )
                     }
                 }
@@ -863,7 +886,7 @@ internal fun SearchTabContent(
                             val packSel = resolvePackFilterSelection(useSmartRouting, selectedModulePaths)
                             if (packSel == PackFilterSelection.SMART) {
                                 Button(
-                                    onClick = { onSelectSmartRouting(); packDialogOpen = false },
+                                    onClick = { onSelectSmartRouting() },
                                     colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
                                     shape = RoundedCornerShape(14.dp),
                                 ) {
@@ -871,7 +894,7 @@ internal fun SearchTabContent(
                                 }
                             } else {
                                 OutlinedButton(
-                                    onClick = { onSelectSmartRouting(); packDialogOpen = false },
+                                    onClick = { onSelectSmartRouting() },
                                     colors = ButtonDefaults.outlinedButtonColors(
                                         containerColor = CardDark,
                                         contentColor = InkSecondary,
@@ -884,7 +907,7 @@ internal fun SearchTabContent(
                             }
                             if (packSel == PackFilterSelection.ALL) {
                                 Button(
-                                    onClick = { onSelectAllModules(); packDialogOpen = false },
+                                    onClick = { onSelectAllModules() },
                                     colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
                                     shape = RoundedCornerShape(14.dp),
                                 ) {
@@ -892,7 +915,7 @@ internal fun SearchTabContent(
                                 }
                             } else {
                                 OutlinedButton(
-                                    onClick = { onSelectAllModules(); packDialogOpen = false },
+                                    onClick = { onSelectAllModules() },
                                     colors = ButtonDefaults.outlinedButtonColors(
                                         containerColor = CardDark,
                                         contentColor = InkSecondary,
@@ -946,6 +969,7 @@ private fun AiOfflineAnswerCard(
     onSendToOpenRead: (String, String) -> Unit,
     onCopy: (String, String) -> Unit,
     onScrollToAiCard: () -> Unit,
+    onCenterActiveLine: (Float, Float) -> Unit,
 ) {
     val activeBody = streamText.ifBlank { result?.answerText.orEmpty() }
     val activeSources = result?.sources.orEmpty()
@@ -1047,8 +1071,15 @@ private fun AiOfflineAnswerCard(
                 val hlMode = OpenSearchSpeaker.getHighlightMode(ctx)
                 val paraBg = CrimsonAccent.copy(alpha = 0.14f)
                 val wordBg = CrimsonAccent.copy(alpha = 0.36f)
+                val keepCentered = OpenSearchSpeaker.isKeepCentered(ctx)
+                val lastCenteredLine = remember(activeBody) { mutableStateOf<Pair<Int, Int>?>(null) }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     speechParagraphs.forEachIndexed { pIdx, para ->
+                        val wordStartOffset = if (keepCentered && pIdx == activePara && activeWord >= 0) {
+                            Regex("\\S+").findAll(para).toList().getOrNull(activeWord)?.range?.first ?: -1
+                        } else {
+                            -1
+                        }
                         Text(
                             text = buildHighlightedParagraph(
                                 text = para,
@@ -1061,6 +1092,16 @@ private fun AiOfflineAnswerCard(
                             color = InkPrimary,
                             fontSize = 14.5.sp,
                             lineHeight = 22.sp,
+                            onTextLayout = { layout ->
+                                if (keepCentered && wordStartOffset >= 0) {
+                                    val line = layout.getLineForOffset(wordStartOffset)
+                                    val key = pIdx to line
+                                    if (lastCenteredLine.value != key) {
+                                        lastCenteredLine.value = key
+                                        onCenterActiveLine(layout.getLineTop(line), layout.getLineBottom(line))
+                                    }
+                                }
+                            },
                         )
                     }
                 }
