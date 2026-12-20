@@ -640,4 +640,147 @@ class OpenSearchQualityTest {
         assertEquals("Non-Better prompts must cap input at 3600 chars", 3600, quick.length)
         assertFalse("Non-Better prompts must not include /no_think", quick.contains("/no_think"))
     }
+
+    @Test
+    fun wordTimelineAndFrameLookupMapsPlaybackHeadAccurately() {
+        // Word timeline must be cumulative fractions in 0f..1f, strictly increasing.
+        val plain = OpenSearchSpeaker.computeWordWeights(listOf("one", "two", "three"))
+        assertEquals("computeWordWeights must return one weight per word", 3, plain.size)
+        assertTrue("Word weights must increase monotonically", plain[0] < plain[1] && plain[1] < plain[2])
+        assertEquals("Cumulative word timeline must end exactly at 1.0f", 1.0f, plain[2])
+        assertEquals("Empty word lists must yield an empty timeline", 0, OpenSearchSpeaker.computeWordWeights(emptyList()).size)
+
+        // A trailing comma pause must stretch the chunk so earlier words map earlier.
+        val withPause = OpenSearchSpeaker.computeWordWeights(listOf("ab", "cd,"))
+        val withoutPause = OpenSearchSpeaker.computeWordWeights(listOf("ab", "cd"))
+        assertTrue("A comma pause must push the first word's fraction earlier", withPause[0] < withoutPause[0])
+
+        // Two contiguous chunks: paragraph 0 (4 words, 40-frame silence lead-in)
+        // and paragraph 1 (2 words), both 400 frames long.
+        val spans = listOf(
+            ChunkFrameSpan(
+                paraIndex = 0,
+                wordOffset = 0,
+                startFrame = 1000L,
+                endFrame = 1400L,
+                speechStart = 40,
+                speechEnd = 360,
+                wordEnds = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f),
+            ),
+            ChunkFrameSpan(
+                paraIndex = 1,
+                wordOffset = 0,
+                startFrame = 1400L,
+                endFrame = 1800L,
+                speechStart = 0,
+                speechEnd = 360,
+                wordEnds = floatArrayOf(0.5f, 1.0f),
+            ),
+        )
+
+        // Before playback starts nothing must be highlighted.
+        assertEquals(
+            "Frame 0 before playback must map to (-1,-1)",
+            -1 to -1,
+            OpenSearchSpeaker.resolveFrameToPosition(0L, spans),
+        )
+        assertEquals(
+            "Negative frames must map to (-1,-1)",
+            -1 to -1,
+            OpenSearchSpeaker.resolveFrameToPosition(-10L, spans),
+        )
+        assertEquals(
+            "No spans must map to (-1,-1)",
+            -1 to -1,
+            OpenSearchSpeaker.resolveFrameToPosition(5L, emptyList()),
+        )
+
+        // Frame 1100 -> inChunk 100, frac = (100-40)/320 = 0.1875 -> word 0.
+        assertEquals(
+            "Mid-speech frame must map to the first word",
+            0 to 0,
+            OpenSearchSpeaker.resolveFrameToPosition(1100L, spans),
+        )
+        // Frame 1180 -> frac = 140/320 = 0.4375 -> word 1.
+        assertEquals(
+            "Frame past the first word boundary must map to word 1",
+            0 to 1,
+            OpenSearchSpeaker.resolveFrameToPosition(1180L, spans),
+        )
+        // Frame 1260 -> frac = 220/320 = 0.6875 -> word 2.
+        assertEquals(
+            "Frame past the second word boundary must map to word 2",
+            0 to 2,
+            OpenSearchSpeaker.resolveFrameToPosition(1260L, spans),
+        )
+        // Frame 1340 -> frac = 300/320 = 0.9375 -> word 3.
+        assertEquals(
+            "Frame near the chunk end must map to the last word",
+            0 to 3,
+            OpenSearchSpeaker.resolveFrameToPosition(1340L, spans),
+        )
+        // Frame 1399 -> frac clamped to 1.0 -> still word 3.
+        assertEquals(
+            "Clamped overflow frame must stay on the last word",
+            0 to 3,
+            OpenSearchSpeaker.resolveFrameToPosition(1399L, spans),
+        )
+
+        // Multi-paragraph: frame 1500 lands in paragraph 1 (inChunk 100, frac 0.278) -> word 0.
+        assertEquals(
+            "Frames inside the second chunk must map to paragraph 1 word 0",
+            1 to 0,
+            OpenSearchSpeaker.resolveFrameToPosition(1500L, spans),
+        )
+        // Frame 1600 -> frac = 200/360 = 0.556 -> word 1.
+        assertEquals(
+            "Frame past the second chunk word boundary must map to word 1",
+            1 to 1,
+            OpenSearchSpeaker.resolveFrameToPosition(1600L, spans),
+        )
+        // A frame past every span resolves to the last paragraph's last word.
+        assertEquals(
+            "Frame beyond all spans must clamp to the last paragraph",
+            1 to 1,
+            OpenSearchSpeaker.resolveFrameToPosition(2000L, spans),
+        )
+    }
+
+    @Test
+    fun searchReadAloudPlayerReleaseIsSafeAndDoesNotDestroySharedSingleton() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val first = SearchReadAloudPlayer(ctx)
+        val second = SearchReadAloudPlayer(ctx)
+
+        assertFalse("A fresh player must not report speaking", first.isSpeaking.value)
+        assertFalse("A fresh player must not report speaking", second.isSpeaking.value)
+        assertEquals("A fresh player must start with paragraph index -1", -1, first.activeParagraphIndex.value)
+        assertEquals("A fresh player must start with word index -1", -1, first.activeWordIndex.value)
+        assertEquals("A fresh player must start with sentence index -1", -1, first.activeSentenceIndex.value)
+
+        // release() must only stop playback and unregister - never poison the engine.
+        first.release()
+        assertFalse("A released player must report not speaking", first.isSpeaking.value)
+        assertEquals("A released player must reset paragraph index", -1, first.activeParagraphIndex.value)
+        assertEquals("A released player must reset word index", -1, first.activeWordIndex.value)
+        assertEquals("A released player must reset sentence index", -1, first.activeSentenceIndex.value)
+
+        // stop() after release() must be idempotent and must not throw.
+        first.stop()
+        first.stop()
+        assertFalse("Double stop on an idle player must stay false", first.isSpeaking.value)
+
+        // The second player must be completely untouched by the first one's release.
+        assertFalse("The second player must be untouched by the first release", second.isSpeaking.value)
+        assertEquals("The second player paragraph index must be untouched", -1, second.activeParagraphIndex.value)
+        assertEquals("The second player word index must be untouched", -1, second.activeWordIndex.value)
+        second.stop()
+        second.release()
+
+        // A brand-new player after releases must still construct and register cleanly.
+        val third = SearchReadAloudPlayer(ctx)
+        assertFalse("A player created after releases must still start idle", third.isSpeaking.value)
+        assertEquals("A player created after releases must start at paragraph -1", -1, third.activeParagraphIndex.value)
+        third.release()
+    }
 }

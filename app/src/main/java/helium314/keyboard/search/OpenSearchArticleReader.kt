@@ -55,6 +55,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import helium314.keyboard.latin.WriterClient
 import helium314.keyboard.latin.WritingTools
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -88,6 +90,8 @@ internal fun ArticleReaderView(
     var translatedText by remember(article.moduleFile, article.entryIndex, article.url) { mutableStateOf<String?>(null) }
     var showTranslated by remember(article.moduleFile, article.entryIndex, article.url) { mutableStateOf(false) }
     var streamingPreview by remember(article.moduleFile, article.entryIndex, article.url) { mutableStateOf<String?>(null) }
+    // The in-flight offline translation job, so an explicit Stop can cancel it cleanly.
+    var translateJob by remember(article.moduleFile, article.entryIndex, article.url) { mutableStateOf<Job?>(null) }
 
     // Wrap the entire Reader body in key(...) so the lazy list state and read-aloud player are
     // freshly created for every article (or Related Topic tap). This guarantees the reader always
@@ -97,8 +101,9 @@ internal fun ArticleReaderView(
         val scope = rememberCoroutineScope()
         val player = remember { SearchReadAloudPlayer(ctx) }
 
-        // Release the read-aloud player (and stop speech) when the article changes or Back is hit.
-        DisposableEffect(Unit) { onDispose { player.release() } }
+        // Release the read-aloud player (and stop speech) and cancel any in-flight offline
+        // translation when the article changes or Back is hit.
+        DisposableEffect(Unit) { onDispose { player.release(); translateJob?.cancel() } }
 
         val isSpeaking by player.isSpeaking.collectAsState()
         val activeParagraphIndex by player.activeParagraphIndex.collectAsState()
@@ -137,6 +142,14 @@ internal fun ArticleReaderView(
             }
         }
 
+        // Cancel the in-flight offline translation and reset the translation UI cleanly.
+        fun cancelTranslation() {
+            translateJob?.cancel()
+            translateJob = null
+            translating = false
+            streamingPreview = null
+        }
+
         // Always start at the top when a new article (or Related Topic) is opened.
         LaunchedEffect(article.moduleFile, article.entryIndex, article.url) { listState.scrollToItem(0) }
         // Jump back to the top whenever the Original/translation view is toggled.
@@ -159,75 +172,146 @@ internal fun ArticleReaderView(
                 .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
-            // Sticky Reader Top Bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(CardDark)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "← Back",
-                        color = InkPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(CardElevated)
-                            .clickable(onClick = onBack)
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                    )
-                    if (canGoBackInHistory) {
-                        Spacer(Modifier.width(6.dp))
+            // Tidy 2-row compact header so nothing ever wraps letter-by-letter on any phone width.
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Row 1: Back (plus a compact Close icon when history is browsable) on the left;
+                // voice settings, Copy and Open Read on the right. Every label is single-line.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(CardDark)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Search",
-                            color = InkSecondary,
-                            fontSize = 13.sp,
+                            text = "← Back",
+                            color = InkPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable(onClick = onCloseAll)
-                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                                .background(CardElevated)
+                                .clickable(onClick = onBack)
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
                         )
+                        if (canGoBackInHistory) {
+                            Spacer(Modifier.width(6.dp))
+                            // Compact single-character close icon (replaces the squished "Search" text).
+                            Text(
+                                text = "✕",
+                                color = InkSecondary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(onClickLabel = "Close search") { onCloseAll() }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        // Compact read-aloud voice / highlight settings icon.
+                        Text(
+                            text = "🔊",
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    val activity = ctx.unwrapActivity()
+                                    if (activity != null) OpenSearchSpeaker.showSettingsSheet(activity)
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
+                        Text(
+                            text = "Copy",
+                            color = InkSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CardElevated)
+                                .clickable(onClick = onCopy)
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                        )
+                        Button(
+                            onClick = onSendToOpenRead,
+                            colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = "📖 Open Read",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Copy",
-                        color = InkSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(CardElevated)
-                            .clickable(onClick = onCopy)
-                            .padding(horizontal = 11.dp, vertical = 7.dp),
-                    )
-                    // Compact read-aloud voice / highlight settings icon.
-                    Text(
-                        text = "🔊",
-                        fontSize = 16.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                val activity = ctx.unwrapActivity()
-                                if (activity != null) OpenSearchSpeaker.showSettingsSheet(activity)
+                if (loadingNext || translating) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp), color = CrimsonAccent, trackColor = BorderSubtle)
+                } else {
+                    HorizontalDivider(color = BorderSubtle)
+                }
+                // Row 2: compact action bar - Read Aloud / Stop plus Translate / Stop Translating /
+                // Original. The translate pill doubles as an explicit Stop while translating.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(CardElevated)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            if (isSpeaking) {
+                                player.stop()
+                            } else {
+                                startReadAloud()
+                                scope.launch { listState.animateScrollToItem(0) }
                             }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                    )
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = if (isSpeaking) CrimsonAccent else Color(0xFF4285F4)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = if (isSpeaking) "⏹ Stop" else "▶ Read",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                     Text(
-                        text = if (translating) "🌐…" else if (showTranslated) "Original" else "🌐",
+                        text = when {
+                            translating -> "⏹ Stop Translating"
+                            showTranslated -> "Original"
+                            else -> "🌐 Translate"
+                        },
                         color = InkSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
-                            .background(CardElevated)
+                            .background(CardDark)
                             .clickable(onClickLabel = "Translate article to English") {
                                 when {
-                                    translating -> Unit
+                                    translating -> cancelTranslation()
                                     translatedText != null -> showTranslated = !showTranslated
                                     else -> {
                                         val modelId = when {
@@ -239,7 +323,7 @@ internal fun ArticleReaderView(
                                             Toast.makeText(ctx, "Download Quick 1.5B or Better 4B in Search to translate offline", Toast.LENGTH_LONG).show()
                                         } else {
                                             val isBetter4B = modelId == WritingTools.BETTER.id
-                                            scope.launch {
+                                            translateJob = scope.launch {
                                                 translating = true
                                                 streamingPreview = null
                                                 try {
@@ -258,6 +342,8 @@ internal fun ArticleReaderView(
                                                     if (clean == null) {
                                                         Toast.makeText(ctx, "Could not translate this article offline", Toast.LENGTH_SHORT).show()
                                                     }
+                                                } catch (e: CancellationException) {
+                                                    throw e
                                                 } catch (_: Throwable) {
                                                     Toast.makeText(ctx, "Offline translation failed — try again", Toast.LENGTH_SHORT).show()
                                                 } finally {
@@ -271,53 +357,40 @@ internal fun ArticleReaderView(
                             }
                             .padding(horizontal = 11.dp, vertical = 7.dp),
                     )
-                    Button(
-                        onClick = onSendToOpenRead,
-                        colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
-                    ) {
-                        Text("📖 Open Read", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    }
                 }
-            }
-            if (loadingNext || translating) {
-                LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp), color = CrimsonAccent, trackColor = BorderSubtle)
-            } else {
-                HorizontalDivider(color = BorderSubtle)
-            }
-
-            // Compact read-aloud control bar right under the header.
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(CardElevated)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Button(
-                    onClick = {
-                        if (isSpeaking) {
-                            player.stop()
-                        } else {
-                            startReadAloud()
-                            scope.launch { listState.animateScrollToItem(0) }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = if (isSpeaking) CrimsonAccent else Color(0xFF4285F4)),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                ) {
-                    Text(if (isSpeaking) "⏹ Stop" else "▶ Read", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
+                // Banner shown while the offline translation runs, with its own explicit Stop.
                 if (translating) {
-                    Text(
-                        text = "🌐 Translating article to English offline…",
-                        color = CrimsonSoft,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(CardDark)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "🌐 Translating article to English offline…",
+                            color = CrimsonSoft,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "⏹ Stop",
+                            color = CrimsonAccent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClickLabel = "Stop translation") { cancelTranslation() }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
 
