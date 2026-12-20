@@ -823,4 +823,15 @@ class OpenSearchQualityTest {
         assertEquals("Line below viewport center must return a positive push-up offset", 220, OpenSearchSpeaker.computeReaderLineCenterOffset(1000, 700f, 740f))
         assertEquals("Line above viewport center must return a negative push-down offset", -400, OpenSearchSpeaker.computeReaderLineCenterOffset(1000, 80f, 120f))
     }
+
+    // ---- R20-1: read-aloud pre-buffer start rule ----
+
+    @Test
+    fun shouldStartPlaybackRequiresTwoChunksOrEnd() {
+        assertFalse("No buffered chunks must never start playback", OpenSearchSpeaker.shouldStartPlayback(0, false))
+        assertFalse("One buffered chunk must wait for END_CHUNK before starting", OpenSearchSpeaker.shouldStartPlayback(1, false))
+        assertTrue("Two buffered chunks must start playback immediately", OpenSearchSpeaker.shouldStartPlayback(2, false))
+        assertTrue("END_CHUNK with one buffered chunk must start playback", OpenSearchSpeaker.shouldStartPlayback(1, true))
+        assertFalse("END_CHUNK with zero buffered chunks must not start playback", OpenSearchSpeaker.shouldStartPlayback(0, true))
+    }
 }

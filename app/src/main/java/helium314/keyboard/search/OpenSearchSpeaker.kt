@@ -203,6 +203,14 @@ object OpenSearchSpeaker {
     internal fun synthesisWorkerCount(isSupertonic: Boolean): Int = if (isSupertonic) 1 else 2
 
     /**
+     * R20-1: pure pre-buffer start rule for read-aloud playback - start only when two
+     * chunks are buffered, or one chunk when END_CHUNK has arrived (short article).
+     * Kept as a pure function so it is unit-testable without an AudioTrack.
+     */
+    internal fun shouldStartPlayback(bufferedCount: Int, sawEnd: Boolean): Boolean =
+        bufferedCount >= 2 || (sawEnd && bufferedCount >= 1)
+
+    /**
      * R19-2 line-center glide helper: positive `scrollOffset` scrolls the item UP in
      * `LazyListState.animateScrollToItem`, so offsetting by (lineCenterY - viewportCenterY)
      * lands the spoken line's center exactly at the viewport's vertical center.
@@ -639,12 +647,42 @@ class SearchReadAloudPlayer(ctx: Context) {
         val gen = OpenSearchSpeaker.generation
         var track: AudioTrack? = null
         var totalFrames = 0L
-        // R19-2 pre-buffer cushion: write the first 2 chunks into the 1.5 s ring buffer
-        // BEFORE play() so playback starts with a smooth cushion (zero underruns). If the
-        // article yields only 1 chunk, start playback when END_CHUNK arrives instead.
-        var bufferedChunks = 0
+        // R20-1: pre-buffer chunks in RAM, NOT in the AudioTrack. On Android, writing to a
+        // MODE_STREAM track in PLAYSTATE_STOPPED fills the 1.5 s ring buffer and then
+        // returns 0, so the old code (writeAll before play()) silently dropped the second
+        // half of chunk 1 and all of chunk 2 - skipping halfway through paragraph 1. Now
+        // collect up to 2 chunks (or 1 when END_CHUNK arrives), create the track, call
+        // play() FIRST, then writeAll-drain the pre-buffer in order.
+        val preBuffer = ArrayList<ReadyChunk>(2)
         var played = false
         var sawEnd = false
+        fun startPlayback() {
+            val at = buildTrack(rate)
+            track = at
+            syncTrack = at
+            at.play()
+            played = true
+            startSyncThread(rate, myGen)
+        }
+        fun drainPreBuffer() {
+            val at = track ?: return
+            for (chunk in preBuffer) {
+                if (gen.get() != myGen) break
+                val (speechStart, speechEnd) = speechBounds(chunk.samples)
+                val startFrame = totalFrames
+                spans.add(ChunkFrameSpan(
+                    paraIndex = chunk.paraIndex,
+                    wordOffset = chunk.wordOffset,
+                    startFrame = startFrame,
+                    endFrame = startFrame + chunk.samples.size,
+                    speechStart = speechStart,
+                    speechEnd = speechEnd,
+                    wordEnds = chunk.wordEnds,
+                ))
+                totalFrames += writeAll(at, chunk.samples, gen, myGen)
+            }
+            preBuffer.clear()
+        }
         try {
             while (gen.get() == myGen) {
                 val future = pending.poll(50, TimeUnit.MILLISECONDS) ?: continue
@@ -654,12 +692,15 @@ class SearchReadAloudPlayer(ctx: Context) {
                     break
                 }
                 if (item == null) continue // failed or empty chunk - skip without buffering
-                var at = track
-                if (at == null) {
-                    at = buildTrack(rate)
-                    track = at
-                    syncTrack = at
+                if (!played) {
+                    preBuffer.add(item)
+                    if (OpenSearchSpeaker.shouldStartPlayback(preBuffer.size, sawEnd)) {
+                        startPlayback()
+                        drainPreBuffer()
+                    }
+                    continue
                 }
+                // Playback already started: stream every later chunk directly.
                 val (speechStart, speechEnd) = speechBounds(item.samples)
                 val startFrame = totalFrames
                 spans.add(ChunkFrameSpan(
@@ -671,18 +712,11 @@ class SearchReadAloudPlayer(ctx: Context) {
                     speechEnd = speechEnd,
                     wordEnds = item.wordEnds,
                 ))
-                totalFrames += writeAll(at, item.samples, gen, myGen)
-                bufferedChunks++
-                if (!played && bufferedChunks >= 2) {
-                    at.play()
-                    played = true
-                    startSyncThread(rate, myGen)
-                }
+                totalFrames += writeAll(track!!, item.samples, gen, myGen)
             }
-            if (sawEnd && !played && bufferedChunks >= 1) {
-                track?.play()
-                played = true
-                startSyncThread(rate, myGen)
+            if (sawEnd && !played && preBuffer.isNotEmpty()) {
+                startPlayback()
+                drainPreBuffer()
             }
         } catch (_: Throwable) {
             // Engine errors must never crash the app; the finally below resets UI state.

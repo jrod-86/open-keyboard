@@ -181,7 +181,8 @@ internal fun ArticleReaderView(
                 .navigationBarsPadding(),
         ) {
             // Tidy 2-row compact header so nothing ever wraps letter-by-letter on any phone width.
-            // R19-2: the whole 2-row header collapses while scrolling for full-screen reading.
+            // R20-1: only Row 1 (title/Back/Copy/Close) collapses while scrolling for
+            // full-screen reading; Row 2 (Read/Stop + Translate) stays pinned & reachable.
             AnimatedVisibility(visible = !hideReaderBar) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 // Row 1: Back (plus a compact Close icon when history is browsable) on the left;
@@ -274,6 +275,8 @@ internal fun ArticleReaderView(
                 } else {
                     HorizontalDivider(color = BorderSubtle)
                 }
+            }
+            } // end AnimatedVisibility (R20-1: only Row 1 header collapses; action bar pinned)
                 // Row 2: compact action bar - Read Aloud / Stop plus Translate / Stop Translating /
                 // Original. The translate pill doubles as an explicit Stop while translating.
                 Row(
@@ -389,8 +392,6 @@ internal fun ArticleReaderView(
                         )
                     }
                 }
-            }
-            } // end AnimatedVisibility (R19-2 collapsing header)
 
             // Live streaming preview while the offline translation is in progress.
             if (translating && !streamingPreview.isNullOrBlank()) {

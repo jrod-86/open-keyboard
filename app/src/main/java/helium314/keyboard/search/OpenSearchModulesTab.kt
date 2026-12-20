@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -42,6 +44,9 @@ import androidx.compose.ui.unit.sp
 
 @Composable
 internal fun ModulesTabContent(
+    // R20-1: hoisted list state so the Activity can track Modules-tab scroll position
+    // (full-screen scrolling collapses the top chrome like the Search tab does).
+    listState: LazyListState = rememberLazyListState(),
     installedModules: List<OpenSearchCatalog.InstalledModule>,
     activeDownload: OpenSearchCatalog.DownloadProgress?,
     queuedPackIds: List<String>,
@@ -69,6 +74,7 @@ internal fun ModulesTabContent(
     val installedNames = remember(installedModules) { installedModules.map { it.file.name.lowercase() }.toSet() }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),

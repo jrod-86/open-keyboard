@@ -561,12 +561,15 @@ private fun OpenSearchScreen() {
     // Hoisted search scroll state keeps the exact pixel position when returning
     // from the article reader (Back) across tab switches.
     val searchListState = rememberLazyListState()
+    // R20-1: hoisted Modules scroll state so the Modules LazyColumn can be tracked too.
+    val modulesListState = rememberLazyListState()
 
-    // R18-1: true 100% full-screen scrolling - collapse the top header + tab bar
-    // while scrolling down on the Search tab; they reappear when back at the top.
+    // R20-1: true 100% full-screen scrolling - collapse the top header + tab bar while
+    // scrolling down on EITHER tab; they reappear when the active tab is back at the top.
     val hideTopChrome by remember {
         derivedStateOf {
-            tab == 0 && (searchListState.firstVisibleItemIndex > 0 || searchListState.firstVisibleItemScrollOffset > 48)
+            val activeList = if (pagerState.currentPage == 0) searchListState else modulesListState
+            activeList.firstVisibleItemIndex > 0 || activeList.firstVisibleItemScrollOffset > 48
         }
     }
 
@@ -872,6 +875,7 @@ private fun OpenSearchScreen() {
                 )
             } else {
                 ModulesTabContent(
+                    listState = modulesListState,
                     installedModules = installedModules,
                     activeDownload = activeDownload,
                     queuedPackIds = queuedPacks.map { it.packId },
