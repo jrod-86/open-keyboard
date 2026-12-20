@@ -358,7 +358,7 @@ internal fun ArticleReaderView(
                             .padding(horizontal = 11.dp, vertical = 7.dp),
                     )
                 }
-                // Banner shown while the offline translation runs, with its own explicit Stop.
+                // Banner shown while the offline translation runs; Stop lives on the translate pill.
                 if (translating) {
                     Row(
                         modifier = Modifier
@@ -376,19 +376,6 @@ internal fun ArticleReaderView(
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "⏹ Stop",
-                            color = CrimsonAccent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(onClickLabel = "Stop translation") { cancelTranslation() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
                 }
