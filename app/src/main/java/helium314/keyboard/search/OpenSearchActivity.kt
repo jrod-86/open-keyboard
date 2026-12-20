@@ -138,7 +138,10 @@ class OpenSearchActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing) OpenSearchCatalog.closeAllReaders()
+        if (isFinishing) {
+            OpenSearchSpeaker.shutdownAll()
+            OpenSearchCatalog.closeAllReaders()
+        }
         super.onDestroy()
     }
 }
