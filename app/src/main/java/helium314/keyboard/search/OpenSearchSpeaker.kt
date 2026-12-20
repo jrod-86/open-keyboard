@@ -576,7 +576,7 @@ class SearchReadAloudPlayer(ctx: Context) {
             // Engine errors must never crash the app; the sentinel below still closes the pipe.
         } finally {
             runCatching {
-                if (sessionGen.get() == myGen) pending.put(END_CHUNK) else pending.offer(END_CHUNK)
+                if (sessionGen == myGen) pending.put(END_CHUNK) else pending.offer(END_CHUNK)
             }
         }
     }
