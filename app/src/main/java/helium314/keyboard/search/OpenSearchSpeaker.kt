@@ -427,12 +427,19 @@ object OpenSearchSpeaker {
                 }
             }
         }
-        val radioGroup = RadioGroup(activity)
+        val radioGroup = RadioGroup(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
         HighlightMode.entries.forEach { mode ->
             radioGroup.addView(RadioButton(activity).apply {
                 text = mode.label
                 id = mode.id.hashCode()
                 isChecked = mode == getHighlightMode(activity)
+                layoutParams = RadioGroup.LayoutParams(
+                    RadioGroup.LayoutParams.MATCH_PARENT, RadioGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(activity, 6f)
+                }
                 setPadding(dp(activity, 14f), dp(activity, 10f), dp(activity, 14f), dp(activity, 10f))
                 styleRadioButton(this, isChecked)
             })
