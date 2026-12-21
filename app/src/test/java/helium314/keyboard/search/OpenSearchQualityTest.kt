@@ -845,4 +845,23 @@ class OpenSearchQualityTest {
         assertEquals("Start beyond last paragraph must clamp to last index", 4, OpenSearchSpeaker.clampStartParagraphIndex(99, 5))
         assertEquals("Empty article must clamp to zero", 0, OpenSearchSpeaker.clampStartParagraphIndex(3, 0))
     }
+
+    // ---- R21-1: spoken Headings/Paragraphs/Bullets extraction ----
+
+    @Test
+    fun extractSpokenBlockTextsIncludesHeadingsParagraphsAndBulletsInOrder() {
+        val blocks = listOf(
+            ZimReader.ArticleBlock.Heading(2, "Section Heading"),
+            ZimReader.ArticleBlock.Paragraph("  First paragraph  "),
+            ZimReader.ArticleBlock.Bullet("   bullet text   "),
+            ZimReader.ArticleBlock.Paragraph("   "),
+            ZimReader.ArticleBlock.Bullet(""),
+            ZimReader.ArticleBlock.Paragraph("Second paragraph"),
+        )
+        assertEquals(
+            "Spoken texts must be all non-blank Heading/Paragraph/Bullet texts in display order, trimmed",
+            listOf("Section Heading", "First paragraph", "bullet text", "Second paragraph"),
+            extractSpokenBlockTexts(blocks),
+        )
+    }
 }
