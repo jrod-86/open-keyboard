@@ -16,7 +16,11 @@
 - ✅ Earlier S24-confirmed features (Tests 332–462): Open Waves playback/stems/Sing mode/DJ/Smart Playlists/EQ/Radio/Podcasts, Open Read (PDF/EPUB/Clean Up Book/Audiobooks), Open Torrent, Open Chat, Open Search, O-Board + Open Hub rebrand.
 
 ## Outstanding / Next
-- [ ] **S24 verification of Test 481 (Open Search Round 20 Polish):** Zero first-paragraph Read-Aloud skip (RAM pre-buffer + `play()` before `writeAll()`), tap any paragraph in an offline article (original or translated) to jump/start Read Aloud, pinned `▶ Read / ⏹ Stop` + `🌐 Translate` bar while scrolling articles, and full-screen scrolling on the **Modules** tab.
+- [ ] **Round 21 (Test 482) — Open Search Read Aloud Final Polish (from Jarrod's S24 Test 481 feedback):**
+  1. **Floating top-right `⏹ Stop` pill (Gemini-style) on BOTH Articles & AI Answers:** Collapse both Article Reader top bars on scroll again for 100% full-screen reading; put the `🔊 Read Aloud` / `📖 Send to Open Read` / `Copy` bar at the top of the AI Answer card too; show a sleek floating top-right `⏹ Stop` button whenever `isSpeaking == true` (hides automatically when stopped/finished).
+  2. **True dead-center line tracking in Articles & AI Answers:** Measure the actual `LazyColumn` viewport height (`onSizeChanged`) instead of full `screenHeightDp` (fixes the 10–20% low offset).
+  3. **Fix AI Answer paragraph 2+ center tracking + tap-to-jump paragraphs in AI Answers:** Track each paragraph's `y` offset inside `AiOfflineAnswerCard` (so paragraph 2+ scrolls smoothly instead of sticking on paragraph 1) and add `.clickable` tap-any-paragraph to jump/start Read Aloud in AI Answers too.
+  4. **Read Article Headings aloud (don't skip headings):** Include `ZimReader.ArticleBlock.Heading` (and `Bullet`) in `OpenSearchArticleReader`'s spoken blocks so headings are read & highlighted in order.
 - [ ] **S24 verification of Test 472 (Open Torrent) & Test 473 (BrightKB Tracker):** Verify Open Torrent VPN/Wi-Fi guards + BrightKB `v0.5.4` module stats.
 - [ ] **Push `main` to GitHub:** When Jarrod gives the word, `git push origin main` to sync Rounds 12–13 commits to `jrod-86/open-keyboard`.
 - [ ] **Local `stickers` branch (`1a29da8`):** Kept separate from app coding so it never collides with the Sticker Pack Pipeline chat (`100-pack-sticker`).
