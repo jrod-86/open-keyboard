@@ -863,6 +863,11 @@ class OpenSearchQualityTest {
             listOf("Section Heading", "First paragraph", "bullet text", "Second paragraph"),
             extractSpokenBlockTexts(blocks),
         )
+        assertEquals(
+            "Non-blank article title must be prepended at ordinal 0 ahead of body blocks",
+            listOf("Article Title", "Section Heading", "First paragraph", "bullet text", "Second paragraph"),
+            extractSpokenBlockTexts(blocks, title = "  Article Title  "),
+        )
     }
 
     // ---- R22-1: floating Pause / Play toggle ----

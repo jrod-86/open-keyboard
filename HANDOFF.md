@@ -2,9 +2,9 @@
 
 - **Last updated:** 2026-12-21 by Gemini 4 Neon (Antigravity)
 - **Brand suite:** **O-Board** (keyboard) + **Open Hub** (built-in mini app store / plugins) + **Open Waves** (music player) + **Open Read** (offline book reader) + **Open Torrent** (BitTorrent search & downloader) + **Open Chat** (offline local AI chat) + **Open Search** (offline knowledge search engine)
-- **Active branch:** `main` (local commits through Round 22; `jrod-86/open-keyboard` Pre-Releases up to `test-484`)
-- **Latest APK:** **test 484** (GitHub Pre-Release `test-484` → `OBoard-test484.apk`, signed with shared `app/debug.keystore`)
-- **Next build number:** **test 485**
+- **Active branch:** `main` (local commits through Round 22 + Test 485; `jrod-86/open-keyboard` Pre-Releases up to `test-485`)
+- **Latest APK:** **test 485** (GitHub Pre-Release `test-485` → `OBoard-test485.apk`, signed with shared `app/debug.keystore`)
+- **Next build number:** **test 486**
 - **Unit test suite:** **64 classes, 882 total tests** (`873` passing, `0` failures, `9` pre-existing skipped; **18/18** chunks PASS in 5.9 min — **10/10 apps** audited, hardened & tested!)
 
 ## Confirmed Working on S24 (through Test 471, 17 Dec 2026)
@@ -16,9 +16,7 @@
 - ✅ Earlier S24-confirmed features (Tests 332–462): Open Waves playback/stems/Sing mode/DJ/Smart Playlists/EQ/Radio/Podcasts, Open Read (PDF/EPUB/Clean Up Book/Audiobooks), Open Torrent, Open Chat, Open Search, O-Board + Open Hub rebrand.
 
 ## Outstanding / Next
-- [ ] **S24 verification of Test 484 (Round 22 — Floating Pause/Play Pill & Uniform Highlight Boxes):**
-  - Tap floating top-right `⏸ Pause` / `▶ Play` pill on **both** Articles & AI Answers to pause right on the current word and resume seamlessly; top-bar `⏹ Stop` completely stops & hides the pill.
-  - Check `🔊` Read Aloud settings → "Highlight while reading": all 4 option boxes (`Para + Words`, `Paragraph`, `Sentence`, `None`) are uniform full width with tidy spacing.
+- [ ] **S24 verification of Test 485 (Read Article Title aloud at ordinal 0):** Everything from Round 22 (Test 484) confirmed working on S24 (floating `⏸ Pause` / `▶ Play` pill on both Articles & AI Answers, top-bar `⏹ Stop`, uniform equal-width Highlight boxes).
 - [ ] **S24 verification of Test 472 (Open Torrent) & Test 473 (BrightKB Tracker):** Verify Open Torrent VPN/Wi-Fi guards + BrightKB `v0.5.4` module stats.
 - [ ] **Push `main` to GitHub:** When Jarrod gives the word, `git push origin main` to sync Rounds 12–13 commits to `jrod-86/open-keyboard`.
 - [ ] **Local `stickers` branch (`1a29da8`):** Kept separate from app coding so it never collides with the Sticker Pack Pipeline chat (`100-pack-sticker`).

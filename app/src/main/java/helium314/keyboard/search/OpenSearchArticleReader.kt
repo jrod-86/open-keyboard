@@ -79,15 +79,21 @@ internal fun buildTranslatePrompt(text: String, isBetter4B: Boolean): String {
  * trimmed and blank blocks are dropped, so the result matches SearchReadAloudPlayer's filtered
  * list exactly (strict 1-to-1 with the reader's ordinal mapping).
  */
-internal fun extractSpokenBlockTexts(blocks: List<ZimReader.ArticleBlock>): List<String> =
-    blocks.mapNotNull { block ->
+internal fun extractSpokenBlockTexts(
+    blocks: List<ZimReader.ArticleBlock>,
+    title: String = "",
+): List<String> = buildList {
+    val cleanTitle = title.trim()
+    if (cleanTitle.isNotEmpty()) add(cleanTitle)
+    blocks.forEach { block ->
         val text = when (block) {
             is ZimReader.ArticleBlock.Heading -> block.text
             is ZimReader.ArticleBlock.Paragraph -> block.text
             is ZimReader.ArticleBlock.Bullet -> block.text
         }.trim()
-        text.ifEmpty { null }
+        if (text.isNotEmpty()) add(text)
     }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -150,9 +156,11 @@ internal fun ArticleReaderView(
         } else {
             article.blocks
         }
-        // Spoken texts handed to the read-aloud player: Headings, Paragraphs and Bullets in
-        // display order (trimmed, blanks dropped), matching the ordinal mapping below 1-to-1.
-        val paragraphsToRead = extractSpokenBlockTexts(bodyBlocks)
+        // Spoken texts handed to the read-aloud player: article title (ordinal 0 when non-blank)
+        // followed by Headings, Paragraphs and Bullets in display order, matching the ordinal
+        // mapping below 1-to-1.
+        val hasSpokenTitle = article.title.trim().isNotEmpty()
+        val paragraphsToRead = extractSpokenBlockTexts(bodyBlocks, article.title)
 
         // Map spoken-block ordinal -> LazyColumn item index. Item 0 is the title header, so a body
         // block at blockIndex b renders at item index (b + 1). Also record each spoken block's
@@ -160,6 +168,10 @@ internal fun ArticleReaderView(
         val paraItemIndexByOrdinal = HashMap<Int, Int>()
         val blockParagraphOrdinal = arrayOfNulls<Int>(bodyBlocks.size)
         var paragraphOrdinal = 0
+        if (hasSpokenTitle) {
+            paraItemIndexByOrdinal[0] = 0
+            paragraphOrdinal = 1
+        }
         bodyBlocks.forEachIndexed { blockIndex, block ->
             if (extractSpokenBlockTexts(listOf(block)).isNotEmpty()) {
                 blockParagraphOrdinal[blockIndex] = paragraphOrdinal
@@ -473,14 +485,25 @@ internal fun ArticleReaderView(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item(key = "title_hdr") {
+                    val titleOrdinal = if (hasSpokenTitle) 0 else null
+                    val titleActive = isSpeaking && titleOrdinal != null && activeParagraphIndex == titleOrdinal
                     Text(article.moduleName, color = CrimsonSoft, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = article.title,
+                        modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "Read from article title") { titleOrdinal?.let { startReadingFrom(it) } },
+                        text = buildHighlightedParagraph(
+                            text = article.title,
+                            isActiveParagraph = titleActive,
+                            activeWordIndex = activeWordIndex,
+                            mode = OpenSearchSpeaker.getHighlightMode(ctx),
+                            highlightBg = CrimsonSoft.copy(alpha = 0.25f),
+                            wordBg = CrimsonAccent.copy(alpha = 0.45f),
+                        ),
                         color = InkPrimary,
                         fontSize = 24.sp,
                         fontWeight = FontWeight.Bold,
                         lineHeight = 30.sp,
+                        onTextLayout = { layout -> handleBlockTextLayout(titleOrdinal, article.title, titleActive, layout) },
                     )
                     Spacer(Modifier.height(6.dp))
                     HorizontalDivider(color = BorderSubtle)
