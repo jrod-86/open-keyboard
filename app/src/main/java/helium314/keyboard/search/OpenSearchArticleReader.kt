@@ -128,6 +128,7 @@ internal fun ArticleReaderView(
         DisposableEffect(Unit) { onDispose { player.release(); translateJob?.cancel() } }
 
         val isSpeaking by player.isSpeaking.collectAsState()
+        val isPaused by player.isPaused.collectAsState()
         val activeParagraphIndex by player.activeParagraphIndex.collectAsState()
         val activeWordIndex by player.activeWordIndex.collectAsState()
 
@@ -594,7 +595,7 @@ internal fun ArticleReaderView(
                 modifier = Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 12.dp),
             ) {
                 Text(
-                    text = "⏹ Stop",
+                    text = if (isPaused) "▶ Play" else "⏸ Pause",
                     color = Color.White,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
@@ -602,9 +603,9 @@ internal fun ArticleReaderView(
                     softWrap = false,
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
-                        .background(CrimsonAccent)
+                        .background(if (isPaused) Color(0xFF4285F4) else CrimsonAccent)
                         .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(50))
-                        .clickable(onClickLabel = "Stop reading aloud") { player.stop() }
+                        .clickable(onClickLabel = if (isPaused) "Resume reading aloud" else "Pause reading aloud") { player.togglePause() }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                 )
             }
