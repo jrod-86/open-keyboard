@@ -2,9 +2,9 @@
 
 - **Last updated:** 2026-12-21 by Gemini 4 Neon (Antigravity)
 - **Brand suite:** **O-Board** (keyboard) + **Open Hub** (built-in mini app store / plugins) + **Open Waves** (music player) + **Open Read** (offline book reader) + **Open Torrent** (BitTorrent search & downloader) + **Open Chat** (offline local AI chat) + **Open Search** (offline knowledge search engine)
-- **Active branch:** `main` (local commits through Round 21; `jrod-86/open-keyboard` Pre-Releases up to `test-482`)
-- **Latest APK:** **test 482** (GitHub Pre-Release `test-482` → `OBoard-test482.apk`, signed with shared `app/debug.keystore`)
-- **Next build number:** **test 483**
+- **Active branch:** `main` (local commits through Round 21 + Test 483; `jrod-86/open-keyboard` Pre-Releases up to `test-483`)
+- **Latest APK:** **test 483** (GitHub Pre-Release `test-483` → `OBoard-test483.apk`, signed with shared `app/debug.keystore`)
+- **Next build number:** **test 484**
 - **Unit test suite:** **64 classes, 881 total tests** (`872` passing, `0` failures, `9` pre-existing skipped; **18/18** chunks PASS in 6.5 min — **10/10 apps** audited, hardened & tested!)
 
 ## Confirmed Working on S24 (through Test 471, 17 Dec 2026)
@@ -16,11 +16,7 @@
 - ✅ Earlier S24-confirmed features (Tests 332–462): Open Waves playback/stems/Sing mode/DJ/Smart Playlists/EQ/Radio/Podcasts, Open Read (PDF/EPUB/Clean Up Book/Audiobooks), Open Torrent, Open Chat, Open Search, O-Board + Open Hub rebrand.
 
 ## Outstanding / Next
-- [ ] **S24 verification of Test 482 (Round 21 — Open Search Read Aloud Final Polish):**
-  - Floating top-right `⏹ Stop` pill (Gemini-style) on **both** Articles & AI Answers while speaking (hides when stopped/finished); both Article Reader top bars collapse on scroll; AI Answer action bar moved to top of card.
-  - True dead-center line tracking using measured `LazyColumn` viewport height (`onSizeChanged`) on both Articles & AI Answers.
-  - AI Answer paragraph 2+ smooth center tracking (`onGloballyPositioned` card-relative offset) + tap-any-paragraph to start/jump Read Aloud in AI Answers.
-  - Article Headings & Bullets included in Read Aloud (highlighting, tap-to-jump, and center-glide) in exact display order.
+- [ ] **S24 verification of Test 483 (AI floating `⏹ Stop` pill top-right alignment):** Everything else from Round 21 (Test 482) confirmed working on S24 (Article full-screen collapse, AI top action bar, dead-center line tracking, AI paragraph 2+ tracking + tap-to-jump, spoken Article Headings).
 - [ ] **S24 verification of Test 472 (Open Torrent) & Test 473 (BrightKB Tracker):** Verify Open Torrent VPN/Wi-Fi guards + BrightKB `v0.5.4` module stats.
 - [ ] **Push `main` to GitHub:** When Jarrod gives the word, `git push origin main` to sync Rounds 12–13 commits to `jrod-86/open-keyboard`.
 - [ ] **Local `stickers` branch (`1a29da8`):** Kept separate from app coding so it never collides with the Sticker Pack Pipeline chat (`100-pack-sticker`).

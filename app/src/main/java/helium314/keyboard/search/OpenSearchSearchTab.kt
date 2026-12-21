@@ -915,11 +915,14 @@ internal fun SearchTabContent(
             }
         }
 
-        androidx.compose.animation.AnimatedVisibility(visible = aiIsSpeaking) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = aiIsSpeaking,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 10.dp, end = 12.dp),
+        ) {
             Row(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 10.dp, end = 12.dp)
                     .clip(RoundedCornerShape(50))
                     .background(CrimsonAccent)
                     .border(1.dp, BorderSubtle, RoundedCornerShape(50))
