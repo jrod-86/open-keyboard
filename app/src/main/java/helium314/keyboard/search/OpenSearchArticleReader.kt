@@ -48,9 +48,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -71,6 +73,21 @@ internal fun buildTranslatePrompt(text: String, isBetter4B: Boolean): String {
     val capped = text.take(3600)
     return if (isBetter4B) capped + " /no_think" else capped
 }
+
+/**
+ * R21-1: spoken texts for Headings, Paragraphs and Bullets, in display order. Whitespace is
+ * trimmed and blank blocks are dropped, so the result matches SearchReadAloudPlayer's filtered
+ * list exactly (strict 1-to-1 with the reader's ordinal mapping).
+ */
+internal fun extractSpokenBlockTexts(blocks: List<ZimReader.ArticleBlock>): List<String> =
+    blocks.mapNotNull { block ->
+        val text = when (block) {
+            is ZimReader.ArticleBlock.Heading -> block.text
+            is ZimReader.ArticleBlock.Paragraph -> block.text
+            is ZimReader.ArticleBlock.Bullet -> block.text
+        }.trim()
+        text.ifEmpty { null }
+    }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -114,7 +131,11 @@ internal fun ArticleReaderView(
         val activeParagraphIndex by player.activeParagraphIndex.collectAsState()
         val activeWordIndex by player.activeWordIndex.collectAsState()
 
-        val viewportHeightPx = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp.roundToPx() }
+        // R21-1: true dead-center tracking uses the actual measured LazyColumn height; the
+        // full-screen estimate is only a fallback until the first onSizeChanged measurement.
+        val fallbackViewportPx = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp.roundToPx() }
+        var measuredViewportHeightPx by remember { mutableStateOf(0) }
+        val viewportHeightPx = if (measuredViewportHeightPx > 0) measuredViewportHeightPx else fallbackViewportPx
         // R19-2: remembers the last (paragraphOrdinal, lineIndex) we centered so the line-by-line
         // center glide only animates when the spoken line actually changes.
         val lastCenteredKey = remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -128,16 +149,18 @@ internal fun ArticleReaderView(
         } else {
             article.blocks
         }
-        // Paragraphs handed to the read-aloud player, in display order.
-        val paragraphsToRead = bodyBlocks.filterIsInstance<ZimReader.ArticleBlock.Paragraph>().map { it.text }
+        // Spoken texts handed to the read-aloud player: Headings, Paragraphs and Bullets in
+        // display order (trimmed, blanks dropped), matching the ordinal mapping below 1-to-1.
+        val paragraphsToRead = extractSpokenBlockTexts(bodyBlocks)
 
-        // Map paragraph ordinal -> LazyColumn item index. Item 0 is the title header, so a body
-        // block at blockIndex b renders at item index (b + 1). Also record each block's ordinal.
+        // Map spoken-block ordinal -> LazyColumn item index. Item 0 is the title header, so a body
+        // block at blockIndex b renders at item index (b + 1). Also record each spoken block's
+        // ordinal; it matches extractSpokenBlockTexts() exactly (1-to-1).
         val paraItemIndexByOrdinal = HashMap<Int, Int>()
         val blockParagraphOrdinal = arrayOfNulls<Int>(bodyBlocks.size)
         var paragraphOrdinal = 0
         bodyBlocks.forEachIndexed { blockIndex, block ->
-            if (block is ZimReader.ArticleBlock.Paragraph) {
+            if (extractSpokenBlockTexts(listOf(block)).isNotEmpty()) {
                 blockParagraphOrdinal[blockIndex] = paragraphOrdinal
                 paraItemIndexByOrdinal[paragraphOrdinal] = blockIndex + 1
                 paragraphOrdinal++
@@ -149,6 +172,31 @@ internal fun ArticleReaderView(
             lastCenteredKey.value = null
             player.start(paragraphsToRead, startIndex) {
                 Toast.makeText(ctx, "Download a voice in Search to read aloud", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        // R21-1: shared line-center glide for Headings, Paragraphs and Bullets. activeWordIndex
+        // is a WORD index (same mapping as buildHighlightedParagraph); find the spoken word's
+        // laid-out line and smoothly glide it to the vertical center of the viewport.
+        fun handleBlockTextLayout(ordinal: Int?, text: String, isActive: Boolean, layout: TextLayoutResult) {
+            if (isActive && ordinal != null && OpenSearchSpeaker.isKeepCentered(ctx)) {
+                val words = Regex("\\S+").findAll(text).toList()
+                if (words.isNotEmpty() && activeWordIndex >= 0) {
+                    val charOffset = words[activeWordIndex.coerceIn(0, words.size - 1)].range.first
+                    val line = layout.getLineForOffset(charOffset.coerceIn(0, text.length))
+                    val top = layout.getLineTop(line)
+                    val bottom = layout.getLineBottom(line)
+                    val itemIndex = paraItemIndexByOrdinal[ordinal]
+                    if (itemIndex != null && lastCenteredKey.value != (ordinal to line)) {
+                        lastCenteredKey.value = ordinal to line
+                        scope.launch {
+                            listState.animateScrollToItem(
+                                index = itemIndex,
+                                scrollOffset = OpenSearchSpeaker.computeReaderLineCenterOffset(viewportHeightPx, top, bottom),
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -170,7 +218,8 @@ internal fun ArticleReaderView(
             if (isSpeaking && activeParagraphIndex >= 0 && OpenSearchSpeaker.isKeepCentered(ctx)) {
                 val itemIndex = paraItemIndexByOrdinal[activeParagraphIndex]
                 if (itemIndex != null) {
-                    listState.animateScrollToItem(index = itemIndex, scrollOffset = -(viewportHeightPx / 3))
+                    // R21-1: land near dead-center immediately; onTextLayout refines the exact line.
+                    listState.animateScrollToItem(index = itemIndex, scrollOffset = -(viewportHeightPx / 2))
                 }
             }
         }
@@ -183,8 +232,9 @@ internal fun ArticleReaderView(
                 .navigationBarsPadding(),
         ) {
             // Tidy 2-row compact header so nothing ever wraps letter-by-letter on any phone width.
-            // R20-1: only Row 1 (title/Back/Copy/Close) collapses while scrolling for
-            // full-screen reading; Row 2 (Read/Stop + Translate) stays pinned & reachable.
+            // R21-1: BOTH Row 1 (title/Back/Copy/Close) and Row 2 (Read/Stop + Translate)
+            // collapse while scrolling for 100% full-screen reading; while reading aloud, a
+            // floating Stop pill stays reachable in the top-right corner.
             AnimatedVisibility(visible = !hideReaderBar) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 // Row 1: Back (plus a compact Close icon when history is browsable) on the left;
@@ -277,8 +327,6 @@ internal fun ArticleReaderView(
                 } else {
                     HorizontalDivider(color = BorderSubtle)
                 }
-            }
-            } // end AnimatedVisibility (R20-1: only Row 1 header collapses; action bar pinned)
                 // Row 2: compact action bar - Read Aloud / Stop plus Translate / Stop Translating /
                 // Original. The translate pill doubles as an explicit Stop while translating.
                 Row(
@@ -373,6 +421,8 @@ internal fun ArticleReaderView(
                             .padding(horizontal = 11.dp, vertical = 7.dp),
                     )
                 }
+            } // end Column (R21-1: Row 1 + Row 2 both inside AnimatedVisibility)
+            } // end AnimatedVisibility (R21-1: BOTH top bars collapse on scroll - full-screen reading)
                 // Banner shown while the offline translation runs; Stop lives on the translate pill.
                 if (translating) {
                     Row(
@@ -413,10 +463,11 @@ internal fun ArticleReaderView(
                 }
             }
 
-            // Scrollable Article Body
+            // Scrollable Article Body (inside a Box so the floating Stop pill can overlay it)
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxSize().onSizeChanged { measuredViewportHeightPx = it.height },
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -445,13 +496,17 @@ internal fun ArticleReaderView(
                 itemsIndexed(bodyBlocks) { blockIndex, block ->
                     when (block) {
                         is ZimReader.ArticleBlock.Heading -> {
+                            val ordinal = blockParagraphOrdinal[blockIndex]
+                            val isActive = isSpeaking && ordinal == activeParagraphIndex
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = block.text,
+                                modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "Read from this heading") { ordinal?.let { startReadingFrom(it) } },
+                                text = buildHighlightedParagraph(text = block.text, isActiveParagraph = isActive, activeWordIndex = activeWordIndex, mode = OpenSearchSpeaker.getHighlightMode(ctx), highlightBg = CrimsonSoft.copy(alpha = 0.25f), wordBg = CrimsonAccent.copy(alpha = 0.45f)),
                                 color = if (block.level <= 2) CrimsonSoft else InkPrimary,
                                 fontSize = if (block.level <= 2) 18.sp else 16.sp,
                                 fontWeight = FontWeight.Bold,
                                 lineHeight = 24.sp,
+                                onTextLayout = { layout -> handleBlockTextLayout(ordinal, block.text, isActive, layout) },
                             )
                         }
                         is ZimReader.ArticleBlock.Paragraph -> {
@@ -470,43 +525,21 @@ internal fun ArticleReaderView(
                                 color = InkPrimary.copy(alpha = 0.94f),
                                 fontSize = 15.5.sp,
                                 lineHeight = 24.sp,
-                                onTextLayout = { layout ->
-                                    // R19-2 line-by-line center glide (matching Open Read):
-                                    // activeWordIndex is a WORD index (same mapping as
-                                    // buildHighlightedParagraph). Find the spoken word's character
-                                    // start, look up its laid-out line, and smoothly glide that exact
-                                    // line to the vertical center of the screen.
-                                    if (isActive && ordinal != null && OpenSearchSpeaker.isKeepCentered(ctx)) {
-                                        val words = Regex("\\S+").findAll(block.text).toList()
-                                        if (words.isNotEmpty() && activeWordIndex >= 0) {
-                                            val charOffset = words[activeWordIndex.coerceIn(0, words.size - 1)].range.first
-                                            val line = layout.getLineForOffset(charOffset.coerceIn(0, block.text.length))
-                                            val top = layout.getLineTop(line)
-                                            val bottom = layout.getLineBottom(line)
-                                            val itemIndex = paraItemIndexByOrdinal[ordinal]
-                                            if (itemIndex != null && lastCenteredKey.value != (ordinal to line)) {
-                                                lastCenteredKey.value = ordinal to line
-                                                scope.launch {
-                                                    listState.animateScrollToItem(
-                                                        index = itemIndex,
-                                                        scrollOffset = OpenSearchSpeaker.computeReaderLineCenterOffset(viewportHeightPx, top, bottom),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                },
+                                onTextLayout = { layout -> handleBlockTextLayout(ordinal, block.text, isActive, layout) },
                             )
                         }
                         is ZimReader.ArticleBlock.Bullet -> {
+                            val ordinal = blockParagraphOrdinal[blockIndex]
+                            val isActive = isSpeaking && ordinal == activeParagraphIndex
                             Row(modifier = Modifier.fillMaxWidth().padding(start = 6.dp)) {
                                 Text("• ", color = CrimsonSoft, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
                                 Text(
-                                    text = block.text,
+                                    text = buildHighlightedParagraph(text = block.text, isActiveParagraph = isActive, activeWordIndex = activeWordIndex, mode = OpenSearchSpeaker.getHighlightMode(ctx), highlightBg = CrimsonSoft.copy(alpha = 0.25f), wordBg = CrimsonAccent.copy(alpha = 0.45f)),
                                     color = InkPrimary.copy(alpha = 0.92f),
                                     fontSize = 15.sp,
                                     lineHeight = 23.sp,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(1f).clickable(onClickLabel = "Read from this bullet") { ordinal?.let { startReadingFrom(it) } },
+                                    onTextLayout = { layout -> handleBlockTextLayout(ordinal, block.text, isActive, layout) },
                                 )
                             }
                         }
@@ -556,6 +589,26 @@ internal fun ArticleReaderView(
                     Spacer(Modifier.height(16.dp))
                 }
             }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isSpeaking,
+                modifier = Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 12.dp),
+            ) {
+                Text(
+                    text = "⏹ Stop",
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(CrimsonAccent)
+                        .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(50))
+                        .clickable(onClickLabel = "Stop reading aloud") { player.stop() }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
+            } // end Box (R21-1)
         }
     }
 }
