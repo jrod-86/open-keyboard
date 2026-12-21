@@ -17,8 +17,8 @@
 
 ## Outstanding / Next
 - [ ] **S24 verification of Test 486 (Smooth Article Reader auto-scroll without initial top-of-article bounce):** Article title aloud (Test 485), floating `⏸ Pause` / `▶ Play` pill, and equal-width Highlight boxes (Test 484) all confirmed working on S24.
-- [ ] **S24 verification of Test 472 (Open Torrent) & Test 473 (BrightKB Tracker):** Verify Open Torrent VPN/Wi-Fi guards + BrightKB `v0.5.4` module stats.
-- [ ] **Push `main` to GitHub:** When Jarrod gives the word, `git push origin main` to sync Rounds 12–13 commits to `jrod-86/open-keyboard`.
+- [ ] **S24 verification of Test 472 (Open Torrent):** Verify Open Torrent VPN/Wi-Fi guards (next up after Open Search polish).
+- [ ] **BrightKB integration (On Hold / In Limbo):** Waiting for upstream BrightKB to release its open-source code before any deeper integration (GPL-3.0 licence rule).
 - [ ] **Local `stickers` branch (`1a29da8`):** Kept separate from app coding so it never collides with the Sticker Pack Pipeline chat (`100-pack-sticker`).
 - [ ] **Optional future items:** Khmer tile names (native-speaker check), Lyrics editor / Year in music S24 check.
 

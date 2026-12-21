@@ -19,6 +19,7 @@
 - Optional: move Open Waves (`music/`) to its own standalone repo later if desired.
 
 ## Known issues
+- **BrightKB integration on hold (21 Dec):** Upstream BrightKB has not released its open-source code yet, so deeper BrightKB integration is in limbo until open-source code is available (per O-Board's strict GPL-3.0 licence rule).
 - Smart compose guesses can occasionally be odd (can be toggled off in Settings → Plugins).
 - Love-letter animated sticker has a green heart flash (~1.3 s) from the green-screen step.
 - Khmer speech recognition not available (no good permissive offline model yet).
