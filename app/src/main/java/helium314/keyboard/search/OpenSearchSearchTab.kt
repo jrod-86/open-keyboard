@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.search
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.BorderStroke
@@ -45,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,7 +58,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -110,6 +116,23 @@ internal fun computeAiLineCenterOffset(viewportHeightPx: Int, lineTopPx: Float, 
     val lineCenterY = (lineTopPx + lineBottomPx) / 2f
     return (lineCenterY - viewportHeightPx / 2f).toInt()
 }
+
+/**
+ * R21-2: same centring as [computeAiLineCenterOffset], but the spoken line lives inside a
+ * paragraph whose top sits [paragraphTopInCardPx] below the card root. Shifting both line
+ * coordinates by the paragraph offset makes paragraph 2+ scroll DOWN to its own position
+ * instead of snapping back to paragraph 1.
+ */
+internal fun computeAiParagraphLineCenterOffset(
+    viewportHeightPx: Int,
+    paragraphTopInCardPx: Float,
+    lineTopPx: Float,
+    lineBottomPx: Float,
+): Int = computeAiLineCenterOffset(
+    viewportHeightPx = viewportHeightPx,
+    lineTopPx = paragraphTopInCardPx + lineTopPx,
+    lineBottomPx = paragraphTopInCardPx + lineBottomPx,
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -175,11 +198,32 @@ internal fun SearchTabContent(
     var packDialogOpen by remember { mutableStateOf(false) }
     val headerItemCount = 3 + (if (installedModules.size > 1) 1 else 0) + (if (useSmartRouting && smartRoutedTitles.isNotEmpty()) 1 else 0)
     val onScrollToAiCard: () -> Unit = { scope.launch { listState.animateScrollToItem(headerItemCount) } }
-    val viewportHeightPx = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp.roundToPx() }
-    // R19-1: smoothly centre the active spoken line of the AI answer card in the viewport.
-    val onCenterActiveLine: (Float, Float) -> Unit = { top, bottom ->
+    val ctx = LocalContext.current
+    // R21-2: use the ACTUAL measured LazyColumn height for centring; fall back to screen
+    // height only until the first layout pass reports a real size.
+    val fallbackViewportPx = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp.roundToPx() }
+    var measuredViewportHeightPx by remember { mutableStateOf(0) }
+    val viewportHeightPx = if (measuredViewportHeightPx > 0) measuredViewportHeightPx else fallbackViewportPx
+
+    // R21-2: hoist the read-aloud player up here so SearchTabContent owns its lifecycle;
+    // the floating Stop pill stops it, it is stopped whenever the answer body changes,
+    // and released when this tab leaves composition.
+    val aiPlayer = remember { SearchReadAloudPlayer(ctx) }
+    val aiIsSpeaking by aiPlayer.isSpeaking.collectAsState()
+    val activeAiBody = aiStreamText.ifBlank { aiResult?.answerText.orEmpty() }
+    DisposableEffect(activeAiBody) {
+        onDispose { aiPlayer.stop() }
+    }
+    DisposableEffect(Unit) {
+        onDispose { aiPlayer.release() }
+    }
+
+    // R19-1/R21-2: smoothly centre the active spoken line of the AI answer card in the
+    // measured viewport, accounting for the paragraph offset inside the card so paragraph
+    // 2+ tracking scrolls DOWN instead of snapping back to paragraph 1.
+    val onCenterActiveLine: (Float, Float, Float) -> Unit = { paraTopInCardPx, lineTop, lineBottom ->
         scope.launch {
-            listState.animateScrollToItem(headerItemCount, computeAiLineCenterOffset(viewportHeightPx, top, bottom))
+            listState.animateScrollToItem(headerItemCount, computeAiParagraphLineCenterOffset(viewportHeightPx, paraTopInCardPx, lineTop, lineBottom))
         }
     }
     Column(Modifier.fillMaxSize()) {
@@ -195,9 +239,10 @@ internal fun SearchTabContent(
             Spacer(Modifier.height(6.dp))
         }
 
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().onSizeChanged { measuredViewportHeightPx = it.height },
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -437,6 +482,7 @@ internal fun SearchTabContent(
                             topics = aiTopics,
                             result = aiResult,
                             error = aiError,
+                            player = aiPlayer,
                             onAsk = onAskLocalAi,
                             onStop = onStopLocalAi,
                             onOpenSource = onOpenHit,
@@ -868,6 +914,28 @@ internal fun SearchTabContent(
                 }
             }
         }
+
+        androidx.compose.animation.AnimatedVisibility(visible = aiIsSpeaking) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 10.dp, end = 12.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(CrimsonAccent)
+                    .border(1.dp, BorderSubtle, RoundedCornerShape(50))
+                    .clickable(onClickLabel = "Stop reading aloud") { aiPlayer.stop() }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "⏹ Stop",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+        }
         if (packDialogOpen) {
             AlertDialog(
                 onDismissRequest = { packDialogOpen = false },
@@ -963,25 +1031,29 @@ private fun AiOfflineAnswerCard(
     topics: List<String>,
     result: OpenSearchAi.AiAnswerResult?,
     error: String?,
+    player: SearchReadAloudPlayer,
     onAsk: () -> Unit,
     onStop: () -> Unit,
     onOpenSource: (ZimReader.SearchHit) -> Unit,
     onSendToOpenRead: (String, String) -> Unit,
     onCopy: (String, String) -> Unit,
     onScrollToAiCard: () -> Unit,
-    onCenterActiveLine: (Float, Float) -> Unit,
+    onCenterActiveLine: (Float, Float, Float) -> Unit,
 ) {
     val activeBody = streamText.ifBlank { result?.answerText.orEmpty() }
     val activeSources = result?.sources.orEmpty()
     val matchesCurrentQuery = result != null && result.query.equals(query, ignoreCase = true) && result.mode == aiMode
 
+    // R21-2: track the card root so each paragraph can record its Y offset inside the card.
+    var cardCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(CardElevated)
             .border(1.dp, CrimsonAccent.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
-            .padding(14.dp),
+            .padding(14.dp)
+            .onGloballyPositioned { cardCoords = it },
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1053,59 +1125,74 @@ private fun AiOfflineAnswerCard(
             Spacer(Modifier.height(10.dp))
             val ctx = LocalContext.current
             val cleanSpeechBody = remember(activeBody) { OpenSearchAi.stripMarkdownForSpeech(activeBody) }
-            val speechParagraphs = remember(cleanSpeechBody) {
-                cleanSpeechBody.split(Regex("\n+")).map { it.trim() }.filter { it.isNotEmpty() }
+            // R21-2: pair each raw paragraph with its speech-cleaned text so display formatting
+            // and speech indices stay 1-to-1 aligned (tap-to-jump + paragraph 2+ tracking).
+            val paragraphPairs = remember(activeBody) {
+                activeBody.replace("\r\n", "\n").replace('\r', '\n')
+                    .split(Regex("\n+"))
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .mapNotNull { raw ->
+                        val speech = OpenSearchAi.stripMarkdownForSpeech(raw).trim()
+                        if (speech.isEmpty()) null else raw to speech
+                    }
             }
-            val player = remember { SearchReadAloudPlayer(ctx) }
+            val speechParagraphs = remember(paragraphPairs) { paragraphPairs.map { it.second } }
             val isSpeaking by player.isSpeaking.collectAsState()
             val activePara by player.activeParagraphIndex.collectAsState()
             val activeWord by player.activeWordIndex.collectAsState()
-            DisposableEffect(activeBody) {
-                onDispose { player.stop() }
-            }
-            DisposableEffect(Unit) {
-                onDispose { player.release() }
+            val lastCenteredLine = remember(activeBody) { mutableStateOf<Pair<Int, Int>?>(null) }
+            val paraTopInCardPx = remember(activeBody) { mutableStateMapOf<Int, Float>() }
+            fun startReadingFrom(startIndex: Int) {
+                lastCenteredLine.value = null
+                player.start(speechParagraphs, startIndex) {
+                    Toast.makeText(ctx, "Download a Supertonic 3 or Kokoro voice in 🔊 settings first", Toast.LENGTH_LONG).show()
+                }
             }
 
-            if (isSpeaking && speechParagraphs.isNotEmpty()) {
-                val hlMode = OpenSearchSpeaker.getHighlightMode(ctx)
-                val paraBg = CrimsonAccent.copy(alpha = 0.14f)
-                val wordBg = CrimsonAccent.copy(alpha = 0.36f)
-                val keepCentered = OpenSearchSpeaker.isKeepCentered(ctx)
-                val lastCenteredLine = remember(activeBody) { mutableStateOf<Pair<Int, Int>?>(null) }
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    speechParagraphs.forEachIndexed { pIdx, para ->
-                        val wordStartOffset = if (keepCentered && pIdx == activePara && activeWord >= 0) {
-                            Regex("\\S+").findAll(para).toList().getOrNull(activeWord)?.range?.first ?: -1
-                        } else {
-                            -1
-                        }
-                        Text(
-                            text = buildHighlightedParagraph(
-                                text = para,
-                                isActiveParagraph = pIdx == activePara,
-                                activeWordIndex = if (pIdx == activePara) activeWord else -1,
-                                mode = hlMode,
-                                highlightBg = paraBg,
-                                wordBg = wordBg,
-                            ),
-                            color = InkPrimary,
-                            fontSize = 14.5.sp,
-                            lineHeight = 22.sp,
-                            onTextLayout = { layout ->
-                                if (keepCentered && wordStartOffset >= 0) {
-                                    val line = layout.getLineForOffset(wordStartOffset)
-                                    val key = pIdx to line
-                                    if (lastCenteredLine.value != key) {
-                                        lastCenteredLine.value = key
-                                        onCenterActiveLine(layout.getLineTop(line), layout.getLineBottom(line))
-                                    }
-                                }
-                            },
-                        )
+            // R21-2: action bar lives at the TOP of the answer section (consistent with ArticleReaderView).
+            if (!running) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            if (isSpeaking) {
+                                player.stop()
+                            } else {
+                                onScrollToAiCard()
+                                startReadingFrom(0)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = if (isSpeaking) CardDark else CrimsonAccent),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text(if (isSpeaking) "⏹ Stop" else "🔊 Read Aloud", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { onSendToOpenRead(result?.query ?: query, cleanSpeechBody) },
+                        border = androidx.compose.foundation.BorderStroke(1.dp, CrimsonAccent.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("📖 Open Read", color = InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { onCopy(result?.query ?: query, cleanSpeechBody) },
+                        border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Copy", color = InkPrimary, fontSize = 13.sp)
                     }
                 }
-            } else {
+                Spacer(Modifier.height(12.dp))
+            }
+
+            if (running || paragraphPairs.isEmpty()) {
+                // Live streaming (or nothing splittable): keep the single formatted block.
                 val accentColor = CrimsonSoft
                 val formattedAnswer = remember(activeBody, accentColor) {
                     formatAiAnswerAnnotatedString(activeBody, accentColor)
@@ -1116,6 +1203,57 @@ private fun AiOfflineAnswerCard(
                     fontSize = 14.5.sp,
                     lineHeight = 22.sp,
                 )
+            } else {
+                val hlMode = OpenSearchSpeaker.getHighlightMode(ctx)
+                val paraBg = CrimsonAccent.copy(alpha = 0.14f)
+                val wordBg = CrimsonAccent.copy(alpha = 0.36f)
+                val keepCentered = OpenSearchSpeaker.isKeepCentered(ctx)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    paragraphPairs.forEachIndexed { pIdx, (rawPara, speechPara) ->
+                        val wordStartOffset = if (keepCentered && isSpeaking && pIdx == activePara && activeWord >= 0) {
+                            Regex("\\S+").findAll(speechPara).toList().getOrNull(activeWord)?.range?.first ?: -1
+                        } else {
+                            -1
+                        }
+                        Text(
+                            text = if (isSpeaking) {
+                                buildHighlightedParagraph(
+                                    text = speechPara,
+                                    isActiveParagraph = pIdx == activePara,
+                                    activeWordIndex = if (pIdx == activePara) activeWord else -1,
+                                    mode = hlMode,
+                                    highlightBg = paraBg,
+                                    wordBg = wordBg,
+                                )
+                            } else {
+                                formatAiAnswerAnnotatedString(rawPara, CrimsonSoft)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    val root = cardCoords
+                                    if (root != null && root.isAttached && coords.isAttached) {
+                                        paraTopInCardPx[pIdx] = root.localPositionOf(coords, Offset.Zero).y
+                                    }
+                                }
+                                .clickable(onClickLabel = "Read from this paragraph") { startReadingFrom(pIdx) },
+                            color = InkPrimary,
+                            fontSize = 14.5.sp,
+                            lineHeight = 22.sp,
+                            onTextLayout = { layout ->
+                                if (isSpeaking && keepCentered && wordStartOffset >= 0) {
+                                    val line = layout.getLineForOffset(wordStartOffset)
+                                    val key = pIdx to line
+                                    if (lastCenteredLine.value != key) {
+                                        lastCenteredLine.value = key
+                                        val paraY = paraTopInCardPx[pIdx] ?: 0f
+                                        onCenterActiveLine(paraY, layout.getLineTop(line), layout.getLineBottom(line))
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
             }
 
             if (activeSources.isNotEmpty() && !running) {
@@ -1147,47 +1285,6 @@ private fun AiOfflineAnswerCard(
                 }
             }
 
-            if (!running) {
-                Spacer(Modifier.height(12.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = {
-                            if (isSpeaking) {
-                                player.stop()
-                            } else {
-                                onScrollToAiCard()
-                                player.start(speechParagraphs) {
-                                    Toast.makeText(ctx, "Download a Supertonic 3 or Kokoro voice in 🔊 settings first", Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = if (isSpeaking) CardDark else CrimsonAccent),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Text(if (isSpeaking) "⏹ Stop" else "🔊 Read Aloud", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    OutlinedButton(
-                        onClick = { onSendToOpenRead(result?.query ?: query, cleanSpeechBody) },
-                        border = androidx.compose.foundation.BorderStroke(1.dp, CrimsonAccent.copy(alpha = 0.6f)),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Text("📖 Open Read", color = InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    OutlinedButton(
-                        onClick = { onCopy(result?.query ?: query, cleanSpeechBody) },
-                        border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Text("Copy", color = InkPrimary, fontSize = 13.sp)
-                    }
-                }
-            }
         }
     }
 }
