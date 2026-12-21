@@ -1,6 +1,6 @@
 # Rules and decisions
 
-Updated 23 November 2026.
+Updated 21 December 2026.
 
 ## Jarrod's standing rules
 - **Licence rule:** Only use code, models and assets allowed in an open source (GPL-3.0) project. Check every dependency. Nothing "pinched".
@@ -27,3 +27,4 @@ Updated 23 November 2026.
 - **15 Nov:** Local Image uses Adreno OpenCL GPU (~30 s/step on S24) in own process; TTS adds Zonos3-Mini + Make a voice cloning.
 - **16–19 Nov:** Chat runs in own `:chat` process; `WriterService` shares Qwen2.5-1.5B across Smart compose, Writing help, and AI writer; Plugin store + APK Installer plugin + local MCP server.
 - **20–21 Nov:** Open Waves built in own `:music` process (local music only, Samsung Music + Apple Music hybrid, EBU R128 loudness, 440/432/444 Hz tuning, Moods with CLAP, 4-stem splitting, Zonos AI DJ announcer).
+- **21 Dec (Dual-GPU Local Team Routing):** For 2 parallel local Qwen4 builds, always default to **1 builder per GPU (`builder` on RTX 3090 `:8096` + `builder3` on RTX A4500 `:8094`)** instead of stacking `builder` + `builder2` on the 3090. Keeps both cards at full solo speed (~200 tok/s 3090 + ~150 tok/s A4500), avoids 2-slot 3090 KV/PCIe + 83°C thermal throttling, and leaves `builder2` free for Hermes chat or a 3rd independent build.
