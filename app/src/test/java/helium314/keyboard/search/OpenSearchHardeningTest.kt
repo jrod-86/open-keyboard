@@ -1098,4 +1098,13 @@ class OpenSearchHardeningTest {
         // Line centre 120 in a 1000px viewport -> -380 (push item down so the line sits dead centre).
         assertEquals(-380, computeAiLineCenterOffset(1000, 100f, 140f))
     }
+
+    @Test
+    fun computeAiParagraphLineCenterOffsetAccountsForParagraphOffsetInCard() {
+        // Paragraph 1: card offset 0 must behave exactly like computeAiLineCenterOffset -> -380.
+        assertEquals(-380, computeAiParagraphLineCenterOffset(1000, 0f, 100f, 140f))
+        // Paragraph 2+: line centre 600+60 = 660 minus 500 viewport half-height -> +160
+        // (scroll DOWN to paragraph 2 instead of snapping back to paragraph 1).
+        assertEquals(160, computeAiParagraphLineCenterOffset(1000, 600f, 40f, 80f))
+    }
 }
