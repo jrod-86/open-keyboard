@@ -210,6 +210,7 @@ internal fun SearchTabContent(
     // and released when this tab leaves composition.
     val aiPlayer = remember { SearchReadAloudPlayer(ctx) }
     val aiIsSpeaking by aiPlayer.isSpeaking.collectAsState()
+    val aiIsPaused by aiPlayer.isPaused.collectAsState()
     val activeAiBody = aiStreamText.ifBlank { aiResult?.answerText.orEmpty() }
     DisposableEffect(activeAiBody) {
         onDispose { aiPlayer.stop() }
@@ -924,14 +925,14 @@ internal fun SearchTabContent(
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
-                    .background(CrimsonAccent)
+                    .background(if (aiIsPaused) Color(0xFF4285F4) else CrimsonAccent)
                     .border(1.dp, BorderSubtle, RoundedCornerShape(50))
-                    .clickable(onClickLabel = "Stop reading aloud") { aiPlayer.stop() }
+                    .clickable(onClickLabel = if (aiIsPaused) "Resume reading aloud" else "Pause reading aloud") { aiPlayer.togglePause() }
                     .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "⏹ Stop",
+                    if (aiIsPaused) "▶ Play" else "⏸ Pause",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.sp,

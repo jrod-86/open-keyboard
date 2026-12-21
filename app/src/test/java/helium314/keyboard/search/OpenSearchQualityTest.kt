@@ -864,4 +864,25 @@ class OpenSearchQualityTest {
             extractSpokenBlockTexts(blocks),
         )
     }
+
+    // ---- R22-1: floating Pause / Play toggle ----
+
+    @Test
+    fun searchReadAloudPlayerPauseResumeAndToggleState() {
+        assertFalse("Toggle on an idle player must stay false", OpenSearchSpeaker.nextPauseStateOnToggle(false, false))
+        assertTrue("Toggle while speaking and unpaused must pause", OpenSearchSpeaker.nextPauseStateOnToggle(true, false))
+        assertFalse("Toggle while speaking and paused must resume", OpenSearchSpeaker.nextPauseStateOnToggle(true, true))
+
+        val ctx = RuntimeEnvironment.getApplication()
+        val player = SearchReadAloudPlayer(ctx)
+        assertFalse("A fresh player must start unpaused", player.isPaused.value)
+        player.pause()
+        assertFalse("Pause while idle must be a no-op", player.isPaused.value)
+        player.resume()
+        assertFalse("Resume while idle must be a no-op", player.isPaused.value)
+        player.togglePause()
+        assertFalse("Toggle while idle must be a no-op", player.isPaused.value)
+        player.release()
+        assertFalse("Release while idle must keep paused false", player.isPaused.value)
+    }
 }

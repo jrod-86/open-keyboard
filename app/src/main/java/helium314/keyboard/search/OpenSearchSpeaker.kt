@@ -215,6 +215,15 @@ object OpenSearchSpeaker {
         bufferedCount >= 2 || (sawEnd && bufferedCount >= 1)
 
     /**
+     * R22-1: pure pause-toggle rule for the floating Read Aloud pill. Returns the next
+     * paused state when the pill is clicked: an idle player can never pause (stays false),
+     * a speaking player flips (pause when unpaused, resume when paused). Kept as a pure
+     * function so it is unit-testable without an AudioTrack.
+     */
+    internal fun nextPauseStateOnToggle(isSpeaking: Boolean, isPaused: Boolean): Boolean =
+        if (!isSpeaking) false else !isPaused
+
+    /**
      * R19-2 line-center glide helper: positive `scrollOffset` scrolls the item UP in
      * `LazyListState.animateScrollToItem`, so offsetting by (lineCenterY - viewportCenterY)
      * lands the spoken line's center exactly at the viewport's vertical center.
@@ -496,6 +505,10 @@ class SearchReadAloudPlayer(ctx: Context) {
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+    private val _isPaused = MutableStateFlow(false)
+    val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
+    private val pauseLock = Object()
+    @Volatile private var paused = false
     private val _activeParagraphIndex = MutableStateFlow(-1)
     val activeParagraphIndex: StateFlow<Int> = _activeParagraphIndex.asStateFlow()
     private val _activeWordIndex = MutableStateFlow(-1)
@@ -517,6 +530,41 @@ class SearchReadAloudPlayer(ctx: Context) {
 
     internal fun workerThreads(): List<Thread> = listOfNotNull(producer, consumer, syncThread)
 
+    /** R22-1: freeze playback. No-op when idle or already paused. */
+    fun pause() {
+        if (!_isSpeaking.value || paused) return
+        paused = true
+        _isPaused.value = true
+        runCatching { syncTrack?.pause() }
+    }
+
+    /** R22-1: resume a paused session. No-op when idle or not paused. */
+    fun resume() {
+        if (!_isSpeaking.value || !paused) return
+        paused = false
+        _isPaused.value = false
+        runCatching { syncTrack?.play() }
+        synchronized(pauseLock) { pauseLock.notifyAll() }
+    }
+
+    /** R22-1: toggle pause/resume via the pure [OpenSearchSpeaker.nextPauseStateOnToggle] rule. */
+    fun togglePause() {
+        if (OpenSearchSpeaker.nextPauseStateOnToggle(_isSpeaking.value, _isPaused.value)) pause() else resume()
+    }
+
+    /** R22-1: block the calling worker while this generation is paused; never hangs past stop(). */
+    private fun waitWhilePaused(gen: AtomicLong, myGen: Long) {
+        synchronized(pauseLock) {
+            while (paused && gen.get() == myGen) {
+                try {
+                    pauseLock.wait(100)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
     fun start(paragraphs: List<String>, startIndex: Int = 0, onMissingVoice: () -> Unit) {
         val voice = OpenSearchSpeaker.resolveVoice(appCtx)
         if (voice == null) {
@@ -532,6 +580,9 @@ class SearchReadAloudPlayer(ctx: Context) {
         sessionGen = myGen
         _isSpeaking.value = true
         spans.clear()
+        // R22-1: a fresh session always starts unpaused.
+        paused = false
+        _isPaused.value = false
         val isSupertonic = voice.engine == TextToSpeechActivity.SUPERTONIC && voice.supertonic != null
         val rate = if (isSupertonic) SupertonicTts.RATE else KokoroTts.RATE
         val pending = LinkedBlockingQueue<Future<ReadyChunk?>>(QUEUE_CAPACITY)
@@ -564,6 +615,10 @@ class SearchReadAloudPlayer(ctx: Context) {
             OpenSearchSpeaker.generation.incrementAndGet()
         }
         sessionGen = null
+        // R22-1: clear pause state BEFORE waking workers so no thread waits on a dead session.
+        paused = false
+        _isPaused.value = false
+        synchronized(pauseLock) { pauseLock.notifyAll() }
         runCatching { producer?.interrupt() }
         runCatching { consumer?.interrupt() }
         runCatching { syncThread?.interrupt() }
@@ -674,6 +729,8 @@ class SearchReadAloudPlayer(ctx: Context) {
             val at = track ?: return
             for (chunk in preBuffer) {
                 if (gen.get() != myGen) break
+                waitWhilePaused(gen, myGen)
+                if (gen.get() != myGen) break
                 val (speechStart, speechEnd) = speechBounds(chunk.samples)
                 val startFrame = totalFrames
                 spans.add(ChunkFrameSpan(
@@ -685,7 +742,7 @@ class SearchReadAloudPlayer(ctx: Context) {
                     speechEnd = speechEnd,
                     wordEnds = chunk.wordEnds,
                 ))
-                totalFrames += writeAll(at, chunk.samples, gen, myGen)
+                totalFrames += writeAll(at, chunk.samples, gen, myGen, { waitWhilePaused(gen, myGen) }, { paused })
             }
             preBuffer.clear()
         }
@@ -701,12 +758,14 @@ class SearchReadAloudPlayer(ctx: Context) {
                 if (!played) {
                     preBuffer.add(item)
                     if (OpenSearchSpeaker.shouldStartPlayback(preBuffer.size, sawEnd)) {
+                        waitWhilePaused(gen, myGen)
                         startPlayback()
                         drainPreBuffer()
                     }
                     continue
                 }
                 // Playback already started: stream every later chunk directly.
+                waitWhilePaused(gen, myGen)
                 val (speechStart, speechEnd) = speechBounds(item.samples)
                 val startFrame = totalFrames
                 spans.add(ChunkFrameSpan(
@@ -718,7 +777,7 @@ class SearchReadAloudPlayer(ctx: Context) {
                     speechEnd = speechEnd,
                     wordEnds = item.wordEnds,
                 ))
-                totalFrames += writeAll(track!!, item.samples, gen, myGen)
+                totalFrames += writeAll(track!!, item.samples, gen, myGen, { waitWhilePaused(gen, myGen) }, { paused })
             }
             if (sawEnd && !played && preBuffer.isNotEmpty()) {
                 startPlayback()
@@ -734,6 +793,9 @@ class SearchReadAloudPlayer(ctx: Context) {
                 syncTrack = null
                 sessionGen = null
                 _isSpeaking.value = false
+                paused = false
+                _isPaused.value = false
+                synchronized(pauseLock) { pauseLock.notifyAll() }
                 _activeParagraphIndex.value = -1
                 _activeWordIndex.value = -1
                 _activeSentenceIndex.value = -1
@@ -749,6 +811,11 @@ class SearchReadAloudPlayer(ctx: Context) {
                 while (gen.get() == myGen) {
                     val at = syncTrack
                     if (at == null) break
+                    if (paused) {
+                        // R22-1: freeze the highlight - do NOT touch active indices while paused.
+                        Thread.sleep(25)
+                        continue
+                    }
                     val heard = (at.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - dacLag
                     if (heard > 0) {
                         val snapshot = spans.toList()
@@ -828,12 +895,20 @@ class SearchReadAloudPlayer(ctx: Context) {
         }
 
         /** BookReaderActivity `writeAll` (private there, copied verbatim; Long generation). */
-        fun writeAll(at: AudioTrack, samples: FloatArray, gen: AtomicLong, myGen: Long): Long {
+        fun writeAll(
+            at: AudioTrack, samples: FloatArray, gen: AtomicLong, myGen: Long,
+            waitIfPaused: () -> Unit = {}, isPausedNow: () -> Boolean = { false },
+        ): Long {
             val block = 4096
             var pos = 0
             while (pos < samples.size && gen.get() == myGen) {
+                waitIfPaused()
                 val n = minOf(block, samples.size - pos)
                 val w = at.write(samples, pos, n, AudioTrack.WRITE_BLOCKING)
+                if (w == 0 && isPausedNow()) {
+                    waitIfPaused()
+                    continue
+                }
                 if (w <= 0) break
                 pos += w
             }
