@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -123,9 +124,21 @@ internal fun ArticleReaderView(
     // starts at pixel 0 and that playback is torn down when navigating away.
     key(article.moduleFile, article.entryIndex, article.url) {
         val listState = rememberLazyListState()
-        // R19-2: once the article scrolls away from the top the 2-row header collapses, giving
-        // the article body 100% full-screen reading room (Open Read style).
-        val hideReaderBar by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 48 } }
+        // R19-2 / Test 486: collapse the 2-row header once scrolled down, with hysteresis
+        // (collapse > 260 px or item > 0, re-expand only when back at item 0 <= 16 px) so
+        // Read Aloud's viewport-height expansion on header collapse never bounces the bar
+        // open-and-shut around the top of the article.
+        var hideReaderBar by remember { mutableStateOf(false) }
+        LaunchedEffect(listState) {
+            snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+                .collect { (idx, off) ->
+                    hideReaderBar = when {
+                        idx > 0 || off > 260 -> true
+                        idx == 0 && off <= 16 -> false
+                        else -> hideReaderBar
+                    }
+                }
+        }
         val scope = rememberCoroutineScope()
         val player = remember { SearchReadAloudPlayer(ctx) }
 
@@ -226,12 +239,13 @@ internal fun ArticleReaderView(
         // Jump back to the top whenever the Original/translation view is toggled.
         LaunchedEffect(showTranslated) { listState.scrollToItem(0) }
 
-        // While reading aloud with "Keep centered", follow the active paragraph to the middle.
+        // While reading aloud with "Keep centered", only jump to the active block here if it is
+        // currently off-screen; when already visible, handleBlockTextLayout is the single smooth
+        // line-center scroll driver (eliminates competing scroll animations).
         LaunchedEffect(activeParagraphIndex) {
             if (isSpeaking && activeParagraphIndex >= 0 && OpenSearchSpeaker.isKeepCentered(ctx)) {
                 val itemIndex = paraItemIndexByOrdinal[activeParagraphIndex]
-                if (itemIndex != null) {
-                    // R21-1: land near dead-center immediately; onTextLayout refines the exact line.
+                if (itemIndex != null && listState.layoutInfo.visibleItemsInfo.none { it.index == itemIndex }) {
                     listState.animateScrollToItem(index = itemIndex, scrollOffset = -(viewportHeightPx / 2))
                 }
             }
